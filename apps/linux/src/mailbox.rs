@@ -18,9 +18,9 @@ use crosspaste_ui_core::{
     AccountListener, AccountSnapshot, CrossMousePromoListener, CrossMousePromoSnapshot,
     HistoryListener, HistorySnapshot, LocaleListener, LocaleSnapshot, NetworkInterfacesListener,
     NetworkInterfacesSnapshot, NotificationCenterListener, NotificationCenterSnapshot,
-    NotificationListener, PluginListSnapshot, PluginsListener, SettingsListener, SettingsSnapshot,
-    ShortcutsListener, ShortcutsSnapshot, SyncProgressListener, SyncProgressSnapshot,
-    TransferProgressListener, UiNotification,
+    NotificationListener, OfficialPluginsListener, OfficialPluginsSnapshot, PluginListSnapshot,
+    PluginsListener, SettingsListener, SettingsSnapshot, ShortcutsListener, ShortcutsSnapshot,
+    SyncProgressListener, SyncProgressSnapshot, TransferProgressListener, UiNotification,
 };
 
 /// Abstract cancelable subscription handle implemented by all `crosspaste-ui-core` subscription
@@ -278,6 +278,7 @@ impl_coalescing_listener!(
     ShortcutsListener, on_snapshot, ShortcutsSnapshot;
     PluginsListener, on_plugins_changed, PluginListSnapshot;
     CrossMousePromoListener, on_crossmouse_promo_changed, CrossMousePromoSnapshot;
+    OfficialPluginsListener, on_official_plugins_changed, OfficialPluginsSnapshot;
     AccountListener, on_account_changed, AccountSnapshot;
     NotificationCenterListener, on_snapshot, NotificationCenterSnapshot;
     TransferProgressListener, on_progress, f32;

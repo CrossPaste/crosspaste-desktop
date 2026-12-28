@@ -684,6 +684,10 @@ impl MainWindowController {
     }
 
     pub fn spawn_reload_plugins(self: &Rc<Self>) {
+        self.spawn_reload_plugins_with_catalog(false);
+    }
+
+    pub fn spawn_reload_plugins_with_catalog(self: &Rc<Self>, force_catalog: bool) {
         {
             let mut store = self.stores.plugins.borrow_mut();
             if store.is_reloading() {
@@ -707,6 +711,103 @@ impl MainWindowController {
             let res = shell.reload_plugins();
             events.post(MainEvent::PluginsReloadFinished(res));
         });
+        self.spawn_refresh_official_plugins(force_catalog);
+    }
+
+    pub fn spawn_refresh_official_plugins(&self, force: bool) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if let Ok(snapshot) = shell.refresh_official_plugins(force) {
+                events.post(MainEvent::OfficialPluginsUpdated(snapshot));
+            }
+        });
+    }
+
+    pub fn spawn_install_or_update_official_plugin(&self, plugin_id: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = shell.install_or_update_official_plugin(plugin_id);
+            events.post(MainEvent::OfficialPluginInstallFinished(result));
+        });
+    }
+
+    pub fn spawn_cancel_official_plugin_install(&self, plugin_id: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = shell.cancel_official_plugin_install(plugin_id) {
+                tracing::warn!(%err, "Failed to cancel official plugin installation");
+            }
+        });
+    }
+
+    pub fn spawn_uninstall_official_plugin(&self, plugin_id: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = shell.uninstall_official_plugin(plugin_id) {
+                tracing::warn!(%err, "Failed to uninstall official plugin");
+            }
+        });
+    }
+
+    pub fn perform_official_plugin_primary_action(self: &Rc<Self>, item: &OfficialPluginViewModel) {
+        use crosspaste_ui_core::OfficialPluginAction;
+        match item.action {
+            OfficialPluginAction::Install
+            | OfficialPluginAction::Update
+            | OfficialPluginAction::Retry => {
+                self.spawn_install_or_update_official_plugin(item.plugin_id.clone());
+            }
+            OfficialPluginAction::Enable => {
+                let candidate = self
+                    .stores
+                    .plugins
+                    .borrow()
+                    .snapshot()
+                    .and_then(|snap| {
+                        snap.plugins.iter().find(|p| {
+                            if let Some(dir) = item.installed_directory.as_deref()
+                                && p.directory_path == dir
+                            {
+                                return true;
+                            }
+                            p.id.as_deref() == Some(item.plugin_id.as_str())
+                        })
+                    })
+                    .cloned();
+                if let Some(plugin) = candidate
+                    && plugin.toggleable
+                {
+                    self.open_app_modal(ActiveAppModal::EnablePlugin(plugin));
+                }
+            }
+            OfficialPluginAction::OpenSettings => {
+                if let Some(dir) = item.installed_directory.clone() {
+                    self.spawn_open_service_plugin_settings(dir);
+                }
+            }
+            OfficialPluginAction::Restart => {
+                if let Some(dir) = item.installed_directory.clone() {
+                    self.spawn_restart_service_plugin(dir);
+                }
+            }
+            OfficialPluginAction::Busy
+            | OfficialPluginAction::Starting
+            | OfficialPluginAction::Incompatible => {}
+        }
     }
 
     pub fn spawn_set_plugin_enabled(

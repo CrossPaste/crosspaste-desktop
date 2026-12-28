@@ -361,6 +361,14 @@ fn drain_crossmouse_promo_mailbox_on_main_thread() {
     });
 }
 
+fn drain_official_plugins_mailbox_on_main_thread() {
+    ACTIVE_SHELL.with(|slot| {
+        if let Some(shell) = slot.borrow().as_ref().cloned() {
+            shell.drain_official_plugins_mailbox();
+        }
+    });
+}
+
 fn drain_account_mailbox_on_main_thread() {
     ACTIVE_SHELL.with(|slot| {
         if let Some(shell) = slot.borrow().as_ref().cloned() {

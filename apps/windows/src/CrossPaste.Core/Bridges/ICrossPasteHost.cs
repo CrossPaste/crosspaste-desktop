@@ -141,6 +141,12 @@ public interface ICrossPasteHost : IDisposable
     CrossMousePromoSnapshot MarkCrossmousePromoShown();
     CrossMousePromoSnapshot DismissCrossmousePromo(bool dontShowAgain);
     CrossMousePromoSnapshot DismissCrossmouseOwnedPrompt();
+    OfficialPluginsSnapshot CurrentOfficialPlugins();
+    IOfficialPluginsSubscriptionHandle SubscribeOfficialPlugins(OfficialPluginsListener listener);
+    OfficialPluginsSnapshot RefreshOfficialPlugins(bool force);
+    OfficialPluginInstallOutcome InstallOrUpdateOfficialPlugin(string pluginId);
+    void CancelOfficialPluginInstall(string pluginId);
+    PluginListSnapshot UninstallOfficialPlugin(string pluginId);
     long? ConsumeDroppedContent(DroppedPastePayload payload);
 
     AccountSnapshot CurrentAccount();
@@ -385,6 +391,18 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.DismissCrossmousePromo(dontShowAgain);
     public CrossMousePromoSnapshot DismissCrossmouseOwnedPrompt()
         => _inner.DismissCrossmouseOwnedPrompt();
+    public OfficialPluginsSnapshot CurrentOfficialPlugins()
+        => _inner.CurrentOfficialPlugins();
+    public IOfficialPluginsSubscriptionHandle SubscribeOfficialPlugins(OfficialPluginsListener listener)
+        => _inner.SubscribeOfficialPlugins(listener);
+    public OfficialPluginsSnapshot RefreshOfficialPlugins(bool force)
+        => _inner.RefreshOfficialPlugins(force);
+    public OfficialPluginInstallOutcome InstallOrUpdateOfficialPlugin(string pluginId)
+        => _inner.InstallOrUpdateOfficialPlugin(pluginId);
+    public void CancelOfficialPluginInstall(string pluginId)
+        => _inner.CancelOfficialPluginInstall(pluginId);
+    public PluginListSnapshot UninstallOfficialPlugin(string pluginId)
+        => _inner.UninstallOfficialPlugin(pluginId);
 
     public long? ConsumeDroppedContent(DroppedPastePayload payload)
         => _inner.ConsumeDroppedContent(payload);

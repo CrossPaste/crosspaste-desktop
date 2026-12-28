@@ -28,6 +28,7 @@ pub mod persist;
 pub mod pid_file;
 pub mod platform_utils;
 pub use crosspaste_plugin as plugin;
+pub mod plugin_installer;
 pub mod ports;
 pub mod protocol;
 pub mod rendering;

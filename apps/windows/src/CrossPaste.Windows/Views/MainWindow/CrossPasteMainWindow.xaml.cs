@@ -240,6 +240,8 @@ public sealed partial class CrossPasteMainWindow : Window
         _localeStore.LocaleChanged += OnLocaleChanged;
         _notificationStore.StateChanged += OnNotificationStateChanged;
         _pluginsStore.CrossMousePromoChanged += OnCrossMousePromoChanged;
+        _pluginsStore.OfficialPluginsChanged += OnOfficialPluginsChanged;
+        _pluginsStore.EnableConsentRequested += _pluginsModalOverlay.ShowEnableConsent;
         _accountStore.StateChanged += OnAccountStateChanged;
         _systemThemeMonitor.SystemThemeChanged += OnSystemThemeChanged;
 
@@ -425,6 +427,8 @@ public sealed partial class CrossPasteMainWindow : Window
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _notificationStore.StateChanged -= OnNotificationStateChanged;
         _pluginsStore.CrossMousePromoChanged -= OnCrossMousePromoChanged;
+        _pluginsStore.OfficialPluginsChanged -= OnOfficialPluginsChanged;
+        _pluginsStore.EnableConsentRequested -= _pluginsModalOverlay.ShowEnableConsent;
         _accountStore.StateChanged -= OnAccountStateChanged;
         _systemThemeMonitor.SystemThemeChanged -= OnSystemThemeChanged;
 
@@ -677,9 +681,24 @@ public sealed partial class CrossPasteMainWindow : Window
         }
     }
 
+    private void OnOfficialPluginsChanged()
+    {
+        if (_allowClose)
+        {
+            return;
+        }
+
+        if (_isVisible
+            && _router.CurrentRoute == MainWindowRoute.Devices
+            && _pluginsStore.CrossMousePromo.DevicesBannerKind != CrossMousePromoKind.None)
+        {
+            RebuildRouteContent();
+        }
+    }
+
     private void OnAnyModalOpenChanged(bool _)
     {
-        if (!_allowClose && !_refreshingCrossMouseModalGuard && !_pluginsModalOverlay.IsEnableConsentOpen)
+        if (!_allowClose && !_refreshingCrossMouseModalGuard && !_pluginsModalOverlay.IsBlockingPluginModalOpen)
         {
             _refreshingCrossMouseModalGuard = true;
             try

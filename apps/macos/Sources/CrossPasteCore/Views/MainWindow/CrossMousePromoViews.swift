@@ -54,6 +54,7 @@ public struct CrossMousePromoModalOverlay: View {
             || storageStore.isMigrating
             || updateStore.showUpdateDialog
             || pluginsStore.pendingEnablePlugin != nil
+            || pluginsStore.pendingUninstallPlugin != nil
     }
 
     private var hasBlockingModal: Bool {
@@ -102,9 +103,11 @@ public struct CrossMousePromoModalOverlay: View {
 
                         Button {
                             didPresentModal = false
-                            pluginsStore.openCrossMouseInstallURL()
                             pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
                             router.navigate(to: .plugins)
+                            pluginsStore.installOrUpdateOfficialPlugin(
+                                pluginId: PluginsStore.crossMousePluginId
+                            )
                         } label: {
                             Text(localeStore.t("crossmouse_promo_install_trial_cta"))
                                 .font(theme.font(size: 13.5, weight: .semibold))
@@ -190,6 +193,9 @@ struct CrossMouseDevicesBannerCard: View {
 
     var body: some View {
         let kind = pluginsStore.crossMousePromo.devicesBannerKind
+        let official = pluginsStore.crossMouseOfficialPlugin
+        let isBusy = official?.action == .busy
+        let isRetry = official?.action == .retry
         if kind != .none {
             let isOwned = kind == .ownedInstall
             let title = localeStore.t(
@@ -198,9 +204,13 @@ struct CrossMouseDevicesBannerCard: View {
             let desc = localeStore.t(
                 isOwned ? "crossmouse_owned_banner_desc" : "crossmouse_discovery_card_desc"
             )
-            let cta = localeStore.t(
-                isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta"
-            )
+            let cta: String = if isRetry, let label = official?.primaryActionLabel {
+                label
+            } else {
+                localeStore.t(
+                    isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta"
+                )
+            }
 
             VStack(alignment: .leading, spacing: CrossPasteUISize.small2X) {
                 HStack(alignment: .top, spacing: CrossPasteUISize.small2X) {
@@ -220,44 +230,96 @@ struct CrossMouseDevicesBannerCard: View {
                                     : theme.onSurfaceVariant
                             )
                             .fixedSize(horizontal: false, vertical: true)
+
+                        if isBusy, let official {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let pct = official.progressPercent {
+                                    ProgressView(value: Double(pct), total: 100.0)
+                                        .progressViewStyle(.linear)
+                                        .tint(theme.primary)
+                                } else {
+                                    ProgressView()
+                                        .progressViewStyle(.linear)
+                                        .tint(theme.primary)
+                                }
+                                if let progressText = official.progressText {
+                                    Text(progressText)
+                                        .font(theme.font(size: 11.5, weight: .regular))
+                                        .foregroundStyle(
+                                            isOwned
+                                                ? theme.onPrimaryContainer.opacity(0.85)
+                                                : theme.onSurfaceVariant
+                                        )
+                                }
+                            }
+                            .padding(.top, 4)
+                        } else if let errorMsg = official?.errorMessage, !errorMsg.isEmpty {
+                            Text(errorMsg)
+                                .font(theme.font(size: 11.5, weight: .regular))
+                                .foregroundStyle(theme.error)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 2)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Button {
-                        if isOwned {
-                            pluginsStore.dismissCrossMouseOwnedPrompt()
-                        } else {
-                            pluginsStore.dismissCrossMousePromo(dontShowAgain: true)
+                    if !isBusy {
+                        Button {
+                            if isOwned {
+                                pluginsStore.dismissCrossMouseOwnedPrompt()
+                            } else {
+                                pluginsStore.dismissCrossMousePromo(dontShowAgain: true)
+                            }
+                        } label: {
+                            CrossPasteIconView(.close, size: 15)
+                                .foregroundStyle(
+                                    isOwned
+                                        ? theme.onPrimaryContainer.opacity(0.75)
+                                        : theme.onSurfaceVariant
+                                )
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
-                    } label: {
-                        CrossPasteIconView(.close, size: 15)
-                            .foregroundStyle(
-                                isOwned
-                                    ? theme.onPrimaryContainer.opacity(0.75)
-                                    : theme.onSurfaceVariant
-                            )
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .help(localeStore.t("close"))
+                        .accessibilityLabel(localeStore.t("close"))
                     }
-                    .buttonStyle(.plain)
-                    .help(localeStore.t("close"))
-                    .accessibilityLabel(localeStore.t("close"))
                 }
 
-                HStack {
+                HStack(spacing: CrossPasteUISize.small2X) {
                     Spacer(minLength: 0)
-                    Button {
-                        pluginsStore.openCrossMouseInstallURL()
-                        router.navigate(to: .plugins)
-                    } label: {
-                        Text(cta)
-                            .font(theme.font(size: 12.5, weight: .semibold))
-                            .foregroundStyle(theme.onPrimary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(theme.primary))
+                    if isBusy, let official {
+                        if official.canCancel {
+                            Button {
+                                pluginsStore.cancelOfficialPluginInstall(pluginId: official.pluginId)
+                            } label: {
+                                Text(localeStore.t("cancel"))
+                                    .font(theme.font(size: 12.5, weight: .medium))
+                                    .foregroundStyle(
+                                        isOwned ? theme.onPrimaryContainer : theme.onSurfaceVariant
+                                    )
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        Button {
+                            router.navigate(to: .plugins)
+                            pluginsStore.installOrUpdateOfficialPlugin(
+                                pluginId: PluginsStore.crossMousePluginId
+                            )
+                        } label: {
+                            Text(cta)
+                                .font(theme.font(size: 12.5, weight: .semibold))
+                                .foregroundStyle(theme.onPrimary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(theme.primary))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(official?.action == .incompatible)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(CrossPasteUISize.medium)
@@ -279,65 +341,161 @@ struct CrossMouseDevicesBannerCard: View {
 
 // MARK: - Plugins Screen Official Plugins Section
 
-/// Persistent non-intrusive CrossMouse entry shown under "Official plugins" on the Plugins page
-/// whenever CrossMouse is not yet installed (switches copy automatically for owned buyers).
+/// Persistent official plugins section on the Plugins page showing live install, download
+/// progress, SHA-256 verification, retry, enable, open-settings, and update actions.
 struct CrossMouseOfficialPluginSection: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var pluginsStore: PluginsStore
 
     @Environment(\.crossPasteTheme) private var theme
 
-    var body: some View {
-        let kind = pluginsStore.crossMousePromo.pluginsCardKind
-        if kind != .none {
-            let isOwned = kind == .ownedInstall
-            let title = localeStore.t(
-                isOwned ? "crossmouse_owned_banner_title" : "crossmouse_discovery_card_title"
-            )
-            let desc = localeStore.t(
-                isOwned ? "crossmouse_owned_banner_desc" : "crossmouse_discovery_card_desc"
-            )
-            let cta = localeStore.t(
-                isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta"
-            )
+    private var visibleOfficialPlugins: [OfficialPluginViewModel] {
+        pluginsStore.officialPlugins.plugins.filter { item in
+            if item.pluginId == PluginsStore.crossMousePluginId
+                && !item.installed
+                && item.installPhase == .idle
+                && pluginsStore.crossMousePromo.pluginsCardKind == .none
+            {
+                // Avoid flashing trial copy while a signed-in account's entitlements hydrate.
+                return false
+            }
+            return true
+        }
+    }
 
+    var body: some View {
+        let items = visibleOfficialPlugins
+        if !items.isEmpty {
             SettingSectionHeader(
                 title: localeStore.t("crossmouse_official_plugins_section"),
                 topPadding: CrossPasteUISize.medium
             )
 
             SettingSectionCard {
-                HStack(spacing: CrossPasteUISize.medium) {
-                    SettingIconBadge(icon: .`extension`, iconColor: theme.iconColors.purple)
+                ForEach(Array(items.enumerated()), id: \.element.pluginId) { index, item in
+                    if index > 0 {
+                        SettingRowDivider()
+                    }
+                    officialPluginRow(item)
+                }
+            }
+        }
+    }
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(title)
+    @ViewBuilder
+    private func officialPluginRow(_ item: OfficialPluginViewModel) -> some View {
+        let isBusy = item.action == .busy
+        let isStarting = item.action == .starting
+        let isIncompatible = item.action == .incompatible
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: CrossPasteUISize.medium) {
+                SettingIconBadge(icon: .`extension`, iconColor: theme.iconColors.purple)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(item.displayName)
                             .font(theme.font(size: 14, weight: .medium))
                             .foregroundStyle(theme.onSurface)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Text(desc)
+                        if let status = item.secondaryStatusText, !status.isEmpty {
+                            Text(status)
+                                .font(theme.font(size: 11.5, weight: .medium))
+                                .foregroundStyle(
+                                    item.hasUpdate
+                                        ? theme.primary
+                                        : (isIncompatible ? theme.error : theme.onSurfaceVariant)
+                                )
+                                .lineLimit(1)
+                        }
+                    }
+
+                    if !item.description.isEmpty {
+                        Text(item.description)
                             .font(theme.font(size: 12, weight: .regular))
                             .foregroundStyle(theme.onSurfaceVariant)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
+                if isBusy {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        if item.canCancel {
+                            Button {
+                                pluginsStore.cancelOfficialPluginInstall(pluginId: item.pluginId)
+                            } label: {
+                                Text(localeStore.t("cancel"))
+                                    .font(theme.font(size: 12, weight: .medium))
+                                    .foregroundStyle(theme.onSurfaceVariant)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } else if isStarting {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(item.primaryActionLabel)
+                            .font(theme.font(size: 12, weight: .medium))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                    }
+                } else {
                     Button {
-                        pluginsStore.openCrossMouseInstallURL()
+                        pluginsStore.performOfficialPluginPrimaryAction(item)
                     } label: {
-                        Text(cta)
+                        Text(item.primaryActionLabel)
                             .font(theme.font(size: 12.5, weight: .semibold))
-                            .foregroundStyle(theme.onPrimary)
+                            .foregroundStyle(
+                                isIncompatible ? theme.onSurfaceVariant : theme.onPrimary
+                            )
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(Capsule().fill(theme.primary))
+                            .background(
+                                Capsule().fill(
+                                    isIncompatible
+                                        ? theme.onSurface.opacity(0.10)
+                                        : theme.primary
+                                )
+                            )
                     }
                     .buttonStyle(.plain)
+                    .disabled(isIncompatible)
                 }
-                .padding(.horizontal, CrossPasteUISize.medium)
-                .padding(.vertical, 12)
+            }
+
+            if isBusy {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let pct = item.progressPercent {
+                        ProgressView(value: Double(pct), total: 100.0)
+                            .progressViewStyle(.linear)
+                            .tint(theme.primary)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(theme.primary)
+                    }
+                    if let progressText = item.progressText {
+                        Text(progressText)
+                            .font(theme.font(size: 11.5, weight: .regular))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                    }
+                }
+                .padding(.leading, 46)
+            } else if let errorMsg = item.errorMessage, !errorMsg.isEmpty {
+                Text(errorMsg)
+                    .font(theme.font(size: 11.5, weight: .regular))
+                    .foregroundStyle(theme.error)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 46)
             }
         }
+        .padding(.horizontal, CrossPasteUISize.medium)
+        .padding(.vertical, 12)
     }
 }

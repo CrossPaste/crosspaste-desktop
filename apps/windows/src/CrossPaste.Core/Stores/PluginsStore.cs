@@ -51,6 +51,8 @@ public static class PluginApprovalMatcher
 /// </summary>
 public sealed class PluginsStore : IDisposable
 {
+    public const string CrossMousePluginId = "com.crosspaste.mouse";
+
     private readonly IUiDispatcher _dispatcher;
     private readonly Action<string>? _urlOpener;
     private readonly SemaphoreSlim _managementGate = new(1, 1);
@@ -60,12 +62,16 @@ public sealed class PluginsStore : IDisposable
         new(static handle => handle.Cancel());
     private readonly ManagedSubscription<ICrossMousePromoSubscriptionHandle> _promoSubscription =
         new(static handle => handle.Cancel());
+    private readonly ManagedSubscription<IOfficialPluginsSubscriptionHandle> _officialSubscription =
+        new(static handle => handle.Cancel());
     private int _attachEpoch;
     private ulong _appliedRevision;
     private ulong _appliedPromoRevision;
+    private ulong _appliedOfficialRevision;
     private string _pluginsDirectory = string.Empty;
     private IReadOnlyList<PluginItemViewModel> _plugins = Array.Empty<PluginItemViewModel>();
     private CrossMousePromoSnapshot _crossMousePromo = DefaultCrossMousePromoSnapshot();
+    private OfficialPluginsSnapshot _officialPlugins = DefaultOfficialPluginsSnapshot();
     private bool _isReloading;
 
     public static CrossMousePromoSnapshot DefaultCrossMousePromoSnapshot() => new(
@@ -78,11 +84,17 @@ public sealed class PluginsStore : IDisposable
         PluginsCardKind: CrossMousePromoKind.None,
         InstallUrl: "https://crosspaste.com/en/crossmouse");
 
+    public static OfficialPluginsSnapshot DefaultOfficialPluginsSnapshot() => new(
+        Revision: 0,
+        CheckingUpdates: false,
+        Plugins: Array.Empty<OfficialPluginViewModel>());
+
     public PluginsStore(
         IUiDispatcher dispatcher,
         Action<string>? urlOpener = null,
         PluginListSnapshot? initialSnapshot = null,
-        CrossMousePromoSnapshot? initialPromoSnapshot = null)
+        CrossMousePromoSnapshot? initialPromoSnapshot = null,
+        OfficialPluginsSnapshot? initialOfficialSnapshot = null)
     {
         _dispatcher = dispatcher;
         _urlOpener = urlOpener;
@@ -94,16 +106,35 @@ public sealed class PluginsStore : IDisposable
         {
             ApplyPromoSnapshotCore(initialPromoSnapshot);
         }
+        if (initialOfficialSnapshot is not null)
+        {
+            ApplyOfficialPluginsSnapshotCore(initialOfficialSnapshot);
+        }
     }
 
     public event Action? PluginsChanged;
     public event Action? CrossMousePromoChanged;
+    public event Action? OfficialPluginsChanged;
+    public event Action<PluginItemViewModel>? EnableConsentRequested;
 
     public string PluginsDirectory => _pluginsDirectory;
     public IReadOnlyList<PluginItemViewModel> Plugins => _plugins;
     public CrossMousePromoSnapshot CrossMousePromo => _crossMousePromo;
+    public OfficialPluginsSnapshot OfficialPlugins => _officialPlugins;
+    public OfficialPluginViewModel? CrossMouseOfficialPlugin => OfficialPlugin(CrossMousePluginId);
     public bool IsReloading => _isReloading;
     public bool IsAttached => _host is not null;
+
+    public OfficialPluginViewModel? OfficialPlugin(string? pluginId)
+    {
+        if (string.IsNullOrEmpty(pluginId))
+        {
+            return null;
+        }
+
+        return _officialPlugins.Plugins.FirstOrDefault(p =>
+            string.Equals(p.PluginId, pluginId, StringComparison.Ordinal));
+    }
 
     public void Attach(ICrossPasteHost host)
     {
@@ -112,6 +143,7 @@ public sealed class PluginsStore : IDisposable
         var epoch = Interlocked.Increment(ref _attachEpoch);
         _appliedRevision = 0;
         _appliedPromoRevision = 0;
+        _appliedOfficialRevision = 0;
 
         try
         {
@@ -144,6 +176,16 @@ public sealed class PluginsStore : IDisposable
         catch
         {
             // Ignore initial promo query failure; subscription will still deliver updates if attached.
+        }
+
+        try
+        {
+            var currentOfficial = host.CurrentOfficialPlugins();
+            ApplyOfficialPluginsSnapshotCore(currentOfficial);
+        }
+        catch
+        {
+            // Ignore initial official catalog query failure; subscription will deliver updates.
         }
 
         var bridge = new PluginsListenerBridge(_dispatcher, snapshot =>
@@ -190,8 +232,31 @@ public sealed class PluginsStore : IDisposable
             // Ignore promo subscription failure; retain initial snapshot if loaded.
         }
 
+        var officialBridge = new OfficialPluginsListenerBridge(_dispatcher, snapshot =>
+        {
+            if (epoch != Volatile.Read(ref _attachEpoch))
+            {
+                return;
+            }
+
+            if (ApplyOfficialPluginsSnapshotCore(snapshot))
+            {
+                OfficialPluginsChanged?.Invoke();
+            }
+        });
+
+        try
+        {
+            _officialSubscription.Attach(officialBridge, () => host.SubscribeOfficialPlugins(officialBridge));
+        }
+        catch
+        {
+            // Ignore official catalog subscription failure; retain initial snapshot if loaded.
+        }
+
         PluginsChanged?.Invoke();
         CrossMousePromoChanged?.Invoke();
+        OfficialPluginsChanged?.Invoke();
     }
 
     public void Detach()
@@ -199,9 +264,11 @@ public sealed class PluginsStore : IDisposable
         Interlocked.Increment(ref _attachEpoch);
         _subscription.Detach();
         _promoSubscription.Detach();
+        _officialSubscription.Detach();
         _host = null;
         _appliedRevision = 0;
         _appliedPromoRevision = 0;
+        _appliedOfficialRevision = 0;
         _isReloading = false;
     }
 
@@ -211,9 +278,10 @@ public sealed class PluginsStore : IDisposable
     }
 
     /// <summary>
-    /// Rescans the plugins directory and rechecks executable dependencies off the UI thread.
+    /// Rescans the plugins directory, rechecks executable dependencies off the UI thread, and
+    /// refreshes the official plugin catalog.
     /// </summary>
-    public void Reload()
+    public void Reload(bool refreshCatalogForce = false)
     {
         var host = _host;
         if (host is null)
@@ -281,6 +349,228 @@ public sealed class PluginsStore : IDisposable
                 PluginsChanged?.Invoke();
             });
         });
+
+        RefreshOfficialPlugins(force: refreshCatalogForce);
+    }
+
+    /// <summary>
+    /// Refreshes the official plugin catalog off the UI thread.
+    /// </summary>
+    public void RefreshOfficialPlugins(bool force = false)
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return;
+        }
+
+        var epoch = Volatile.Read(ref _attachEpoch);
+        _ = Task.Run(() =>
+        {
+            if (epoch != Volatile.Read(ref _attachEpoch))
+            {
+                return;
+            }
+
+            OfficialPluginsSnapshot? snapshot;
+            try
+            {
+                snapshot = host.RefreshOfficialPlugins(force);
+            }
+            catch
+            {
+                return;
+            }
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (epoch != Volatile.Read(ref _attachEpoch))
+                {
+                    return;
+                }
+
+                if (ApplyOfficialPluginsSnapshotCore(snapshot))
+                {
+                    OfficialPluginsChanged?.Invoke();
+                }
+            });
+        });
+    }
+
+    /// <summary>
+    /// Downloads, verifies, and installs or upgrades an official plugin off the UI thread.
+    /// Runs outside <see cref="_managementGate"/> so cancellation and enable actions never block
+    /// behind an in-flight download.
+    /// </summary>
+    public void InstallOrUpdateOfficialPlugin(string pluginId)
+    {
+        var host = _host;
+        if (host is null || string.IsNullOrWhiteSpace(pluginId))
+        {
+            return;
+        }
+
+        var epoch = Volatile.Read(ref _attachEpoch);
+        _ = Task.Run(() =>
+        {
+            if (epoch != Volatile.Read(ref _attachEpoch))
+            {
+                return;
+            }
+
+            OfficialPluginInstallOutcome? outcome;
+            try
+            {
+                outcome = host.InstallOrUpdateOfficialPlugin(pluginId);
+            }
+            catch
+            {
+                // Host updates official plugin state and emits a localized toast notification.
+                return;
+            }
+
+            if (outcome.RequiresEnableConsent && outcome.PluginForConsent is PluginItemViewModel pluginForConsent)
+            {
+                _dispatcher.TryEnqueue(() =>
+                {
+                    if (epoch != Volatile.Read(ref _attachEpoch))
+                    {
+                        return;
+                    }
+
+                    EnableConsentRequested?.Invoke(pluginForConsent);
+                });
+            }
+        });
+    }
+
+    /// <summary>
+    /// Cancels an active official plugin install/update off the UI thread without acquiring
+    /// <see cref="_managementGate"/>.
+    /// </summary>
+    public void CancelOfficialPluginInstall(string pluginId)
+    {
+        var host = _host;
+        if (host is null || string.IsNullOrWhiteSpace(pluginId))
+        {
+            return;
+        }
+
+        var epoch = Volatile.Read(ref _attachEpoch);
+        _ = Task.Run(() =>
+        {
+            if (epoch != Volatile.Read(ref _attachEpoch))
+            {
+                return;
+            }
+
+            try
+            {
+                host.CancelOfficialPluginInstall(pluginId);
+            }
+            catch
+            {
+                // Non-fatal.
+            }
+        });
+    }
+
+    /// <summary>
+    /// Stops, deletes, and cleans up an installed official plugin off the UI thread.
+    /// </summary>
+    public void UninstallOfficialPlugin(string pluginId)
+    {
+        var host = _host;
+        if (host is null || string.IsNullOrWhiteSpace(pluginId))
+        {
+            return;
+        }
+
+        var epoch = Volatile.Read(ref _attachEpoch);
+        _ = Task.Run(async () =>
+        {
+            PluginListSnapshot? snapshot = null;
+            await _managementGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (epoch != Volatile.Read(ref _attachEpoch))
+                {
+                    return;
+                }
+
+                try
+                {
+                    snapshot = host.UninstallOfficialPlugin(pluginId);
+                }
+                catch
+                {
+                    // Host already emits a localized error notification.
+                }
+            }
+            finally
+            {
+                _managementGate.Release();
+            }
+
+            if (snapshot is null)
+            {
+                return;
+            }
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (epoch != Volatile.Read(ref _attachEpoch))
+                {
+                    return;
+                }
+
+                if (ApplySnapshotCore(snapshot))
+                {
+                    PluginsChanged?.Invoke();
+                }
+            });
+        });
+    }
+
+    /// <summary>
+    /// Dispatches the primary CTA action for an official plugin card or banner.
+    /// </summary>
+    public void PerformOfficialPluginPrimaryAction(OfficialPluginViewModel item)
+    {
+        switch (item.Action)
+        {
+            case OfficialPluginAction.Install:
+            case OfficialPluginAction.Update:
+            case OfficialPluginAction.Retry:
+                InstallOrUpdateOfficialPlugin(item.PluginId);
+                break;
+            case OfficialPluginAction.Enable:
+                var target = _plugins.FirstOrDefault(p =>
+                    (!string.IsNullOrEmpty(item.InstalledDirectory)
+                        && string.Equals(p.DirectoryPath, item.InstalledDirectory, StringComparison.Ordinal))
+                    || string.Equals(p.Id, item.PluginId, StringComparison.Ordinal));
+                if (target is not null && target.Toggleable)
+                {
+                    EnableConsentRequested?.Invoke(target);
+                }
+                break;
+            case OfficialPluginAction.OpenSettings:
+                if (!string.IsNullOrEmpty(item.InstalledDirectory))
+                {
+                    OpenSettings(item.InstalledDirectory);
+                }
+                break;
+            case OfficialPluginAction.Restart:
+                if (!string.IsNullOrEmpty(item.InstalledDirectory))
+                {
+                    RestartServicePlugin(item.InstalledDirectory);
+                }
+                break;
+            case OfficialPluginAction.Starting:
+            case OfficialPluginAction.Busy:
+            case OfficialPluginAction.Incompatible:
+                break;
+        }
     }
 
     /// <summary>
@@ -711,6 +1001,25 @@ public sealed class PluginsStore : IDisposable
 
         _appliedPromoRevision = snapshot.Revision;
         _crossMousePromo = snapshot;
+        return true;
+    }
+
+    private bool ApplyOfficialPluginsSnapshotCore(OfficialPluginsSnapshot snapshot)
+    {
+        if (snapshot.Revision < _appliedOfficialRevision)
+        {
+            return false;
+        }
+
+        if (snapshot.Revision == _appliedOfficialRevision
+            && _officialPlugins.CheckingUpdates == snapshot.CheckingUpdates
+            && _officialPlugins.Plugins.SequenceEqual(snapshot.Plugins))
+        {
+            return false;
+        }
+
+        _appliedOfficialRevision = snapshot.Revision;
+        _officialPlugins = snapshot;
         return true;
     }
 }

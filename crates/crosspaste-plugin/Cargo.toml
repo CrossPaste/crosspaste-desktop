@@ -12,12 +12,17 @@ crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-platform = { path = "../crosspaste-platform" }
 crosspaste-storage = { path = "../crosspaste-storage" }
+flate2 = { workspace = true }
 indexmap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
 tracing = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
+zip = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

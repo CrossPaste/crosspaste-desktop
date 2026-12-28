@@ -31,6 +31,7 @@ pub mod network_interfaces;
 pub mod network_profile;
 pub mod notification_center;
 pub mod notifications;
+pub mod official_plugins;
 pub mod plugins;
 mod relative_time;
 pub mod rich_text;
@@ -276,6 +277,11 @@ pub use notification_center::{
 pub use notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationListener, NotificationMessageType,
     NotificationService, NotificationSubscriptionHandle, UiNotification,
+};
+pub use official_plugins::{
+    OfficialPluginAction, OfficialPluginInstallOutcome, OfficialPluginInstallPhase,
+    OfficialPluginViewModel, OfficialPluginsListener, OfficialPluginsService,
+    OfficialPluginsSnapshot, OfficialPluginsSubscriptionHandle,
 };
 pub use plugins::{
     PluginActionViewModel, PluginItemViewModel, PluginListSnapshot, PluginRunResult,

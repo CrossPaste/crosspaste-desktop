@@ -512,6 +512,10 @@ impl CrossMousePromoService {
         self.snapshot_tx.borrow().clone()
     }
 
+    pub(crate) fn subscribe_watch(&self) -> watch::Receiver<CrossMousePromoSnapshot> {
+        self.snapshot_tx.subscribe()
+    }
+
     pub fn subscribe(
         &self,
         listener: Arc<dyn CrossMousePromoListener>,

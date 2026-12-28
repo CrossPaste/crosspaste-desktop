@@ -95,6 +95,31 @@ impl MainWindowController {
         }
     }
 
+    pub fn on_official_plugins_updated(self: &Rc<Self>) {
+        let should_dismiss_uninstall = matches!(
+            self.active_app_modal.borrow().as_ref(),
+            Some(ActiveAppModal::UninstallOfficialPlugin(pending))
+                if !self
+                    .stores
+                    .plugins
+                    .borrow()
+                    .official_plugin(&pending.plugin_id)
+                    .is_some_and(|item| item.can_uninstall)
+        );
+        if should_dismiss_uninstall {
+            self.close_app_modal();
+        }
+        if self.should_skip_background_render() {
+            return;
+        }
+        if matches!(
+            self.router.borrow().current_route(),
+            MainWindowRoute::Devices | MainWindowRoute::Plugins
+        ) {
+            self.render_content();
+        }
+    }
+
     pub fn on_account_updated(self: &Rc<Self>) {
         let (signed_in, removed_from_account) = {
             let store = self.stores.account.borrow();
@@ -590,6 +615,24 @@ impl MainWindowController {
                         .apply_promo_snapshot(snapshot);
                     if changed || self.rendered_crossmouse_promo_modal.get() {
                         self.on_crossmouse_promo_updated();
+                    }
+                }
+                MainEvent::OfficialPluginsUpdated(snapshot) => {
+                    if self
+                        .stores
+                        .plugins
+                        .borrow_mut()
+                        .apply_official_snapshot(snapshot)
+                    {
+                        self.on_official_plugins_updated();
+                    }
+                }
+                MainEvent::OfficialPluginInstallFinished(result) => {
+                    if let Ok(outcome) = result
+                        && outcome.requires_enable_consent
+                        && let Some(plugin) = outcome.plugin_for_consent
+                    {
+                        self.open_app_modal(ActiveAppModal::EnablePlugin(plugin));
                     }
                 }
                 MainEvent::McpSettingsUpdateFinished(res) => {

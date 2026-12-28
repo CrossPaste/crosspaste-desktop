@@ -354,6 +354,102 @@ final class PluginsRuntimeTests: XCTestCase {
         XCTAssertEqual(store.crossMousePromo.pluginsCardKind, .ownedInstall)
         store.detach()
     }
+
+    @MainActor
+    func testOfficialPluginInstallOpensConsentAndSupportsCancelAndUninstall() async {
+        let host = PluginsProbeHost()
+        let installedMouse = PluginItemViewModel(
+            directoryPath: "/tmp/plugins/com.crosspaste.mouse",
+            directoryName: "com.crosspaste.mouse",
+            id: "com.crosspaste.mouse",
+            version: "0.1.0",
+            runtime: "service",
+            isService: true,
+            displayName: "CrossMouse",
+            statusText: "0.1.0 · Background service",
+            hasErrorStatus: false,
+            pasteTypes: [],
+            supportedKinds: [],
+            hosts: [],
+            capabilities: ["devices.read", "peer.psk", "clipboard.sync", "account.read"],
+            capabilityLabels: ["Devices"],
+            actions: [],
+            enabled: false,
+            toggleable: true,
+            runnable: false,
+            serviceStatus: .stopped,
+            hasSettingsUi: false,
+            canRestart: false
+        )
+        let officialView = OfficialPluginViewModel(
+            pluginId: "com.crosspaste.mouse",
+            displayName: "CrossMouse",
+            description: "Share mouse & keyboard",
+            installed: false,
+            installedDirectory: nil,
+            installedVersion: nil,
+            latestVersion: "0.1.0",
+            hasUpdate: false,
+            action: .install,
+            primaryActionLabel: "Install",
+            secondaryStatusText: "v0.1.0",
+            installPhase: .idle,
+            progressPercent: nil,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            progressText: nil,
+            errorMessage: nil,
+            canCancel: false,
+            canUninstall: false,
+            learnMoreUrl: "https://crosspaste.com/en/crossmouse"
+        )
+        host.currentOfficialSnapshot = OfficialPluginsSnapshot(
+            revision: 2,
+            checkingUpdates: false,
+            plugins: [officialView]
+        )
+        host.installOutcome = OfficialPluginInstallOutcome(
+            pluginId: "com.crosspaste.mouse",
+            version: "0.1.0",
+            directoryPath: installedMouse.directoryPath,
+            wasUpgrade: false,
+            autoEnabled: false,
+            requiresEnableConsent: true,
+            pluginForConsent: installedMouse
+        )
+        host.uninstalledSnapshot = PluginListSnapshot(
+            revision: 5,
+            pluginsDirectory: "/tmp/plugins",
+            plugins: []
+        )
+
+        let store = PluginsStore()
+        store.attach(host: host)
+        XCTAssertEqual(store.crossMouseOfficialPlugin?.action, .install)
+
+        store.performOfficialPluginPrimaryAction(officialView)
+        let deadline = Date().addingTimeInterval(2.0)
+        while store.pendingEnablePlugin == nil && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(host.lastInstalledOfficialPluginId, "com.crosspaste.mouse")
+        XCTAssertEqual(store.pendingEnablePlugin?.id, "com.crosspaste.mouse")
+
+        store.cancelOfficialPluginInstall(pluginId: "com.crosspaste.mouse")
+        let cancelDeadline = Date().addingTimeInterval(2.0)
+        while host.lastCancelledOfficialPluginId == nil && Date() < cancelDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(host.lastCancelledOfficialPluginId, "com.crosspaste.mouse")
+
+        store.uninstallOfficialPlugin(pluginId: "com.crosspaste.mouse")
+        let uninstallDeadline = Date().addingTimeInterval(2.0)
+        while host.lastUninstalledOfficialPluginId == nil && Date() < uninstallDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(host.lastUninstalledOfficialPluginId, "com.crosspaste.mouse")
+        store.detach()
+    }
 }
 
 private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
@@ -366,6 +462,9 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     var currentPromoSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
     var dismissedPromoSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
     var dismissedOwnedSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
+    var currentOfficialSnapshot = PluginsStore.defaultOfficialPluginsSnapshot()
+    var installOutcome: OfficialPluginInstallOutcome?
+    var uninstalledSnapshot = PluginListSnapshot(revision: 5, pluginsDirectory: "/tmp/plugins", plugins: [])
 
     var lastEnabledPath: String?
     var lastEnabledValue: Bool?
@@ -375,6 +474,9 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     var lastRunActionId: String?
     var lastRestartedPath: String?
     var lastDismissPromoDontShowAgain: Bool?
+    var lastInstalledOfficialPluginId: String?
+    var lastCancelledOfficialPluginId: String?
+    var lastUninstalledOfficialPluginId: String?
     var markPromoShownCallCount: Int = 0
     var dismissOwnedPromptCallCount: Int = 0
     var onOpenServicePluginSettings: (@Sendable (String) -> Void)?
@@ -447,6 +549,36 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
         defer { lock.unlock() }
         dismissOwnedPromptCallCount += 1
         return dismissedOwnedSnapshot
+    }
+    func currentOfficialPlugins() throws -> OfficialPluginsSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentOfficialSnapshot
+    }
+    func refreshOfficialPlugins(force: Bool) throws -> OfficialPluginsSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentOfficialSnapshot
+    }
+    func installOrUpdateOfficialPlugin(pluginId: String) throws -> OfficialPluginInstallOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        lastInstalledOfficialPluginId = pluginId
+        guard let outcome = installOutcome else {
+            throw NSError(domain: "PluginsProbeHost", code: 1)
+        }
+        return outcome
+    }
+    func cancelOfficialPluginInstall(pluginId: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        lastCancelledOfficialPluginId = pluginId
+    }
+    func uninstallOfficialPlugin(pluginId: String) throws -> PluginListSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        lastUninstalledOfficialPluginId = pluginId
+        return uninstalledSnapshot
     }
 
     // Minimal stubs for unused AppHostProtocol members

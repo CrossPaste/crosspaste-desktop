@@ -467,7 +467,8 @@ fn assert_xvfb_glib_idle_add_once_defers_sync_plugins_attach_drain() {
     use crate::stores::CancelableSubscription;
     use crate::stores::plugins_store::{PluginsHost, PluginsStore};
     use crosspaste_ui_core::{
-        CrossMousePromoListener, CrossMousePromoSnapshot, PluginListSnapshot, PluginsListener,
+        CrossMousePromoListener, CrossMousePromoSnapshot, OfficialPluginsListener,
+        OfficialPluginsSnapshot, PluginListSnapshot, PluginsListener,
     };
 
     struct NoopSub;
@@ -496,6 +497,17 @@ fn assert_xvfb_glib_idle_add_once_defers_sync_plugins_attach_drain() {
         fn subscribe_crossmouse_promo(
             &self,
             _listener: Arc<dyn CrossMousePromoListener>,
+        ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+            Ok(Box::new(NoopSub))
+        }
+
+        fn current_official_plugins(&self) -> Result<OfficialPluginsSnapshot, UiError> {
+            Ok(OfficialPluginsSnapshot::default())
+        }
+
+        fn subscribe_official_plugins(
+            &self,
+            _listener: Arc<dyn OfficialPluginsListener>,
         ) -> Result<Box<dyn CancelableSubscription>, UiError> {
             Ok(Box::new(NoopSub))
         }

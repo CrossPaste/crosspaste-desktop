@@ -1678,6 +1678,51 @@ button.cp-crossmouse-dismiss-btn:hover {{
     background-color: alpha({on_surface}, 0.08);
 }}
 
+.cp-official-plugin-version {{
+    color: {on_surface_variant};
+    font-size: 11.5px;
+    font-weight: 500;
+}}
+
+.cp-official-plugin-version.cp-update-accent {{
+    color: {primary};
+}}
+
+.cp-official-plugin-progress-text {{
+    color: {on_surface_variant};
+    font-size: 11.5px;
+}}
+
+.cp-official-plugin-progress trough {{
+    min-height: 4px;
+    border-radius: 2px;
+    background-color: alpha({on_surface}, 0.12);
+}}
+
+.cp-official-plugin-progress progress {{
+    min-height: 4px;
+    border-radius: 2px;
+    background-color: {primary};
+}}
+
+button.cp-plugin-update-pill {{
+    padding: 4px 10px;
+    min-height: 24px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary};
+    color: {on_primary};
+    border: none;
+    box-shadow: none;
+    font-size: 11.5px;
+    font-weight: 600;
+}}
+
+button.cp-plugin-update-pill:hover {{
+    background-image: none;
+    opacity: 0.92;
+}}
+
 "#
     );
 }

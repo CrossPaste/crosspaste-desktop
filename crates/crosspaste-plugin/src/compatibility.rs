@@ -117,16 +117,10 @@ pub fn check_plugin_compatibility(
             "platforms.{platform_key}.command is empty"
         )));
     }
-    if let Some(min_app_version) = &manifest.min_app_version {
-        let required = parse_lenient_semver(min_app_version);
-        let current =
-            parse_lenient_semver(&environment.app_version).map(LenientSemVer::without_suffixes);
-        // An unparsable app version (dev builds) never blocks a plugin.
-        if let (Some(required), Some(current)) = (required, current)
-            && current < required
-        {
-            return Some(PluginProblem::AppTooOld(min_app_version.clone()));
-        }
+    if let Some(min_app_version) = &manifest.min_app_version
+        && let Some(problem) = check_min_app_version(min_app_version, &environment.app_version)
+    {
+        return Some(problem);
     }
     if manifest.is_process() && PluginOutput::from_wire_name(&manifest.output).is_none() {
         return Some(PluginProblem::UnsupportedOutput(manifest.output.clone()));
@@ -237,9 +231,35 @@ fn validate_manifest(manifest: &PluginManifest) -> Option<PluginProblem> {
     None
 }
 
+/// Checks `min_app_version` against the host `app_version`, returning [`PluginProblem::AppTooOld`]
+/// when both parse and the current app version (ignoring pre-release suffixes like `-dev`) is older.
+pub fn check_min_app_version(min_app_version: &str, app_version: &str) -> Option<PluginProblem> {
+    let required = parse_lenient_semver(min_app_version);
+    let current = parse_lenient_semver(app_version).map(LenientSemVer::without_suffixes);
+    if let (Some(required), Some(current)) = (required, current)
+        && current < required
+    {
+        return Some(PluginProblem::AppTooOld(min_app_version.to_owned()));
+    }
+    None
+}
+
+/// Compares two plugin SemVer strings using lenient SemVer semantics.
+/// Returns `None` if either version fails to parse.
+pub fn compare_plugin_versions(left: &str, right: &str) -> Option<Ordering> {
+    let a = parse_lenient_semver(left)?;
+    let b = parse_lenient_semver(right)?;
+    Some(a.cmp(&b))
+}
+
+/// Returns `true` when both versions parse and `candidate` is strictly newer than `installed`.
+pub fn is_newer_plugin_version(candidate: &str, installed: &str) -> bool {
+    compare_plugin_versions(candidate, installed) == Some(Ordering::Greater)
+}
+
 /// Matches Kotlin `Regex("[A-Za-z0-9][A-Za-z0-9._-]*")` and additionally rejects `".."` so
 /// per-plugin directories such as `plugin-data/<id>` can never traverse out of their root.
-fn is_valid_plugin_id(id: &str) -> bool {
+pub fn is_valid_plugin_id(id: &str) -> bool {
     if id.contains("..") {
         return false;
     }
@@ -255,7 +275,7 @@ fn is_valid_plugin_id(id: &str) -> bool {
 
 /// Lenient SemVer matching Kotlin `io.github.z4kn4fein.semver.toVersionOrNull(strict = false)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LenientSemVer {
+pub(crate) struct LenientSemVer {
     major: u64,
     minor: u64,
     patch: u64,
@@ -303,7 +323,7 @@ fn compare_pre_release(a: &[String], b: &[String]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-fn parse_lenient_semver(input: &str) -> Option<LenientSemVer> {
+pub(crate) fn parse_lenient_semver(input: &str) -> Option<LenientSemVer> {
     if input.is_empty() {
         return None;
     }

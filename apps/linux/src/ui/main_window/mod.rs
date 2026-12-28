@@ -32,6 +32,7 @@ use crosspaste_ui_core::{
     AccountActionOutcome, AddDeviceOutcome, ChangelogEntry, CliInstallResult, CliToolStatus,
     CrossMousePromoSnapshot, DroppedPastePayload, EmailCodeStartOutcome, ExportRequest,
     ExportResult, ImportResult, LocaleInfo, NotificationCenterSnapshot, NotificationMessageType,
+    OfficialPluginInstallOutcome, OfficialPluginViewModel, OfficialPluginsSnapshot,
     PairingSessionState, PairingV3UiError, PairingV3UiResult, PasteKind, PluginEnableApproval,
     PluginItemViewModel, SettingsPatch, SettingsSnapshot, ShortcutAction, ShortcutKeyViewModel,
     ShortcutUpdateResult, StorageStatisticsViewModel, TextArg, ThemePalette, UiError,
@@ -97,6 +98,7 @@ pub struct PendingConfirmModal {
 #[derive(Clone)]
 pub enum ActiveAppModal {
     EnablePlugin(PluginItemViewModel),
+    UninstallOfficialPlugin(OfficialPluginViewModel),
     ClearSavedNotifications,
     SetShortcut {
         action: ShortcutAction,
@@ -116,6 +118,8 @@ pub enum MainEvent {
     SavedNotificationsClearResult(Result<NotificationCenterSnapshot, UiError>),
     PluginsReloadFinished(Result<(), UiError>),
     CrossMousePromoUpdated(CrossMousePromoSnapshot),
+    OfficialPluginsUpdated(OfficialPluginsSnapshot),
+    OfficialPluginInstallFinished(Result<OfficialPluginInstallOutcome, UiError>),
     McpSettingsUpdateFinished(Result<Box<SettingsSnapshot>, String>),
     OcrLanguageSaveFinished(Result<Box<SettingsSnapshot>, String>),
     StorageStats {

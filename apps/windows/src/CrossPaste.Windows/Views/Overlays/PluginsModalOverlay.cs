@@ -26,6 +26,7 @@ internal sealed partial class PluginsModalOverlay : Grid
     private ThemePalette _palette;
     private string? _fontUri;
     private PluginItemViewModel? _pendingEnablePlugin;
+    private OfficialPluginViewModel? _pendingUninstallPlugin;
     private bool _showingCrossMouseModal;
     private bool _wasOpen;
     private bool _detached;
@@ -52,20 +53,23 @@ internal sealed partial class PluginsModalOverlay : Grid
 
         _pluginsStore.PluginsChanged += OnPluginsChanged;
         _pluginsStore.CrossMousePromoChanged += OnCrossMousePromoChanged;
+        _pluginsStore.OfficialPluginsChanged += OnOfficialPluginsChanged;
         Refresh();
     }
 
     public event Action<bool>? ModalOpenChanged;
 
     public bool IsEnableConsentOpen => _pendingEnablePlugin is not null;
+    public bool IsBlockingPluginModalOpen =>
+        _pendingEnablePlugin is not null || _pendingUninstallPlugin is not null;
     public bool IsShowingCrossMouseModal => _showingCrossMouseModal;
 
     private bool ShouldShowCrossMouseModal =>
-        _pendingEnablePlugin is null
+        !IsBlockingPluginModalOpen
         && _pluginsStore.CrossMousePromo.ShowContextualModal
         && _isCrossMouseModalBlocked?.Invoke() != true;
 
-    public bool IsModalOpen => IsEnableConsentOpen || ShouldShowCrossMouseModal;
+    public bool IsModalOpen => IsBlockingPluginModalOpen || ShouldShowCrossMouseModal;
 
     public void ShowEnableConsent(PluginItemViewModel plugin)
     {
@@ -74,15 +78,29 @@ internal sealed partial class PluginsModalOverlay : Grid
             return;
         }
 
+        _pendingUninstallPlugin = null;
         _pendingEnablePlugin = plugin;
+        Refresh();
+    }
+
+    public void ShowUninstallConfirm(OfficialPluginViewModel plugin)
+    {
+        if (_detached || !plugin.CanUninstall)
+        {
+            return;
+        }
+
+        _pendingEnablePlugin = null;
+        _pendingUninstallPlugin = plugin;
         Refresh();
     }
 
     public void Dismiss()
     {
-        if (_pendingEnablePlugin is not null)
+        if (_pendingEnablePlugin is not null || _pendingUninstallPlugin is not null)
         {
             _pendingEnablePlugin = null;
+            _pendingUninstallPlugin = null;
             Refresh();
         }
     }
@@ -117,8 +135,8 @@ internal sealed partial class PluginsModalOverlay : Grid
 
         var wasShowingCrossMouseModal = _showingCrossMouseModal;
         var showCrossMouseModal = ShouldShowCrossMouseModal;
-        _showingCrossMouseModal = _pendingEnablePlugin is null && showCrossMouseModal;
-        var isOpen = _pendingEnablePlugin is not null || showCrossMouseModal;
+        _showingCrossMouseModal = !IsBlockingPluginModalOpen && showCrossMouseModal;
+        var isOpen = IsBlockingPluginModalOpen || showCrossMouseModal;
         Visibility = isOpen ? Visibility.Visible : Visibility.Collapsed;
         IsHitTestVisible = isOpen;
 
@@ -135,6 +153,20 @@ internal sealed partial class PluginsModalOverlay : Grid
             Children.Add(scrim);
 
             Children.Add(BuildEnablePluginCard(plugin));
+        }
+        else if (_pendingUninstallPlugin is OfficialPluginViewModel uninstallPlugin)
+        {
+            var scrim = new Border
+            {
+                Background = new SolidColorBrush(Colors.Black)
+                {
+                    Opacity = _palette.IsDark ? 0.45 : 0.25,
+                },
+            };
+            scrim.Tapped += (_, _) => Dismiss();
+            Children.Add(scrim);
+
+            Children.Add(BuildUninstallPluginCard(uninstallPlugin));
         }
         else if (showCrossMouseModal)
         {
@@ -178,17 +210,32 @@ internal sealed partial class PluginsModalOverlay : Grid
         _showingCrossMouseModal = false;
         _pluginsStore.PluginsChanged -= OnPluginsChanged;
         _pluginsStore.CrossMousePromoChanged -= OnCrossMousePromoChanged;
+        _pluginsStore.OfficialPluginsChanged -= OnOfficialPluginsChanged;
         PreviewKeyDown -= OnOverlayPreviewKeyDown;
     }
 
     private void OnCrossMousePromoChanged()
     {
-        if (_detached || _pendingEnablePlugin is not null)
+        if (_detached || IsBlockingPluginModalOpen)
         {
             return;
         }
 
         Refresh();
+    }
+
+    private void OnOfficialPluginsChanged()
+    {
+        if (_detached || _pendingUninstallPlugin is null)
+        {
+            return;
+        }
+
+        var latest = _pluginsStore.OfficialPlugin(_pendingUninstallPlugin.PluginId);
+        if (latest is null || !latest.CanUninstall)
+        {
+            Dismiss();
+        }
     }
 
     private void OnPluginsChanged()
@@ -211,7 +258,7 @@ internal sealed partial class PluginsModalOverlay : Grid
         if (e.Key == VirtualKey.Escape && IsModalOpen)
         {
             e.Handled = true;
-            if (_pendingEnablePlugin is not null)
+            if (IsBlockingPluginModalOpen)
             {
                 Dismiss();
             }
@@ -451,9 +498,9 @@ internal sealed partial class PluginsModalOverlay : Grid
         };
         primaryBtn.Click += (_, _) =>
         {
-            _pluginsStore.OpenCrossMouseInstallUrl();
             _pluginsStore.DismissCrossMousePromo(dontShowAgain: false);
             _onNavigateToPlugins?.Invoke();
+            _pluginsStore.InstallOrUpdateOfficialPlugin(PluginsStore.CrossMousePluginId);
         };
         stack.Children.Add(primaryBtn);
 
@@ -489,6 +536,82 @@ internal sealed partial class PluginsModalOverlay : Grid
             Padding = new Thickness(24),
             CornerRadius = new CornerRadius(24),
             Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHigh),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = stack,
+        };
+        card.Tapped += (_, e) => e.Handled = true;
+        return card;
+    }
+
+    private Border BuildUninstallPluginCard(OfficialPluginViewModel plugin)
+    {
+        var fontFamily = ThemeBrushHelper.ResolveFontFamily(_fontUri);
+
+        var stack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 16,
+        };
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = _localeStore.T("plugin_official_uninstall_confirm_title", ("name", plugin.DisplayName)),
+            FontFamily = fontFamily,
+            FontSize = 17,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = _localeStore.T("plugin_official_uninstall_confirm_desc", ("name", plugin.DisplayName)),
+            FontFamily = fontFamily,
+            FontSize = 13,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        var cancelBtn = DialogComponents.CreateDialogButton(
+            _palette,
+            _fontUri,
+            _localeStore.T("cancel"),
+            CrossPasteDialogButtonType.Text,
+            Dismiss);
+
+        var uninstallBtn = DialogComponents.CreateDialogButton(
+            _palette,
+            _fontUri,
+            _localeStore.T("plugin_official_uninstall"),
+            CrossPasteDialogButtonType.Error,
+            () =>
+            {
+                var pluginId = plugin.PluginId;
+                Dismiss();
+                _pluginsStore.UninstallOfficialPlugin(pluginId);
+            });
+
+        _primaryFocusTarget = cancelBtn.Button;
+
+        var buttonRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+        };
+        buttonRow.Children.Add(cancelBtn.Button);
+        buttonRow.Children.Add(uninstallBtn.Button);
+        stack.Children.Add(buttonRow);
+
+        var card = new Border
+        {
+            Width = 360,
+            Padding = new Thickness(24),
+            CornerRadius = new CornerRadius(16),
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.Ui.SectionCardBackground),
             BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant),
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Center,
