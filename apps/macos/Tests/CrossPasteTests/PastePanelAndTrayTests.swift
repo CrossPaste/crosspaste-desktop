@@ -347,6 +347,99 @@ final class PastePanelAndTrayTests: XCTestCase {
     }
 
     @MainActor
+    func testPerTargetBundleIdentifierAutoPasteGatingForSelectedApps() async {
+        // Simulates macOS 27.3 "Choose Apps" mode where AXIsProcessTrusted() is true (at least
+        // one app allowed), Safari is allowed, and Terminal / unbundled processes are disallowed.
+        let perAppChecker = PerTargetAccessibilityChecker(allowedBundleIds: ["com.apple.Safari"])
+        let localeStore = LocaleStore(initialLocale: "en")
+        let host = PastePanelProbeHost()
+        let item = makeCard(id: 301, kind: .text, preview: "Scoped paste")
+
+        // 1. PastePanelStore: allowed frontmost app pastes automatically.
+        let allowedSpy = RecordingPasteKeystrokeDispatcher()
+        let allowedStore = PastePanelStore(
+            localeStore: localeStore,
+            permissionChecker: perAppChecker,
+            keystrokeDispatcher: allowedSpy,
+            frontmostBundleIdentifierProvider: { "com.apple.Safari" },
+            repeatPressGuardNanoseconds: 0
+        )
+        allowedStore.attachHostForTesting(host)
+        let allowedExp = expectation(description: "allowed target auto-pastes")
+        allowedStore.paste(item: item) { outcome in
+            XCTAssertEqual(outcome, .pastedAutomatically(pasteId: 301))
+            allowedExp.fulfill()
+        }
+        await fulfillment(of: [allowedExp], timeout: 2.0)
+        XCTAssertEqual(allowedSpy.commandVCount, 1)
+
+        // 2. PastePanelStore: disallowed frontmost app degrades cleanly to manual paste.
+        let deniedSpy = RecordingPasteKeystrokeDispatcher()
+        let deniedStore = PastePanelStore(
+            localeStore: localeStore,
+            permissionChecker: perAppChecker,
+            keystrokeDispatcher: deniedSpy,
+            frontmostBundleIdentifierProvider: { "com.apple.Terminal" },
+            repeatPressGuardNanoseconds: 0
+        )
+        deniedStore.attachHostForTesting(host)
+        let deniedExp = expectation(description: "disallowed target degrades to manual paste")
+        deniedStore.paste(item: item) { outcome in
+            XCTAssertEqual(outcome, .copiedManualPasteRequired(pasteId: 301))
+            deniedExp.fulfill()
+        }
+        await fulfillment(of: [deniedExp], timeout: 2.0)
+        XCTAssertEqual(deniedSpy.commandVCount, 0)
+
+        // 3. PasteActionController: enforces targetBundleIdentifier for allowed vs disallowed/nil targets.
+        let controllerSpy = RecordingPasteKeystrokeDispatcher()
+        let controller = PasteActionController(
+            permissionChecker: perAppChecker,
+            keystrokeDispatcher: controllerSpy,
+            focusRestoreDelay: .zero,
+            focusPollInterval: .milliseconds(1),
+            focusRestoreTimeout: .milliseconds(50),
+            waitForModifiersRelease: {}
+        )
+
+        let allowedControllerExp = expectation(description: "controller auto-pastes into allowed app")
+        controller.performPaste(
+            pasteId: 301,
+            mode: .default,
+            host: host,
+            onBeforeFocusRestore: {},
+            restoreFocus: { true },
+            isTargetFrontmost: { true },
+            onComplete: { result in
+                XCTAssertEqual(result, .pastedAutomatically(pasteId: 301))
+                allowedControllerExp.fulfill()
+            },
+            targetBundleIdentifier: "com.apple.Safari"
+        )
+        await fulfillment(of: [allowedControllerExp], timeout: 2.0)
+        XCTAssertEqual(controllerSpy.commandVCount, 1)
+
+        for disallowedTarget in ["com.apple.Terminal", nil] as [String?] {
+            let deniedControllerExp = expectation(description: "controller degrades for \(disallowedTarget ?? "nil")")
+            controller.performPaste(
+                pasteId: 301,
+                mode: .default,
+                host: host,
+                onBeforeFocusRestore: {},
+                restoreFocus: { true },
+                isTargetFrontmost: { true },
+                onComplete: { result in
+                    XCTAssertEqual(result, .copiedManualPasteRequired(pasteId: 301))
+                    deniedControllerExp.fulfill()
+                },
+                targetBundleIdentifier: disallowedTarget
+            )
+            await fulfillment(of: [deniedControllerExp], timeout: 2.0)
+        }
+        XCTAssertEqual(controllerSpy.commandVCount, 1)
+    }
+
+    @MainActor
     func testPastePanelStorePaginationAppendsAndDeduplicates() async {
         let localeStore = LocaleStore(initialLocale: "en")
         let item1 = makeCard(id: 1, kind: .text, preview: "One")
@@ -815,6 +908,18 @@ final class PastePanelAndTrayTests: XCTestCase {
 private struct StaticAccessibilityChecker: AccessibilityPermissionChecking {
     let trusted: Bool
     func isAccessibilityTrusted() -> Bool { trusted }
+}
+
+private struct PerTargetAccessibilityChecker: AccessibilityPermissionChecking {
+    let allowedBundleIds: Set<String>
+    func isAccessibilityTrusted() -> Bool { !allowedBundleIds.isEmpty }
+    func isAccessibilityTrusted(forTargetBundleIdentifier bundleIdentifier: String?) -> Bool {
+        guard let bundleIdentifier else { return false }
+        return allowedBundleIds.contains(bundleIdentifier)
+    }
+    func accessibilityTrustScope() -> AccessibilityTrustScope {
+        allowedBundleIds.isEmpty ? .denied : .selectedApplications
+    }
 }
 
 private final class RecordingPasteKeystrokeDispatcher: PasteKeystrokeDispatching, @unchecked Sendable {

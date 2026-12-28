@@ -170,6 +170,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private let pastePanelController: PastePanelWindowController
     private let fallbackHUD: FallbackHUD
     private let networkMonitor = MacOSNetworkStateMonitor()
+    private let accessibilityPermissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker()
     private let pasteKeystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher()
     private let dropIngestQueue = DispatchQueue(
         label: "com.crosspaste.macos.drop-ingest",
@@ -735,16 +736,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                     || self.updateStore.showUpdateDialog
                 let hasBlockingModal = hasHigherPriorityModal
                     || self.shortcutsStore.showGrantAccessibilityDialog
-                    || self.settingsStore.isShowingGrantAccessibilityPrompt(
-                        hasBlockingModal: hasHigherPriorityModal
-                    )
-                let cliBlocked = hasBlockingModal
-                    || self.settingsStore.isAccessibilityStartupPromptPendingOrShowing(
-                        hasBlockingModal: hasHigherPriorityModal
-                    )
                 if self.mainWindowController.hasAttachedSheet
                     || hasBlockingModal
-                    || self.settingsStore.isShowingInstallCliPrompt(hasBlockingModal: cliBlocked)
+                    || self.settingsStore.isShowingInstallCliPrompt(hasBlockingModal: hasBlockingModal)
                 {
                     return event
                 }
@@ -877,6 +871,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let pasteKeys = shortcutsStore.keys(for: .paste)
         let pasteSpec = MacShortcutKeyMapper.cgEventSpec(for: pasteKeys)
             ?? (keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+        let targetBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let checker = accessibilityPermissionChecker
         let dispatcher = pasteKeystrokeDispatcher
 
         ClipboardWriteQueue.shared.async { [weak self] in
@@ -889,7 +885,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                     return
                 }
 
-                let isTrusted = AXIsProcessTrusted()
+                let isTrusted = checker.isAccessibilityTrusted(
+                    forTargetBundleIdentifier: targetBundleIdentifier
+                )
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     defer { self.isShortcutPasteInFlight = false }

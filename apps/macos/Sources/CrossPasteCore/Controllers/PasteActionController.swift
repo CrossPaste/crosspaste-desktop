@@ -2,10 +2,98 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import CrossPasteFFI
+import Darwin
 import Foundation
+
+/// Granular auto-paste / Accessibility trust scope for CrossPaste on macOS.
+///
+/// On macOS 27.3+, Apple split Accessibility into assistive-tech-only `Accessibility` and
+/// `System & App Protection Override`, where users may grant either global control
+/// (`.allApplications`) or per-app access via "Choose Apps" (`.selectedApplications`).
+public enum AccessibilityTrustScope: Equatable, Sendable {
+    /// Authorized to control all applications (on macOS < 27.3, equivalent to `AXIsProcessTrusted()`).
+    case allApplications
+    /// macOS 27.3+ per-app grant: authorized for at least one chosen app, not globally.
+    case selectedApplications
+    /// Not authorized to simulate paste keystrokes into other apps.
+    case denied
+}
+
+/// Classifies the macOS System Settings Privacy & Security pane naming for
+/// `kTCCServiceAccessibility` across OS releases so in-app instructions match the user's OS UI.
+public enum MacOSAutoPastePermissionPane: Equatable, Sendable {
+    /// macOS ≤ 26 (Tahoe and earlier): Privacy & Security > Accessibility.
+    case accessibilityLegacy
+    /// macOS 27.0 – 27.2: Privacy & Security > Device Control and Data Access.
+    case deviceControlAndDataAccess
+    /// macOS ≥ 27.3: Privacy & Security > System & App Protection Override.
+    case systemAndAppProtectionOverride
+
+    public static func resolve(
+        for version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> Self {
+        if version.majorVersion > 27 || (version.majorVersion == 27 && version.minorVersion >= 3) {
+            return .systemAndAppProtectionOverride
+        }
+        if version.majorVersion == 27 {
+            return .deviceControlAndDataAccess
+        }
+        return .accessibilityLegacy
+    }
+
+    public var settingsPathLocalizationKey: String {
+        switch self {
+        case .accessibilityLegacy:
+            return "auto_paste_permission_path_legacy"
+        case .deviceControlAndDataAccess:
+            return "auto_paste_permission_path_macos27"
+        case .systemAndAppProtectionOverride:
+            return "auto_paste_permission_path_macos27_3"
+        }
+    }
+
+    /// True on macOS 27.3+ where System Settings offers per-app ("Choose Apps") authorization
+    /// alongside full system override.
+    public var supportsPerAppSelection: Bool {
+        self == .systemAndAppProtectionOverride
+    }
+}
+
+/// Dynamically resolves macOS 27.3+ `AXUIElement.h` constants so CrossPaste compiles against older
+/// macOS SDKs (14–26) while using the official system constants at runtime on macOS 27.3+.
+private enum MacOS27AccessibilitySymbols {
+    private static let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+
+    static let targetBundleIdentifierKey: CFString? = loadCFStringConstant(
+        "kAXTrustedCheckOptionTargetBundleIdentifier"
+    )
+    static let allApplicationsTarget: CFString? = loadCFStringConstant(
+        "kAXTrustedCheckTargetAllApplications"
+    )
+
+    private static func loadCFStringConstant(_ symbolName: String) -> CFString? {
+        guard let sym = dlsym(rtldDefault, symbolName) else { return nil }
+        return sym
+            .assumingMemoryBound(to: Unmanaged<CFString>?.self)
+            .pointee?
+            .takeUnretainedValue()
+    }
+}
 
 public protocol AccessibilityPermissionChecking: Sendable {
     func isAccessibilityTrusted() -> Bool
+    func isAccessibilityTrusted(forTargetBundleIdentifier bundleIdentifier: String?) -> Bool
+    func accessibilityTrustScope() -> AccessibilityTrustScope
+}
+
+public extension AccessibilityPermissionChecking {
+    func isAccessibilityTrusted(forTargetBundleIdentifier bundleIdentifier: String?) -> Bool {
+        isAccessibilityTrusted()
+    }
+
+    func accessibilityTrustScope() -> AccessibilityTrustScope {
+        isAccessibilityTrusted() ? .allApplications : .denied
+    }
 }
 
 public struct SystemAccessibilityChecker: AccessibilityPermissionChecking {
@@ -13,6 +101,39 @@ public struct SystemAccessibilityChecker: AccessibilityPermissionChecking {
 
     public func isAccessibilityTrusted() -> Bool {
         AXIsProcessTrusted()
+    }
+
+    public func isAccessibilityTrusted(forTargetBundleIdentifier bundleIdentifier: String?) -> Bool {
+        guard let targetKey = MacOS27AccessibilitySymbols.targetBundleIdentifierKey,
+              let allAppsValue = MacOS27AccessibilitySymbols.allApplicationsTarget
+        else {
+            return AXIsProcessTrusted()
+        }
+        let targetValue: CFString
+        if let bundleIdentifier, !bundleIdentifier.isEmpty {
+            targetValue = bundleIdentifier as CFString
+        } else {
+            // Unbundled processes cannot be added via macOS 27.3 "Choose Apps", so auto-paste
+            // requires global control (`kAXTrustedCheckTargetAllApplications`).
+            targetValue = allAppsValue
+        }
+        let options = [targetKey: targetValue] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
+    public func accessibilityTrustScope() -> AccessibilityTrustScope {
+        guard let targetKey = MacOS27AccessibilitySymbols.targetBundleIdentifierKey,
+              let allAppsValue = MacOS27AccessibilitySymbols.allApplicationsTarget
+        else {
+            return AXIsProcessTrusted() ? .allApplications : .denied
+        }
+        let allAppsOptions = [targetKey: allAppsValue] as CFDictionary
+        if AXIsProcessTrustedWithOptions(allAppsOptions) {
+            return .allApplications
+        }
+        // Per macOS 27.3 `AXUIElement.h`, `AXIsProcessTrusted()` returns true if the user allowed
+        // at least one target application even when global override is disabled.
+        return AXIsProcessTrusted() ? .selectedApplications : .denied
     }
 }
 
@@ -221,6 +342,7 @@ public final class PasteActionController {
         onComplete: @escaping @MainActor (PasteDispatchResult) -> Void,
         updateCreateTime: Bool = true,
         pasteSpec: (keyCode: CGKeyCode, flags: CGEventFlags)? = nil,
+        targetBundleIdentifier: String? = nil,
         onBeforeSendKeystroke: (@MainActor () -> Void)? = nil
     ) -> Bool {
         performSequentialPaste(
@@ -233,6 +355,7 @@ public final class PasteActionController {
             onComplete: onComplete,
             updateCreateTime: updateCreateTime,
             pasteSpec: pasteSpec,
+            targetBundleIdentifier: targetBundleIdentifier,
             onBeforeSendKeystroke: onBeforeSendKeystroke
         )
     }
@@ -263,6 +386,7 @@ public final class PasteActionController {
         onComplete: @escaping @MainActor (PasteDispatchResult) -> Void,
         updateCreateTime: Bool = true,
         pasteSpec: (keyCode: CGKeyCode, flags: CGEventFlags)? = nil,
+        targetBundleIdentifier: String? = nil,
         onBeforeSendKeystroke: (@MainActor () -> Void)? = nil
     ) -> Bool {
         guard !isPasteInFlight, let firstId = pasteIds.first else {
@@ -312,7 +436,10 @@ public final class PasteActionController {
                 return
             }
 
-            let canAutoPaste = firstOutcome.readyToPaste && permissionChecker.isAccessibilityTrusted()
+            let canAutoPaste = firstOutcome.readyToPaste
+                && permissionChecker.isAccessibilityTrusted(
+                    forTargetBundleIdentifier: targetBundleIdentifier
+                )
 
             onBeforeFocusRestore()
             let activationRequested = restoreFocus()
