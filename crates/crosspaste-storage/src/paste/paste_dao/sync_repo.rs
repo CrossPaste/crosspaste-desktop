@@ -8,7 +8,9 @@ use crosspaste_core::paste::{
 };
 use rusqlite::{Connection, OptionalExtension, Result, params, params_from_iter};
 
-use super::crud::retire_same_hash;
+use super::crud::{
+    clear_forked_remote_revision_in_tx, get_forked_remote_max_revision_in_tx, retire_same_hash,
+};
 use super::{
     SqlPasteDao, insert_paste_data, paste_data_from_row, search_content, update_file_path,
 };
@@ -204,6 +206,11 @@ VALUES (?, ?)",
             InTxGuardOutcome::Allow => {
                 let local_id = store_and_settle_receipt(&tx, paste, keep)?;
                 if let Some(inserted_id) = local_id {
+                    clear_forked_remote_revision_in_tx(
+                        &tx,
+                        &paste.app_instance_id,
+                        &paste.paste_uuid,
+                    )?;
                     clear_superseded_fallbacks_in_tx(
                         &tx,
                         inserted_id,
@@ -284,6 +291,7 @@ VALUES (?, ?)",
             InTxGuardOutcome::Allow if keep => {
                 let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
                 retire_same_hash(&tx, paste, local_id)?;
+                clear_forked_remote_revision_in_tx(&tx, &paste.app_instance_id, &paste.paste_uuid)?;
                 clear_superseded_fallbacks_in_tx(
                     &tx,
                     local_id,
@@ -358,6 +366,11 @@ VALUES (?, ?)",
                 InTxGuardOutcome::Allow => {
                     let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
                     retire_same_hash(&tx, paste, local_id)?;
+                    clear_forked_remote_revision_in_tx(
+                        &tx,
+                        &paste.app_instance_id,
+                        &paste.paste_uuid,
+                    )?;
                     clear_superseded_fallbacks_in_tx(
                         &tx,
                         local_id,
@@ -720,63 +733,75 @@ fn check_cloud_ingest_guard_in_tx(
     incoming_non_file: Option<&PasteData>,
     exclude_local_id: Option<i64>,
 ) -> Result<InTxGuardOutcome> {
-    let Some(account_id) = active_account_id
-        .map(str::trim)
-        .filter(|acc| !acc.is_empty())
-    else {
-        return Ok(InTxGuardOutcome::Allow);
-    };
     let trimmed_uuid = paste_uuid.trim();
     if trimmed_uuid.is_empty() || PasteData::is_legacy_synthesized_paste_uuid(trimmed_uuid) {
         return Ok(InTxGuardOutcome::Allow);
     }
-    let tombstoned: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM CloudTombstoneEntity
-            WHERE accountId = ?1 AND pasteUuid = ?2
-        )",
-        params![account_id, trimmed_uuid],
-        |row| row.get(0),
-    )?;
-    if tombstoned {
-        return Ok(InTxGuardOutcome::Suppress(
-            InTransactionGuardReject::Tombstoned,
-        ));
-    }
-    let existing_loaded: Option<PasteData> = match exclude_local_id {
-        Some(local_id) => conn
-            .query_row(
-                "SELECT * FROM PasteDataEntity
-                 WHERE pasteUuid = ?1 AND pasteState = 1 AND id != ?2
-                 LIMIT 1",
-                params![trimmed_uuid, local_id],
-                paste_data_from_row,
-            )
-            .optional()?,
-        None => conn
-            .query_row(
-                "SELECT * FROM PasteDataEntity
-                 WHERE pasteUuid = ?1 AND pasteState = 1
-                 LIMIT 1",
-                [trimmed_uuid],
-                paste_data_from_row,
-            )
-            .optional()?,
-    };
-    if let Some(existing) = existing_loaded {
-        if let Some(incoming) = incoming_non_file {
-            return match incoming.classify_same_uuid_loaded(&existing) {
-                SameUuidConflictAction::Suppress => Ok(InTxGuardOutcome::Suppress(
-                    InTransactionGuardReject::DuplicatePasteUuid,
-                )),
-                SameUuidConflictAction::AdvanceRevisionOnly => {
-                    Ok(InTxGuardOutcome::AdvanceRevisionOnly(Box::new(existing)))
-                }
-                SameUuidConflictAction::UpdateContentInPlace => {
-                    Ok(InTxGuardOutcome::UpdateInPlace(Box::new(existing)))
-                }
-            };
+    if let Some(account_id) = active_account_id
+        .map(str::trim)
+        .filter(|acc| !acc.is_empty())
+    {
+        let tombstoned: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM CloudTombstoneEntity
+                WHERE accountId = ?1 AND pasteUuid = ?2
+            )",
+            params![account_id, trimmed_uuid],
+            |row| row.get(0),
+        )?;
+        if tombstoned {
+            return Ok(InTxGuardOutcome::Suppress(
+                InTransactionGuardReject::Tombstoned,
+            ));
         }
+        let existing_loaded: Option<PasteData> = match exclude_local_id {
+            Some(local_id) => conn
+                .query_row(
+                    "SELECT * FROM PasteDataEntity
+                     WHERE pasteUuid = ?1 AND pasteState = 1 AND id != ?2
+                     LIMIT 1",
+                    params![trimmed_uuid, local_id],
+                    paste_data_from_row,
+                )
+                .optional()?,
+            None => conn
+                .query_row(
+                    "SELECT * FROM PasteDataEntity
+                     WHERE pasteUuid = ?1 AND pasteState = 1
+                     LIMIT 1",
+                    [trimmed_uuid],
+                    paste_data_from_row,
+                )
+                .optional()?,
+        };
+        if let Some(existing) = existing_loaded {
+            if let Some(incoming) = incoming_non_file {
+                return match incoming.classify_same_uuid_loaded(&existing) {
+                    SameUuidConflictAction::Suppress => Ok(InTxGuardOutcome::Suppress(
+                        InTransactionGuardReject::DuplicatePasteUuid,
+                    )),
+                    SameUuidConflictAction::AdvanceRevisionOnly => {
+                        Ok(InTxGuardOutcome::AdvanceRevisionOnly(Box::new(existing)))
+                    }
+                    SameUuidConflictAction::UpdateContentInPlace => {
+                        Ok(InTxGuardOutcome::UpdateInPlace(Box::new(existing)))
+                    }
+                };
+            }
+            return Ok(InTxGuardOutcome::Suppress(
+                InTransactionGuardReject::DuplicatePasteUuid,
+            ));
+        }
+    }
+    // Check forked-remote revision watermark even when signed out: if the receiver earlier edited
+    // a remote paste for `(origin, pasteUuid)` (detaching its active UUID), stale deliveries with
+    // `revision <= maxRevision` must stay suppressed while strictly higher revisions (`> maxRevision`)
+    // proceed cleanly without touching the receiver's local edit.
+    if let Some(incoming) = incoming_non_file
+        && let Some(max_rev) =
+            get_forked_remote_max_revision_in_tx(conn, &incoming.app_instance_id, trimmed_uuid)?
+        && incoming.content_revision() <= max_rev
+    {
         return Ok(InTxGuardOutcome::Suppress(
             InTransactionGuardReject::DuplicatePasteUuid,
         ));

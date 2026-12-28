@@ -34,7 +34,7 @@ use super::paste_receive::{
     PasteDisposition, bind_peer, classify, non_file_limit_bytes, store_live_discard,
     store_live_with_account,
 };
-use super::paste_sync_queue::PasteSyncQueue;
+use super::paste_sync_queue::{PasteSyncQueue, RelayPasteGuard};
 use super::paste_sync_service::policy::{
     RecentReceipts, compute_receipt, evaluate_duplicate_receive_peer,
     sanitize_relay_seen as sanitize_seen_with_limit,
@@ -427,6 +427,7 @@ impl RemotePasteIngest {
         let has_url_item = paste
             .appear_items()
             .any(|item| matches!(item, PasteItem::Url(_)));
+        let relay_guard = RelayPasteGuard::from_paste(&paste, true);
         let clipboard_paste =
             (write_to_pasteboard && self.pasteboard.is_some()).then(|| paste.clone());
         let dao = self.dao.clone();
@@ -468,7 +469,12 @@ impl RemotePasteIngest {
                 && self.live_enable_relay()
                 && let Some(sync_queue) = &self.sync_queue
             {
-                sync_queue.send_relay_origin_unchecked(local_paste_id, origin, BTreeSet::new());
+                sync_queue.send_relay_origin_guarded_unchecked(
+                    local_paste_id,
+                    origin,
+                    BTreeSet::new(),
+                    Some(relay_guard),
+                );
             }
         }
         CloudIngestOutcome::Ingested { local_id }
@@ -535,6 +541,11 @@ impl RemotePasteIngest {
 
             let clipboard_paste = pasteboard.as_ref().map(|_| paste.clone());
             let active_account = guard.active_account_id();
+            let relay_guard = RelayPasteGuard::from_paste(
+                &paste,
+                active_account.is_some()
+                    && !PasteData::is_legacy_synthesized_paste_uuid(&paste.paste_uuid),
+            );
             let local_id =
                 store_live_with_account(dao, paste, max_non_file_bytes, active_account).await?;
             if let Some(receipt) = receipt {
@@ -558,7 +569,12 @@ impl RemotePasteIngest {
                     pasteboard.enqueue_remote_paste(stored);
                 }
                 if enable_relay && let Some(sync_queue) = sync_queue {
-                    sync_queue.send_relay_origin_unchecked(local_paste_id, origin, seen);
+                    sync_queue.send_relay_origin_guarded_unchecked(
+                        local_paste_id,
+                        origin,
+                        seen,
+                        Some(relay_guard),
+                    );
                 }
             }
             Ok(local_id)
@@ -698,6 +714,7 @@ impl RemotePasteIngest {
         options: PulledFileLandingOptions,
     ) {
         let landed_id = paste.id;
+        let relay_guard = RelayPasteGuard::from_paste(&paste, true);
         if let (Some(icon_source), Some(icon_pull), Some(endpoint)) =
             (paste.source.clone(), &self.icon_pull, options.icon_endpoint)
         {
@@ -709,7 +726,7 @@ impl RemotePasteIngest {
             pasteboard.enqueue_remote_paste(paste);
         }
         if let Some(seen) = options.relay_seen {
-            self.maybe_enqueue_relay(landed_id, origin, seen);
+            self.maybe_enqueue_relay_guarded(landed_id, origin, seen, Some(relay_guard));
         }
     }
 
@@ -721,10 +738,11 @@ impl RemotePasteIngest {
         origin: RemoteOrigin,
         relay_seen: BTreeSet<String>,
     ) {
+        let relay_guard = RelayPasteGuard::from_paste(paste, true);
         if let Some(pasteboard) = &self.pasteboard {
             pasteboard.enqueue_remote_paste(paste.clone());
         }
-        self.maybe_enqueue_relay(paste.id, origin, relay_seen);
+        self.maybe_enqueue_relay_guarded(paste.id, origin, relay_seen, Some(relay_guard));
     }
 
     /// Triggers clipboard relay when `enable_clipboard_relay` is enabled.
@@ -734,11 +752,21 @@ impl RemotePasteIngest {
         origin: RemoteOrigin,
         seen: BTreeSet<String>,
     ) {
+        self.maybe_enqueue_relay_guarded(local_paste_id, origin, seen, None);
+    }
+
+    fn maybe_enqueue_relay_guarded(
+        &self,
+        local_paste_id: i64,
+        origin: RemoteOrigin,
+        seen: BTreeSet<String>,
+        expected: Option<RelayPasteGuard>,
+    ) {
         if !self.live_enable_relay() {
             return;
         }
         if let Some(sync_queue) = &self.sync_queue {
-            sync_queue.send_relay_origin_unchecked(local_paste_id, origin, seen);
+            sync_queue.send_relay_origin_guarded_unchecked(local_paste_id, origin, seen, expected);
         }
     }
 }

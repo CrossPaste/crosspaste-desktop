@@ -101,6 +101,10 @@ impl SqlCloudSyncStore {
         tombstone_dao::upsert_in_conn(&tx, account_id, paste_uuid, now)?;
         pending_fallback_dao::delete_in_conn(&tx, account_id, paste_uuid)?;
         outbox_dao::delete_in_conn(&tx, account_id, paste_uuid)?;
+        tx.execute(
+            "DELETE FROM RemotePasteRevisionEntity WHERE pasteUuid = ?1",
+            [paste_uuid],
+        )?;
 
         let active_local: Option<(i64, i32)> = tx
             .query_row(

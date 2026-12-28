@@ -67,9 +67,10 @@ impl SqlPasteDao {
         };
         let mut stamped_item = paste_item.clone();
         // Editing a remote-origin paste on the receiver forks it onto a fresh local `pasteUuid`
-        // (and clears any sender `contentRevision`) so receiver edits never share the sender's
-        // version counter, cannot swallow later sender re-sends, and cannot be overwritten or
-        // tombstoned by subsequent updates to the original remote item.
+        // (and clears any sender `contentRevision`) while recording the original `(appInstanceId,
+        // pasteUuid, maxRevision)` watermark in `RemotePasteRevisionEntity` inside the same
+        // transaction so stale cross-channel deliveries cannot re-insert superseded versions, while
+        // strictly newer sender revisions arrive cleanly without clobbering the local edit.
         let next_paste_uuid = if expected_paste_data.remote {
             stamped_item.clear_content_revision();
             PasteData::generate_paste_uuid()
@@ -81,7 +82,9 @@ impl SqlPasteDao {
             stamped_item.set_content_revision(next_revision);
             expected_paste_data.paste_uuid.clone()
         };
-        let changed = self.database.write_connection().execute(
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let changed = tx.execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
     pasteCollection = :pasteCollection,
@@ -107,6 +110,16 @@ WHERE id = :id AND
                 ":expectedPasteCollection": expected_paste_data.paste_collection.to_stored_json(),
             },
         )?;
+        if changed > 0 && expected_paste_data.remote {
+            record_forked_remote_revision_in_tx(
+                &tx,
+                &expected_paste_data.app_instance_id,
+                &expected_paste_data.paste_uuid,
+                expected_item.content_revision(),
+                now_epoch_millis(),
+            )?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -160,7 +173,9 @@ WHERE id = :id AND
             stamped_item.set_content_revision(next_revision);
             snapshot.paste.paste_uuid.clone()
         };
-        let changed = self.database.write_connection().execute(
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let changed = tx.execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
     pasteCollection = :pasteCollection,
@@ -186,10 +201,31 @@ WHERE id = :id AND
                 ":expectedPasteCollection": snapshot.raw_collection.as_str(),
             },
         )?;
+        if changed > 0 && snapshot.paste.remote {
+            record_forked_remote_revision_in_tx(
+                &tx,
+                &snapshot.paste.app_instance_id,
+                &snapshot.paste.paste_uuid,
+                snapshot.paste.content_revision(),
+                now_epoch_millis(),
+            )?;
+        }
+        tx.commit()?;
         if changed > 0 {
             self.notify_paste_changed();
         }
         Ok(changed > 0)
+    }
+
+    /// Returns the highest sender `contentRevision` recorded in `RemotePasteRevisionEntity` when
+    /// an earlier synced row for `(app_instance_id, paste_uuid)` was forked by a local edit.
+    pub fn get_forked_remote_max_revision(
+        &self,
+        app_instance_id: &str,
+        paste_uuid: &str,
+    ) -> Result<Option<u64>> {
+        let conn = self.database.read_connection()?;
+        get_forked_remote_max_revision_in_tx(&conn, app_instance_id, paste_uuid)
     }
 
     /// Replaces the appear item of a loaded row only while the stored item is still exactly
@@ -772,6 +808,69 @@ WHERE id = ?2
       WHERE pasteUuid = ?1 AND pasteState != -1 AND id != ?2
   )",
         params![desired, local_id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn record_forked_remote_revision_in_tx(
+    conn: &Connection,
+    app_instance_id: &str,
+    paste_uuid: &str,
+    revision: u64,
+    updated_at: i64,
+) -> Result<()> {
+    let origin = app_instance_id.trim();
+    let uuid = paste_uuid.trim();
+    if origin.is_empty() || uuid.is_empty() || PasteData::is_legacy_synthesized_paste_uuid(uuid) {
+        return Ok(());
+    }
+    let rev_i64 = i64::try_from(revision).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO RemotePasteRevisionEntity(appInstanceId, pasteUuid, maxRevision, updatedAt)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(appInstanceId, pasteUuid) DO UPDATE SET
+             maxRevision = MAX(RemotePasteRevisionEntity.maxRevision, excluded.maxRevision),
+             updatedAt = excluded.updatedAt",
+        params![origin, uuid, rev_i64, updated_at],
+    )?;
+    Ok(())
+}
+
+pub(super) fn get_forked_remote_max_revision_in_tx(
+    conn: &Connection,
+    app_instance_id: &str,
+    paste_uuid: &str,
+) -> Result<Option<u64>> {
+    let origin = app_instance_id.trim();
+    let uuid = paste_uuid.trim();
+    if origin.is_empty() || uuid.is_empty() || PasteData::is_legacy_synthesized_paste_uuid(uuid) {
+        return Ok(None);
+    }
+    let raw: Option<i64> = conn
+        .query_row(
+            "SELECT maxRevision FROM RemotePasteRevisionEntity
+             WHERE appInstanceId = ?1 AND pasteUuid = ?2",
+            params![origin, uuid],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|v| u64::try_from(v.max(0)).unwrap_or(0)))
+}
+
+pub(super) fn clear_forked_remote_revision_in_tx(
+    conn: &Connection,
+    app_instance_id: &str,
+    paste_uuid: &str,
+) -> Result<()> {
+    let origin = app_instance_id.trim();
+    let uuid = paste_uuid.trim();
+    if origin.is_empty() || uuid.is_empty() || PasteData::is_legacy_synthesized_paste_uuid(uuid) {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM RemotePasteRevisionEntity
+         WHERE appInstanceId = ?1 AND pasteUuid = ?2",
+        params![origin, uuid],
     )?;
     Ok(())
 }

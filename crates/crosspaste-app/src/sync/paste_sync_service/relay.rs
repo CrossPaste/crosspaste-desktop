@@ -44,6 +44,17 @@ impl PasteSyncService {
         let Some(paste) = paste else {
             return Ok(());
         };
+        if let Some(expected) = relay.expected.as_ref()
+            && !expected.matches(&paste)
+        {
+            tracing::debug!(
+                local_paste_id = relay.local_paste_id,
+                expected_rev = expected.content_revision,
+                actual_rev = paste.content_revision(),
+                "Dropping stale queued relay job because local row changed after enqueue"
+            );
+            return Ok(());
+        }
         let sync_config = self.live_paste_sync_config();
         if !sync_config.allows_paste(&paste) {
             return Ok(());

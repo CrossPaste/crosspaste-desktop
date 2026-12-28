@@ -906,6 +906,52 @@ impl CloudListener {
                     },
                 };
             }
+        } else if payload.blobs.is_empty() {
+            // Check forked-remote revision watermark: if an earlier synced row for
+            // `(origin, pasteUuid)` was locally edited on this device (detaching its UUID),
+            // stale deliveries with `revision <= maxRevision` must stay suppressed while strictly
+            // newer revisions (`> maxRevision`) flow through to L4 without clobbering the fork.
+            let forked_max_rev = {
+                let dao = Arc::clone(&self.paste_dao);
+                let origin_id = origin_app_instance_id.clone();
+                let uuid = payload.paste_uuid.clone();
+                match tokio::task::spawn_blocking(move || {
+                    dao.get_forked_remote_max_revision(&origin_id, &uuid)
+                })
+                .await
+                {
+                    Ok(Ok(rev)) => rev,
+                    Ok(Err(err)) => {
+                        error!(
+                            item_id = %item.item_id,
+                            error = %err,
+                            "Failed to query forked remote revision watermark"
+                        );
+                        return ItemProcessOutcome::RetryLater {
+                            retry_after_seconds: None,
+                        };
+                    }
+                    Err(err) => {
+                        error!(
+                            item_id = %item.item_id,
+                            error = %err,
+                            "Forked remote revision lookup worker panicked"
+                        );
+                        return ItemProcessOutcome::RetryLater {
+                            retry_after_seconds: None,
+                        };
+                    }
+                }
+            };
+            let incoming_rev = payload
+                .appear_item
+                .as_ref()
+                .map_or(0, crosspaste_core::paste::PasteItem::content_revision);
+            if let Some(max_rev) = forked_max_rev
+                && incoming_rev <= max_rev
+            {
+                return self.finish_advance(account_id, item.seq, now).await;
+            }
         }
 
         // L3: Legacy LAN peer 24h hash fallback.
@@ -2501,5 +2547,232 @@ mod tests {
             Some(PasteItem::Text(t)) if t.text == "X"
         ));
         assert_eq!(clipboard.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forked_remote_edit_retains_revision_watermark_blocks_delayed_y1_and_allows_x3() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Arc::new(SqlCloudSyncStore::new(db.clone()));
+        let paths = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let app_info = create_app_info("app-self".into());
+        let paste_dao = Arc::new(SqlPasteDao::new(app_info.clone(), db.clone(), paths));
+        let peers_dao = Arc::new(SqlSyncRuntimeInfoDao::new(db));
+        peers_dao
+            .insert_or_update_sync_info(
+                &crosspaste_core::dto::sync::SyncInfo {
+                    app_info: create_app_info("app-remote".into()),
+                    endpoint_info: crosspaste_core::dto::sync::EndpointInfo {
+                        device_id: "dev-remote".into(),
+                        device_name: "Remote".into(),
+                        platform: Platform {
+                            name: Platform::MACOS.into(),
+                            arch: "arm64".into(),
+                            bit_mode: 64,
+                            version: "15.0".into(),
+                        },
+                        host_info_list: Vec::new(),
+                        port: 9000,
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        let session = CloudSession::new(
+            app_info.clone(),
+            Arc::new(StubAccountClient),
+            CloudDeviceKey::new(Arc::new(SecureKeyPair::generate())),
+            Arc::new(MemSessionStore(Mutex::new(None))),
+            Arc::new(InMemoryCloudContentKeyStore::default()),
+        );
+        assert!(matches!(
+            session
+                .verify_email_code("u@example.com", "ch", "123456")
+                .await,
+            CloudResult::Ok(())
+        ));
+        let clipboard = Arc::new(RecordingClipboard(Mutex::new(Vec::new())));
+        let guard =
+            CloudRemoteIngestGuard::new(session.clone(), paste_dao.clone(), store.clone(), None);
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.sync.enable_auto_pull_write_clipboard = true;
+        let remote_ingest = Arc::new(
+            RemotePasteIngest::new(paste_dao.clone(), peers_dao, &cfg)
+                .with_pasteboard(clipboard.clone())
+                .with_guard(guard),
+        );
+        let key = CloudContentKey::new("k1", CloudContentKey::ALGORITHM_AES_256_GCM, [5u8; 32], 10);
+
+        // 1. Receiver gets X2 (rev=2) via LAN while offline from Cloud.
+        let mut x2_item =
+            PasteItem::Text(create::text(vec!["text/plain".into()], "X2".into(), None));
+        x2_item.set_content_revision(2);
+        let x2_paste = PasteData {
+            id: 20,
+            app_instance_id: "app-remote".into(),
+            remote: true,
+            paste_type: PasteType::TEXT.code,
+            source: Some("Notes".into()),
+            size: x2_item.size(),
+            hash: x2_item.hash().to_owned(),
+            paste_appear_item: Some(x2_item),
+            paste_state: paste_state::LOADED,
+            paste_uuid: "uuid-fork-wm".into(),
+            ..PasteData::default()
+        };
+        let x2_id = remote_ingest
+            .ingest_live_non_file(
+                x2_paste,
+                RemoteOrigin::lan("app-remote", None),
+                Default::default(),
+            )
+            .await
+            .unwrap()
+            .expect("X2 must be ingested");
+        assert_eq!(clipboard.0.lock().unwrap().len(), 1);
+
+        // 2. Receiver edits X2 locally -> forks pasteUuid & records maxRevision=2 watermark.
+        let snap = paste_dao
+            .get_no_delete_paste_snapshot(x2_id)
+            .unwrap()
+            .unwrap();
+        let edited_item = PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "receiver local edit of X2".into(),
+            None,
+        ));
+        assert!(
+            paste_dao
+                .update_paste_content_raw_json(
+                    &snap,
+                    &edited_item,
+                    "[]",
+                    "receiver local edit of X2",
+                    edited_item.size() - snap.paste.size,
+                    &snap.paste.hash,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            paste_dao
+                .get_forked_remote_max_revision("app-remote", "uuid-fork-wm")
+                .unwrap(),
+            Some(2)
+        );
+
+        let encrypt_rev = |seq: i64, text: &str, rev: u64| {
+            let mut item =
+                PasteItem::Text(create::text(vec!["text/plain".into()], text.into(), None));
+            item.set_content_revision(rev);
+            let payload = CloudItemPayloadV1 {
+                schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+                paste_uuid: "uuid-fork-wm".into(),
+                paste_type: PasteType::TEXT.code,
+                source: Some("Notes".into()),
+                size: item.size(),
+                hash: item.hash().to_owned(),
+                origin_create_time: 1_700_000_000_000,
+                target_scope: Some(CloudTargetScope::All),
+                appear_item: Some(item),
+                collection: PasteCollection::default(),
+                thumbnail_base64: None,
+                blobs: Vec::new(),
+            };
+            let cipher =
+                encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, "uuid-fork-wm", false)
+                    .unwrap();
+            CloudItem {
+                item_id: "uuid-fork-wm".into(),
+                seq,
+                kind: CloudItemKind::Text,
+                origin_device_id: "dev-remote".into(),
+                origin_app_instance_id: Some("app-remote".into()),
+                key_id: key.key_id.clone(),
+                cipher_size: cipher.len() as i64,
+                inline_cipher: Some(base64_encode(&cipher)),
+                blob_count: 0,
+                created_at: 1_700_000_000,
+                deleted: false,
+            }
+        };
+
+        let pages = vec![
+            // Pass 1: Cloud comes back online and catches up delayed Y1 (rev=1 < watermark 2).
+            CloudItemPage {
+                items: vec![encrypt_rev(1, "Y1 stale", 1)],
+                next_after: 1,
+                has_more: false,
+            },
+            // Pass 2: Sender later edits to X3 (rev=3 > watermark 2) and sends over Cloud.
+            CloudItemPage {
+                items: vec![encrypt_rev(2, "X3 newer", 3)],
+                next_after: 2,
+                has_more: false,
+            },
+        ];
+
+        let api = ScriptedListApi::new(pages);
+        let key_mgr = Arc::new(CloudContentKeyManager::new(
+            api.clone(),
+            session.content_key_store().clone(),
+            Some(store.clone()),
+        ));
+        let link = CloudLink::new(session.clone(), api.clone(), CloudLinkConfig::default());
+        let listener = CloudListener::with_clock(
+            app_info,
+            Platform {
+                name: Platform::MACOS.into(),
+                arch: "arm64".into(),
+                bit_mode: 64,
+                version: "15.0".into(),
+            },
+            session,
+            api,
+            link,
+            key_mgr,
+            store,
+            paste_dao.clone(),
+            remote_ingest,
+            None,
+            None,
+            CloudListenerConfig::default(),
+            Arc::new(|| 1_700_000_000_000),
+        );
+
+        // 3. Delayed Y1 (rev=1) MUST be suppressed: neither inserted into history nor written to
+        //    clipboard (even with enable_auto_pull_write_clipboard=true).
+        assert_eq!(listener.catch_up_once("acc-1", false).await, 1);
+        assert!(
+            paste_dao
+                .get_no_delete_paste_data_by_uuid("uuid-fork-wm")
+                .unwrap()
+                .is_none(),
+            "delayed Y1 (rev=1) must not resurrect after local edit of X2 (rev=2)"
+        );
+        assert_eq!(
+            clipboard.0.lock().unwrap().len(),
+            1,
+            "suppressed Y1 must not overwrite clipboard"
+        );
+
+        // 4. Valid newer X3 (rev=3) MUST be accepted cleanly with canonical pasteUuid while
+        //    preserving the receiver's independent locally edited copy!
+        assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
+        let x3_row = paste_dao
+            .get_loaded_paste_data_by_uuid("uuid-fork-wm")
+            .unwrap()
+            .expect("newer X3 (rev=3) must be accepted");
+        assert_ne!(x3_row.id, x2_id);
+        assert_eq!(x3_row.content_revision(), 3);
+        assert!(matches!(
+            x3_row.paste_appear_item.as_ref(),
+            Some(PasteItem::Text(t)) if t.text == "X3 newer"
+        ));
+        let preserved_fork = paste_dao.get_loaded_paste_data(x2_id).unwrap().unwrap();
+        assert!(matches!(
+            preserved_fork.paste_appear_item.as_ref(),
+            Some(PasteItem::Text(t)) if t.text == "receiver local edit of X2"
+        ));
+        assert_eq!(clipboard.0.lock().unwrap().len(), 2);
     }
 }

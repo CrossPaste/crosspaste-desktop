@@ -1380,3 +1380,199 @@ async fn resolve_relay_host_info_handles_hostnames_prefixes_and_timeouts() {
     assert_eq!(single_fallback.host_address, "192.168.1.20");
     assert_eq!(single_fallback.network_prefix_length, 24);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_lan_relay_is_dropped_when_cloud_history_updates_row_in_place_before_drain() {
+    use axum::Router;
+    use axum::body::to_bytes;
+    use axum::extract::Request;
+    use axum::routing::post;
+
+    use crate::net::response::success_response;
+    use crate::sync::paste_sync_queue::{PasteSyncQueue, SyncJob};
+    use crate::sync::remote_paste_ingest::{RemoteOrigin, RemotePasteIngest};
+    use crate::sync::test_support::{LOOPBACK, wait_until};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+    let desktop = Device::new("desktop");
+    let dev_src = Device::new("peer-src");
+    let dev_dst = Device::new("peer-dst");
+    desktop.pair(&dev_src);
+    desktop.pair(&dev_dst);
+
+    let dst_received: Arc<Mutex<Vec<PasteData>>> = Arc::default();
+    let peer_dst = {
+        let received = dst_received.clone();
+        dev_dst
+            .serve_routes(
+                dev_dst.sync_manager(),
+                Router::new().route(
+                    "/sync/paste",
+                    post(move |request: Request| {
+                        let received = received.clone();
+                        async move {
+                            let body = to_bytes(request.into_body(), 64 * 1024).await.unwrap();
+                            let paste: PasteData = serde_json::from_slice(&body).unwrap();
+                            received.lock().unwrap().push(paste);
+                            success_response()
+                        }
+                    }),
+                ),
+            )
+            .await
+    };
+
+    // Place source peer on 10.0.0.2/24 and downstream peer on 127.0.0.1/8 (distinct subnets so
+    // cross-subnet LAN relay is eligible).
+    desktop.know(
+        &dev_src,
+        13129,
+        Vec::new(),
+        sync_state::CONNECTED,
+        Some("10.0.0.2"),
+    );
+    desktop.know(
+        &dev_dst,
+        peer_dst.port,
+        Vec::new(),
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+
+    let manager = desktop.sync_manager();
+    manager.start();
+    wait_until(|| {
+        manager.get_sync_handler("peer-src").is_some()
+            && manager.get_sync_handler("peer-dst").is_some()
+    })
+    .await;
+
+    let dao = Arc::new(SqlPasteDao::new(
+        desktop.app_info.clone(),
+        desktop.database.clone(),
+        storage,
+    ));
+    let client = Arc::new(PasteClient::new(
+        desktop.id().into(),
+        desktop.secure_store.clone(),
+    ));
+    let mut cfg = AppConfig::default();
+    cfg.sync.enable_clipboard_relay = true;
+    let (sync_queue, mut sync_rx) = PasteSyncQueue::new(true, None);
+    let service = PasteSyncService::new_with_queue(
+        desktop.id().into(),
+        dao.clone(),
+        desktop.dao.clone(),
+        client,
+        Arc::new(WsSessionManager::default()),
+        &cfg,
+        sync_queue.clone(),
+    )
+    .with_sync_manager(manager.clone());
+
+    let remote_ingest = RemotePasteIngest::new(dao.clone(), desktop.dao.clone(), &cfg)
+        .with_sync_manager(manager.clone())
+        .with_sync_queue(sync_queue);
+
+    // 1. Control case: live LAN paste whose DB row is unchanged before drain relays normally.
+    let mut ok_paste = text_paste("peer-src", 101, "live relay ok");
+    ok_paste.paste_uuid = "uuid-relay-ok".into();
+    remote_ingest
+        .ingest_live_non_file(
+            ok_paste,
+            RemoteOrigin::lan(
+                "peer-src",
+                Some(HostInfo {
+                    network_prefix_length: 24,
+                    host_address: "10.0.0.2".into(),
+                    last_seen: 0,
+                }),
+            ),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let SyncJob::Relay(ok_job) = sync_rx.try_recv().expect("expected queued relay job") else {
+        panic!("expected SyncJob::Relay");
+    };
+    service.relay(ok_job).await.unwrap();
+    assert_eq!(dst_received.lock().unwrap().len(), 1);
+
+    // 2. Race case: LAN live v1 (rev=0) enqueues a Relay job while worker is busy, then a
+    //    non-relayable Cloud history pull updates the exact same row ID in place to v2 (rev=1).
+    //    Draining the queued LAN Relay job MUST drop it instead of forwarding v2!
+    let mut v1 = text_paste("peer-src", 102, "lan v1");
+    v1.paste_uuid = "uuid-relay-stale".into();
+    let v1_id = remote_ingest
+        .ingest_live_non_file(
+            v1,
+            RemoteOrigin::lan(
+                "peer-src",
+                Some(HostInfo {
+                    network_prefix_length: 24,
+                    host_address: "10.0.0.2".into(),
+                    last_seen: 0,
+                }),
+            ),
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .expect("v1 must be ingested");
+    let SyncJob::Relay(stale_job) = sync_rx.try_recv().expect("expected queued v1 relay job")
+    else {
+        panic!("expected SyncJob::Relay");
+    };
+
+    let mut v2_item = PasteItem::Text(create::text(
+        vec!["Unicode String".into()],
+        "cloud history v2 must not relay".into(),
+        None,
+    ));
+    v2_item.set_content_revision(1);
+    let v2 = PasteData {
+        id: 0,
+        app_instance_id: "peer-src".into(),
+        paste_type: PasteType::TEXT.code,
+        size: v2_item.size(),
+        hash: v2_item.hash().into(),
+        paste_appear_item: Some(v2_item),
+        paste_state: paste_state::LOADED,
+        remote: true,
+        paste_uuid: "uuid-relay-stale".into(),
+        ..PasteData::default()
+    };
+    let cloud_outcome = remote_ingest
+        .ingest_cloud_non_file(
+            v2,
+            RemoteOrigin::Cloud {
+                app_instance_id: "peer-src".into(),
+                account_id: "acc-1".into(),
+                cloud_item_id: "uuid-relay-stale".into(),
+                seq: 10,
+                history_pull: true,
+            },
+            false,
+            false, // non-relayable cloud history pull!
+        )
+        .await;
+    assert_eq!(
+        cloud_outcome,
+        crate::sync::remote_paste_ingest::CloudIngestOutcome::Ingested {
+            local_id: Some(v1_id)
+        },
+        "Cloud history update must update the existing local row ID in place"
+    );
+
+    // Drain the queued LAN relay job: RelayPasteGuard detects content/revision change and drops it!
+    service.relay(stale_job).await.unwrap();
+    assert_eq!(
+        dst_received.lock().unwrap().len(),
+        1,
+        "stale queued LAN relay must be dropped after in-place Cloud history update"
+    );
+
+    manager.stop();
+    drop(peer_dst);
+}

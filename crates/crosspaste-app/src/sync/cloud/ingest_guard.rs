@@ -76,15 +76,26 @@ impl RemoteIngestGuard for CloudRemoteIngestGuard {
         if paste_uuid.is_empty() || PasteData::is_legacy_synthesized_paste_uuid(paste_uuid) {
             return RemoteIngestDecision::Allow;
         }
-        let Some(account_id) = self.resolve_account_id(origin) else {
-            return RemoteIngestDecision::Allow;
-        };
-        if self.is_tombstoned(&account_id, paste_uuid) {
-            return RemoteIngestDecision::Suppress(RemoteSuppressReason::Tombstoned);
+        if let Some(account_id) = self.resolve_account_id(origin) {
+            if self.is_tombstoned(&account_id, paste_uuid) {
+                return RemoteIngestDecision::Suppress(RemoteSuppressReason::Tombstoned);
+            }
+            if let Ok(Some(existing)) = self.paste_dao.get_loaded_paste_data_by_uuid(paste_uuid)
+                && existing.paste_state == paste_state::LOADED
+            {
+                if paste.classify_same_uuid_loaded(&existing) == SameUuidConflictAction::Suppress {
+                    return RemoteIngestDecision::Suppress(
+                        RemoteSuppressReason::DuplicatePasteUuid,
+                    );
+                }
+                return RemoteIngestDecision::Allow;
+            }
         }
-        if let Ok(Some(existing)) = self.paste_dao.get_loaded_paste_data_by_uuid(paste_uuid)
-            && existing.paste_state == paste_state::LOADED
-            && paste.classify_same_uuid_loaded(&existing) == SameUuidConflictAction::Suppress
+        if !paste.is_file_type()
+            && let Ok(Some(max_rev)) = self
+                .paste_dao
+                .get_forked_remote_max_revision(&paste.app_instance_id, paste_uuid)
+            && paste.content_revision() <= max_rev
         {
             return RemoteIngestDecision::Suppress(RemoteSuppressReason::DuplicatePasteUuid);
         }

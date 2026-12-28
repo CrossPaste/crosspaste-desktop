@@ -7,7 +7,7 @@
 use rusqlite::{Connection, Result};
 
 /// `Database.Schema.version`: one more than the last migration file.
-pub const VERSION: i64 = 11;
+pub const VERSION: i64 = 12;
 
 /// The statements of `Schema.create`, in the generated order. The FTS table comes last, after
 /// the triggers that write to it: SQLite resolves trigger bodies only when they fire.
@@ -246,6 +246,14 @@ const CLOUD_SYNC_STATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS CloudSyncStateE
     updatedAt INTEGER NOT NULL DEFAULT 0
 )";
 
+const REMOTE_PASTE_REVISION_TABLE: &str = "CREATE TABLE IF NOT EXISTS RemotePasteRevisionEntity (
+    appInstanceId TEXT NOT NULL,
+    pasteUuid TEXT NOT NULL,
+    maxRevision INTEGER NOT NULL,
+    updatedAt INTEGER NOT NULL,
+    PRIMARY KEY (appInstanceId, pasteUuid)
+)";
+
 /// Migration `n.sqm` upgrades version `n` to `n + 1`.
 const MIGRATIONS: &[&[&str]] = &[
     // 1.sqm
@@ -324,6 +332,9 @@ WHERE pasteUuid = ''",
         CLOUD_TOMBSTONE_ACCOUNT_DELETED_AT_INDEX,
         CLOUD_SYNC_STATE_TABLE,
     ],
+    // 11.sqm: Retain highest received sender revision when receiver forks a remote paste via
+    // local edit, preventing stale cross-channel deliveries from re-inserting superseded versions.
+    &[REMOTE_PASTE_REVISION_TABLE],
 ];
 
 /// `Schema.create`.

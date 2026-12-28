@@ -487,10 +487,14 @@ impl PushSessionManager {
                 pasteboard.enqueue_remote_paste(session.paste.clone());
             }
             if let Some(sync_queue) = &self.sync_queue {
-                sync_queue.enqueue_relay_origin(
+                sync_queue.enqueue_relay_origin_guarded(
                     session.paste.id,
                     session.origin.clone(),
                     session.relay_seen.clone(),
+                    Some(crate::sync::paste_sync_queue::RelayPasteGuard::from_paste(
+                        &session.paste,
+                        true,
+                    )),
                 );
             }
         }
