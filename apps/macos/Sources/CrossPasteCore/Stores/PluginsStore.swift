@@ -24,13 +24,17 @@ public struct PluginContributedMenuItem: Equatable, Identifiable, Sendable {
 /// + `ProcessPluginRunner` invocation on macOS.
 @MainActor
 public final class PluginsStore: ObservableObject {
+    public static let crossMousePluginId = "com.crosspaste.mouse"
+
     @Published public private(set) var pluginsDirectory: String = ""
     @Published public private(set) var plugins: [PluginItemViewModel] = []
     @Published public private(set) var isReloading: Bool = false
     @Published public private(set) var crossMousePromo: CrossMousePromoSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
+    @Published public private(set) var officialPlugins: OfficialPluginsSnapshot = PluginsStore.defaultOfficialPluginsSnapshot()
     @Published public var pendingEnablePlugin: PluginItemViewModel? = nil
+    @Published public var pendingUninstallPlugin: OfficialPluginViewModel? = nil
 
-    /// Hook invoked when an `openUrl` plugin or CrossMouse install CTA succeeds; defaults to opening in the default browser.
+    /// Hook invoked when an `openUrl` plugin or external learn-more link is triggered; defaults to opening in the default browser.
     public var urlOpener: @MainActor (URL) -> Void = { url in
         NSWorkspace.shared.open(url)
     }
@@ -38,8 +42,10 @@ public final class PluginsStore: ObservableObject {
     private var host: AppHostProtocol?
     private let subscription = ManagedSubscription<PluginsSubscriptionHandle> { $0.cancel() }
     private let promoSubscription = ManagedSubscription<CrossMousePromoSubscriptionHandle> { $0.cancel() }
+    private let officialSubscription = ManagedSubscription<OfficialPluginsSubscriptionHandle> { $0.cancel() }
     private var lastRevision: UInt64 = 0
     private var lastPromoRevision: UInt64 = 0
+    private var lastOfficialRevision: UInt64 = 0
 
     private let managementQueue = DispatchQueue(
         label: "com.crosspaste.macos.plugins.management",
@@ -64,15 +70,27 @@ public final class PluginsStore: ObservableObject {
         )
     }
 
+    public nonisolated static func defaultOfficialPluginsSnapshot() -> OfficialPluginsSnapshot {
+        OfficialPluginsSnapshot(
+            revision: 0,
+            checkingUpdates: false,
+            plugins: []
+        )
+    }
+
     public init(
         initialSnapshot: PluginListSnapshot? = nil,
-        initialPromoSnapshot: CrossMousePromoSnapshot? = nil
+        initialPromoSnapshot: CrossMousePromoSnapshot? = nil,
+        initialOfficialSnapshot: OfficialPluginsSnapshot? = nil
     ) {
         if let initialSnapshot {
             apply(snapshot: initialSnapshot)
         }
         if let initialPromoSnapshot {
             applyPromo(snapshot: initialPromoSnapshot)
+        }
+        if let initialOfficialSnapshot {
+            applyOfficial(snapshot: initialOfficialSnapshot)
         }
     }
 
@@ -89,6 +107,9 @@ public final class PluginsStore: ObservableObject {
         if let currentPromo = try? host.currentCrossmousePromo() {
             applyPromo(snapshot: currentPromo)
         }
+        if let currentOfficial = try? host.currentOfficialPlugins() {
+            applyOfficial(snapshot: currentOfficial)
+        }
 
         let listener = PluginsListenerBridge { [weak self] snapshot in
             self?.apply(snapshot: snapshot)
@@ -103,20 +124,31 @@ public final class PluginsStore: ObservableObject {
         try? promoSubscription.attach(bridge: promoListener) {
             try host.subscribeCrossmousePromo(listener: promoListener)
         }
+
+        let officialListener = OfficialPluginsListenerBridge { [weak self] snapshot in
+            self?.applyOfficial(snapshot: snapshot)
+        }
+        try? officialSubscription.attach(bridge: officialListener) {
+            try host.subscribeOfficialPlugins(listener: officialListener)
+        }
     }
 
     public func detach() {
         subscription.detach()
         promoSubscription.detach()
+        officialSubscription.detach()
         host = nil
         lastRevision = 0
         lastPromoRevision = 0
+        lastOfficialRevision = 0
         isReloading = false
         pendingEnablePlugin = nil
+        pendingUninstallPlugin = nil
     }
 
-    /// Rescans the plugins directory and rechecks executable dependencies on a background queue.
-    public func reload() {
+    /// Rescans the plugins directory, rechecks executable dependencies, and refreshes official
+    /// plugin catalog metadata off the main thread.
+    public func reload(refreshCatalogForce: Bool = false) {
         guard let host else { return }
         isReloading = true
         managementQueue.async { [weak self] in
@@ -132,6 +164,101 @@ public final class PluginsStore: ObservableObject {
                     self.apply(snapshot: snapshot)
                 }
             }
+        }
+        refreshOfficialPlugins(force: refreshCatalogForce)
+    }
+
+    /// Returns the cached official plugin view model matching `pluginId`, if any.
+    public func officialPlugin(for pluginId: String?) -> OfficialPluginViewModel? {
+        guard let pluginId, !pluginId.isEmpty else { return nil }
+        return officialPlugins.plugins.first { $0.pluginId == pluginId }
+    }
+
+    /// Convenience accessor for the official CrossMouse plugin view model.
+    public var crossMouseOfficialPlugin: OfficialPluginViewModel? {
+        officialPlugin(for: Self.crossMousePluginId)
+    }
+
+    /// Refreshes remote official plugin release metadata off the main thread.
+    public func refreshOfficialPlugins(force: Bool = false) {
+        guard let host else { return }
+        executionQueue.async { [weak self] in
+            let snapshot = try? host.refreshOfficialPlugins(force: force)
+            Task { @MainActor [weak self] in
+                guard let self, let snapshot else { return }
+                self.applyOfficial(snapshot: snapshot)
+            }
+        }
+    }
+
+    /// Downloads, verifies (SHA-256), safely extracts, and atomically installs or updates an
+    /// official plugin off the main thread. Automatically opens the enable-consent dialog when
+    /// fresh installation or permission expansion requires user approval.
+    public func installOrUpdateOfficialPlugin(pluginId: String) {
+        guard let host else { return }
+        executionQueue.async { [weak self] in
+            let outcome = try? host.installOrUpdateOfficialPlugin(pluginId: pluginId)
+            Task { @MainActor [weak self] in
+                guard let self, let outcome else { return }
+                if outcome.requiresEnableConsent, let plugin = outcome.pluginForConsent {
+                    self.pendingEnablePlugin = plugin
+                }
+            }
+        }
+    }
+
+    /// Cancels an active official plugin download/check without waiting behind the download task.
+    public func cancelOfficialPluginInstall(pluginId: String) {
+        guard let host else { return }
+        executionQueue.async {
+            try? host.cancelOfficialPluginInstall(pluginId: pluginId)
+        }
+    }
+
+    /// Stops and removes an installed official plugin off the main thread.
+    /// When `expectedDirectory` is provided, verifies after rescanning that the active copy still
+    /// matches that directory before deleting files.
+    public func uninstallOfficialPlugin(pluginId: String, expectedDirectory: String? = nil) {
+        guard let host else { return }
+        pendingUninstallPlugin = nil
+        managementQueue.async { [weak self] in
+            let snapshot = try? host.uninstallOfficialPlugin(
+                pluginId: pluginId,
+                expectedDirectory: expectedDirectory
+            )
+            Task { @MainActor [weak self] in
+                guard let self, let snapshot else { return }
+                self.apply(snapshot: snapshot)
+            }
+        }
+    }
+
+    /// Executes the primary CTA for an official plugin card (`Install`, `Update`, `Enable`,
+    /// `OpenSettings`, `Restart`, or `Retry`).
+    public func performOfficialPluginPrimaryAction(_ official: OfficialPluginViewModel) {
+        switch official.action {
+        case .install, .update, .retry:
+            installOrUpdateOfficialPlugin(pluginId: official.pluginId)
+        case .enable:
+            let match = plugins.first {
+                if let dir = official.installedDirectory, $0.directoryPath == dir {
+                    return true
+                }
+                return $0.id == official.pluginId
+            }
+            if let match, match.toggleable {
+                pendingEnablePlugin = match
+            }
+        case .openSettings:
+            if let dir = official.installedDirectory {
+                openSettings(directoryPath: dir)
+            }
+        case .restart:
+            if let dir = official.installedDirectory {
+                restartServicePlugin(directoryPath: dir)
+            }
+        case .installed, .busy, .starting, .incompatible:
+            break
         }
     }
 
@@ -281,5 +408,23 @@ public final class PluginsStore: ObservableObject {
         }
         lastPromoRevision = snapshot.revision
         crossMousePromo = snapshot
+    }
+
+    private func applyOfficial(snapshot: OfficialPluginsSnapshot) {
+        guard snapshot.revision >= lastOfficialRevision else { return }
+        if snapshot.revision == lastOfficialRevision && officialPlugins == snapshot {
+            return
+        }
+        lastOfficialRevision = snapshot.revision
+        officialPlugins = snapshot
+        if let pendingUninstall = pendingUninstallPlugin,
+           !snapshot.plugins.contains(where: {
+               $0.pluginId == pendingUninstall.pluginId
+                   && $0.installedDirectory == pendingUninstall.installedDirectory
+                   && $0.canUninstall
+           })
+        {
+            pendingUninstallPlugin = nil
+        }
     }
 }

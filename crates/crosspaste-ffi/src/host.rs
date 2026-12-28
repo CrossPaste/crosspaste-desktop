@@ -763,6 +763,53 @@ impl AppHost {
         Ok(self.inner.dismiss_crossmouse_owned_prompt()?.into())
     }
 
+    pub fn current_official_plugins(&self) -> Result<OfficialPluginsSnapshot, CrossPasteError> {
+        Ok(self.inner.current_official_plugins()?.into())
+    }
+
+    pub fn subscribe_official_plugins(
+        &self,
+        listener: Arc<dyn OfficialPluginsListener>,
+    ) -> Result<Arc<OfficialPluginsSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(OfficialPluginsListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_official_plugins(bridge)?;
+        Ok(Arc::new(OfficialPluginsSubscriptionHandle {
+            inner: handle,
+        }))
+    }
+
+    pub fn refresh_official_plugins(
+        &self,
+        force: bool,
+    ) -> Result<OfficialPluginsSnapshot, CrossPasteError> {
+        Ok(self.inner.refresh_official_plugins(force)?.into())
+    }
+
+    pub fn install_or_update_official_plugin(
+        &self,
+        plugin_id: String,
+    ) -> Result<OfficialPluginInstallOutcome, CrossPasteError> {
+        Ok(self
+            .inner
+            .install_or_update_official_plugin(plugin_id)?
+            .into())
+    }
+
+    pub fn cancel_official_plugin_install(&self, plugin_id: String) -> Result<(), CrossPasteError> {
+        Ok(self.inner.cancel_official_plugin_install(plugin_id)?)
+    }
+
+    pub fn uninstall_official_plugin(
+        &self,
+        plugin_id: String,
+        expected_directory: Option<String>,
+    ) -> Result<PluginListSnapshot, CrossPasteError> {
+        Ok(self
+            .inner
+            .uninstall_official_plugin(plugin_id, expected_directory)?
+            .into())
+    }
+
     pub fn consume_dropped_content(
         &self,
         payload: DroppedPastePayload,

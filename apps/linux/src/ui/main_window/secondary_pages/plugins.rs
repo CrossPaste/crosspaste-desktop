@@ -61,7 +61,7 @@ pub fn build_plugins_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
             Some(&ctrl.translate("plugin_reload_desc")),
             reload_trailing,
             false,
-            Some(Box::new(move || c.spawn_reload_plugins())),
+            Some(Box::new(move || c.spawn_reload_plugins_with_catalog(true))),
         )
     };
 
@@ -125,7 +125,17 @@ fn build_service_action_button(
 fn build_plugin_row(ctrl: &Rc<MainWindowController>, plugin: PluginItemViewModel) -> gtk4::Widget {
     let palette = ctrl.palette.get();
     let toggleable = plugin.toggleable && plugin.id.is_some();
-    let has_service_actions = plugin.has_settings_ui || plugin.can_restart;
+    let official = plugin
+        .id
+        .as_deref()
+        .and_then(|id| ctrl.stores.plugins.borrow().official_plugin(id).cloned())
+        .filter(|o| o.installed_directory.as_deref() == Some(plugin.directory_path.as_str()));
+    let show_update_pill = official
+        .as_ref()
+        .is_some_and(|o| o.has_update && o.action == OfficialPluginAction::Update);
+    let show_uninstall_btn = official.as_ref().is_some_and(|o| o.can_uninstall);
+    let has_service_actions =
+        plugin.has_settings_ui || plugin.can_restart || show_update_pill || show_uninstall_btn;
 
     let lead_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
     lead_inner.set_hexpand(true);
@@ -201,6 +211,21 @@ fn build_plugin_row(ctrl: &Rc<MainWindowController>, plugin: PluginItemViewModel
             row.append(&lead_inner);
         }
 
+        if let Some(ref item) = official
+            && show_update_pill
+        {
+            let update_btn = gtk4::Button::with_label(&ctrl.translate("plugin_official_update"));
+            update_btn.add_css_class("cp-plugin-update-pill");
+            update_btn.set_valign(gtk4::Align::Center);
+            update_btn.set_tooltip_text(Some(&item.primary_action_label));
+            let c = ctrl.clone();
+            let pid = item.plugin_id.clone();
+            update_btn.connect_clicked(move |_| {
+                c.spawn_install_or_update_official_plugin(pid.clone());
+            });
+            row.append(&update_btn);
+        }
+
         if plugin.has_settings_ui {
             let c = ctrl.clone();
             let dir = plugin.directory_path.clone();
@@ -218,6 +243,19 @@ fn build_plugin_row(ctrl: &Rc<MainWindowController>, plugin: PluginItemViewModel
                 CrossPasteIcon::Refresh,
                 &ctrl.translate("plugin_restart"),
                 Box::new(move || c.spawn_restart_service_plugin(dir.clone())),
+            ));
+        }
+
+        if let Some(item) = official
+            && show_uninstall_btn
+        {
+            let c = ctrl.clone();
+            row.append(&build_service_action_button(
+                CrossPasteIcon::Delete,
+                &ctrl.translate("plugin_official_uninstall"),
+                Box::new(move || {
+                    c.open_app_modal(ActiveAppModal::UninstallOfficialPlugin(item.clone()));
+                }),
             ));
         }
 
@@ -409,17 +447,71 @@ pub fn build_enable_plugin_consent_modal(
     wrap_centered_modal_card(stack.upcast_ref(), 360).upcast()
 }
 
+/// Confirmation modal before uninstalling an official plugin.
+pub fn build_uninstall_official_plugin_modal(
+    ctrl: &Rc<MainWindowController>,
+    official: &OfficialPluginViewModel,
+) -> gtk4::Widget {
+    let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
+
+    let title = gtk4::Label::new(Some(&ctrl.translate_arg(
+        "plugin_official_uninstall_confirm_title",
+        "name",
+        &official.display_name,
+    )));
+    title.add_css_class("cp-dialog-title-sm");
+    title.set_xalign(0.0);
+    title.set_wrap(true);
+    stack.append(&title);
+
+    let desc = gtk4::Label::new(Some(
+        &ctrl.translate("plugin_official_uninstall_confirm_desc"),
+    ));
+    desc.add_css_class("cp-dialog-desc");
+    desc.set_xalign(0.0);
+    desc.set_wrap(true);
+    stack.append(&desc);
+
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    actions.set_halign(gtk4::Align::End);
+
+    let cancel_btn = gtk4::Button::with_label(&ctrl.translate("cancel"));
+    cancel_btn.add_css_class("cp-dialog-text-btn");
+    {
+        let c = ctrl.clone();
+        cancel_btn.connect_clicked(move |_| c.close_app_modal());
+    }
+
+    let uninstall_btn = gtk4::Button::with_label(&ctrl.translate("plugin_official_uninstall"));
+    uninstall_btn.add_css_class("cp-dialog-filled-btn");
+    {
+        let c = ctrl.clone();
+        let pid = official.plugin_id.clone();
+        let expected_dir = official.installed_directory.clone();
+        uninstall_btn.connect_clicked(move |_| {
+            c.close_app_modal();
+            c.spawn_uninstall_official_plugin(pid.clone(), expected_dir.clone());
+        });
+    }
+
+    actions.append(&cancel_btn);
+    actions.append(&uninstall_btn);
+    stack.append(&actions);
+
+    let cancel_weak = cancel_btn.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(b) = cancel_weak.upgrade() {
+            b.grab_focus();
+        }
+    });
+
+    wrap_centered_modal_card(stack.upcast_ref(), 360).upcast()
+}
+
 /// Lowest-priority contextual discovery modal for CrossMouse (shown at most once per major
 /// release when multi-desktop eligibility holds and user does not already own/install CrossMouse).
 pub fn build_crossmouse_promo_modal(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let palette = ctrl.palette.get();
-    let install_url = ctrl
-        .stores
-        .plugins
-        .borrow()
-        .crossmouse_promo()
-        .install_url
-        .clone();
 
     let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
 
@@ -451,12 +543,10 @@ pub fn build_crossmouse_promo_modal(ctrl: &Rc<MainWindowController>) -> gtk4::Wi
     cta_btn.set_hexpand(true);
     {
         let c = ctrl.clone();
-        let open_ext = ctrl.callbacks.on_open_external.clone();
-        let url = install_url.clone();
         cta_btn.connect_clicked(move |_| {
-            open_ext(&url);
             c.spawn_dismiss_crossmouse_promo(false);
             c.navigate(MainWindowRoute::Plugins, None);
+            c.spawn_install_or_update_official_plugin(CROSSMOUSE_PLUGIN_ID.to_owned());
         });
     }
     stack.append(&cta_btn);
@@ -499,12 +589,32 @@ pub fn build_crossmouse_promo_modal(ctrl: &Rc<MainWindowController>) -> gtk4::Wi
 
 /// Compact non-intrusive CrossMouse utility/discovery banner card for the Devices screen.
 pub fn build_crossmouse_devices_banner(ctrl: &Rc<MainWindowController>) -> Option<gtk4::Widget> {
-    let promo = ctrl.stores.plugins.borrow().crossmouse_promo().clone();
+    let (promo, official) = {
+        let store = ctrl.stores.plugins.borrow();
+        (
+            store.crossmouse_promo().clone(),
+            store.crossmouse_official_plugin().cloned(),
+        )
+    };
     if promo.devices_banner_kind == CrossMousePromoKind::None {
         return None;
     }
 
     let is_owned = promo.devices_banner_kind == CrossMousePromoKind::OwnedInstall;
+    let is_busy = official
+        .as_ref()
+        .is_some_and(|o| o.action == OfficialPluginAction::Busy);
+    let is_retry = official
+        .as_ref()
+        .is_some_and(|o| o.action == OfficialPluginAction::Retry);
+    let is_incompatible = official.as_ref().is_some_and(|o| {
+        matches!(
+            o.action,
+            OfficialPluginAction::Incompatible
+                | OfficialPluginAction::Installed
+                | OfficialPluginAction::Starting
+        )
+    });
     let palette = ctrl.palette.get();
 
     let title_text = ctrl.translate(if is_owned {
@@ -517,11 +627,18 @@ pub fn build_crossmouse_devices_banner(ctrl: &Rc<MainWindowController>) -> Optio
     } else {
         "crossmouse_discovery_card_desc"
     });
-    let cta_text = ctrl.translate(if is_owned {
-        "crossmouse_owned_install_cta"
+    let cta_text = if is_retry {
+        official
+            .as_ref()
+            .map(|o| o.primary_action_label.clone())
+            .unwrap_or_else(|| ctrl.translate("plugin_official_retry"))
     } else {
-        "crossmouse_discovery_install_cta"
-    });
+        ctrl.translate(if is_owned {
+            "crossmouse_owned_install_cta"
+        } else {
+            "crossmouse_discovery_install_cta"
+        })
+    };
 
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     card.add_css_class("cp-crossmouse-banner");
@@ -551,59 +668,125 @@ pub fn build_crossmouse_devices_banner(ctrl: &Rc<MainWindowController>) -> Optio
     desc.set_xalign(0.0);
     desc.set_wrap(true);
     col.append(&desc);
+
+    if is_busy && let Some(ref item) = official {
+        col.append(&build_official_progress_box(item));
+    } else if let Some(err_msg) = official.as_ref().and_then(|o| o.error_message.as_deref())
+        && !err_msg.is_empty()
+    {
+        let err_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(err_msg)));
+        err_lbl.add_css_class("cp-error-text");
+        err_lbl.add_css_class("cp-official-plugin-progress-text");
+        err_lbl.set_xalign(0.0);
+        err_lbl.set_wrap(true);
+        err_lbl.set_margin_top(4);
+        col.append(&err_lbl);
+    }
     top.append(&col);
 
-    let close_btn = gtk4::Button::new();
-    close_btn.add_css_class("cp-crossmouse-dismiss-btn");
-    close_btn.set_valign(gtk4::Align::Start);
-    let close_tip = ctrl.translate("close");
-    close_btn.set_tooltip_text(Some(&close_tip));
-    close_btn.update_property(&[gtk4::accessible::Property::Label(&close_tip)]);
-    close_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 15)));
-    {
-        let c = ctrl.clone();
-        close_btn.connect_clicked(move |_| {
-            if is_owned {
-                c.spawn_dismiss_crossmouse_owned_prompt();
-            } else {
-                c.spawn_dismiss_crossmouse_promo(true);
-            }
-        });
+    if !is_busy {
+        let close_btn = gtk4::Button::new();
+        close_btn.add_css_class("cp-crossmouse-dismiss-btn");
+        close_btn.set_valign(gtk4::Align::Start);
+        let close_tip = ctrl.translate("close");
+        close_btn.set_tooltip_text(Some(&close_tip));
+        close_btn.update_property(&[gtk4::accessible::Property::Label(&close_tip)]);
+        close_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 15)));
+        {
+            let c = ctrl.clone();
+            close_btn.connect_clicked(move |_| {
+                if is_owned {
+                    c.spawn_dismiss_crossmouse_owned_prompt();
+                } else {
+                    c.spawn_dismiss_crossmouse_promo(true);
+                }
+            });
+        }
+        top.append(&close_btn);
     }
-    top.append(&close_btn);
     card.append(&top);
 
-    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let footer_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     footer_spacer.set_hexpand(true);
     footer.append(&footer_spacer);
 
-    let cta_btn = gtk4::Button::with_label(&cta_text);
-    cta_btn.add_css_class("cp-primary-btn");
-    {
-        let c = ctrl.clone();
-        let open_ext = ctrl.callbacks.on_open_external.clone();
-        let url = promo.install_url.clone();
-        cta_btn.connect_clicked(move |_| {
-            open_ext(&url);
-            c.navigate(MainWindowRoute::Plugins, None);
-        });
+    if is_busy && let Some(ref item) = official {
+        if item.can_cancel {
+            let cancel_btn = gtk4::Button::with_label(&ctrl.translate("cancel"));
+            cancel_btn.add_css_class("cp-dialog-text-btn");
+            let c = ctrl.clone();
+            let pid = item.plugin_id.clone();
+            cancel_btn
+                .connect_clicked(move |_| c.spawn_cancel_official_plugin_install(pid.clone()));
+            footer.append(&cancel_btn);
+        }
+    } else {
+        let cta_btn = gtk4::Button::with_label(&cta_text);
+        cta_btn.add_css_class("cp-primary-btn");
+        cta_btn.set_sensitive(!is_incompatible);
+        {
+            let c = ctrl.clone();
+            cta_btn.connect_clicked(move |_| {
+                c.navigate(MainWindowRoute::Plugins, None);
+                c.spawn_install_or_update_official_plugin(CROSSMOUSE_PLUGIN_ID.to_owned());
+            });
+        }
+        footer.append(&cta_btn);
     }
-    footer.append(&cta_btn);
     card.append(&footer);
 
     Some(card.upcast())
 }
 
+fn build_official_progress_box(item: &OfficialPluginViewModel) -> gtk4::Box {
+    let box_v = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    box_v.set_margin_top(6);
+
+    let bar = gtk4::ProgressBar::new();
+    bar.add_css_class("cp-official-plugin-progress");
+    bar.set_hexpand(true);
+    if let Some(pct) = item.progress_percent {
+        bar.set_fraction((f64::from(pct) / 100.0).clamp(0.0, 1.0));
+    } else {
+        bar.set_fraction(0.35);
+    }
+    box_v.append(&bar);
+
+    if let Some(ref text) = item.progress_text {
+        let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(text)));
+        lbl.add_css_class("cp-official-plugin-progress-text");
+        lbl.set_xalign(0.0);
+        lbl.set_wrap(true);
+        box_v.append(&lbl);
+    }
+    box_v
+}
+
 fn build_crossmouse_official_plugin_section(
     ctrl: &Rc<MainWindowController>,
 ) -> Option<(gtk4::Widget, gtk4::Widget)> {
-    let promo = ctrl.stores.plugins.borrow().crossmouse_promo().clone();
-    if promo.plugins_card_kind == CrossMousePromoKind::None {
+    let (promo_kind, official_list) = {
+        let store = ctrl.stores.plugins.borrow();
+        (
+            store.crossmouse_promo().plugins_card_kind,
+            store.official_plugins().plugins.clone(),
+        )
+    };
+
+    let visible: Vec<OfficialPluginViewModel> = official_list
+        .into_iter()
+        .filter(|item| {
+            !(item.plugin_id == CROSSMOUSE_PLUGIN_ID
+                && !item.installed
+                && item.install_phase == OfficialPluginInstallPhase::Idle
+                && promo_kind == CrossMousePromoKind::None)
+        })
+        .collect();
+    if visible.is_empty() {
         return None;
     }
 
-    let is_owned = promo.plugins_card_kind == CrossMousePromoKind::OwnedInstall;
     let palette = ctrl.palette.get();
     let header = section_header(
         &ctrl.translate("crossmouse_official_plugins_section"),
@@ -611,57 +794,125 @@ fn build_crossmouse_official_plugin_section(
         None,
     );
 
-    let title_text = ctrl.translate(if is_owned {
-        "crossmouse_owned_banner_title"
-    } else {
-        "crossmouse_discovery_card_title"
-    });
-    let desc_text = ctrl.translate(if is_owned {
-        "crossmouse_owned_banner_desc"
-    } else {
-        "crossmouse_discovery_card_desc"
-    });
-    let cta_text = ctrl.translate(if is_owned {
-        "crossmouse_owned_install_cta"
-    } else {
-        "crossmouse_discovery_install_cta"
-    });
+    let rows: Vec<gtk4::Widget> = visible
+        .into_iter()
+        .map(|item| build_official_plugin_row(ctrl, palette.icon_colors.purple, item))
+        .collect();
+
+    let card = setting_section_card(rows, DIVIDER_INSET_NORMAL);
+    Some((header.upcast(), card.upcast()))
+}
+
+fn build_official_plugin_row(
+    ctrl: &Rc<MainWindowController>,
+    purple: crosspaste_ui_core::IconColorPair,
+    item: OfficialPluginViewModel,
+) -> gtk4::Widget {
+    let is_busy = item.action == OfficialPluginAction::Busy;
+    let is_starting = item.action == OfficialPluginAction::Starting;
+    let is_incompatible = item.action == OfficialPluginAction::Incompatible;
+    let is_non_actionable = is_incompatible || item.action == OfficialPluginAction::Installed;
+
+    let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    outer.add_css_class("cp-setting-row");
 
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
-    row.add_css_class("cp-setting-row");
     row.set_valign(gtk4::Align::Center);
-    row.append(&icon_badge(
-        CrossPasteIcon::Extension,
-        palette.icon_colors.purple,
-    ));
+    row.append(&icon_badge(CrossPasteIcon::Extension, purple));
 
     let col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
     col.set_hexpand(true);
     col.set_valign(gtk4::Align::Center);
 
-    let title = gtk4::Label::new(Some(&title_text));
+    let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let title = gtk4::Label::new(Some(&sanitize_for_gtk_label(&item.display_name)));
     title.add_css_class("cp-row-title");
     title.set_xalign(0.0);
     title.set_wrap(true);
-    col.append(&title);
+    title_row.append(&title);
 
-    let sub = gtk4::Label::new(Some(&desc_text));
-    sub.add_css_class("cp-row-subtitle");
-    sub.set_xalign(0.0);
-    sub.set_wrap(true);
-    col.append(&sub);
+    if let Some(ref status) = item.secondary_status_text
+        && !status.is_empty()
+    {
+        let ver_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(status)));
+        ver_lbl.add_css_class("cp-official-plugin-version");
+        if item.has_update {
+            ver_lbl.add_css_class("cp-update-accent");
+        } else if is_incompatible {
+            ver_lbl.add_css_class("cp-error-text");
+        }
+        ver_lbl.set_valign(gtk4::Align::Center);
+        title_row.append(&ver_lbl);
+    }
+    col.append(&title_row);
+
+    if !item.description.is_empty() {
+        let sub = gtk4::Label::new(Some(&sanitize_for_gtk_label(&item.description)));
+        sub.add_css_class("cp-row-subtitle");
+        sub.set_xalign(0.0);
+        sub.set_wrap(true);
+        col.append(&sub);
+    }
     row.append(&col);
 
-    let cta_btn = gtk4::Button::with_label(&cta_text);
-    cta_btn.add_css_class("cp-primary-btn");
-    cta_btn.set_valign(gtk4::Align::Center);
-    {
-        let open_ext = ctrl.callbacks.on_open_external.clone();
-        let url = promo.install_url.clone();
-        cta_btn.connect_clicked(move |_| open_ext(&url));
+    if is_busy {
+        let trailing = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        trailing.set_valign(gtk4::Align::Center);
+        let sp = gtk4::Spinner::new();
+        sp.set_size_request(16, 16);
+        sp.start();
+        trailing.append(&sp);
+        if item.can_cancel {
+            let cancel_btn = gtk4::Button::with_label(&ctrl.translate("cancel"));
+            cancel_btn.add_css_class("cp-dialog-text-btn");
+            let c = ctrl.clone();
+            let pid = item.plugin_id.clone();
+            cancel_btn
+                .connect_clicked(move |_| c.spawn_cancel_official_plugin_install(pid.clone()));
+            trailing.append(&cancel_btn);
+        }
+        row.append(&trailing);
+    } else if is_starting {
+        let trailing = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        trailing.set_valign(gtk4::Align::Center);
+        let sp = gtk4::Spinner::new();
+        sp.set_size_request(16, 16);
+        sp.start();
+        trailing.append(&sp);
+        let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&item.primary_action_label)));
+        lbl.add_css_class("cp-official-plugin-progress-text");
+        trailing.append(&lbl);
+        row.append(&trailing);
+    } else {
+        let cta_btn = gtk4::Button::with_label(&item.primary_action_label);
+        cta_btn.add_css_class("cp-primary-btn");
+        cta_btn.set_valign(gtk4::Align::Center);
+        cta_btn.set_sensitive(!is_non_actionable);
+        {
+            let c = ctrl.clone();
+            let item_c = item.clone();
+            cta_btn.connect_clicked(move |_| c.perform_official_plugin_primary_action(&item_c));
+        }
+        row.append(&cta_btn);
     }
-    row.append(&cta_btn);
 
-    let card = setting_section_card(vec![row.upcast()], DIVIDER_INSET_NORMAL);
-    Some((header.upcast(), card.upcast()))
+    outer.append(&row);
+
+    if is_busy {
+        let prog = build_official_progress_box(&item);
+        prog.set_margin_start(46);
+        outer.append(&prog);
+    } else if let Some(ref err_msg) = item.error_message
+        && !err_msg.is_empty()
+    {
+        let err_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(err_msg)));
+        err_lbl.add_css_class("cp-error-text");
+        err_lbl.add_css_class("cp-official-plugin-progress-text");
+        err_lbl.set_xalign(0.0);
+        err_lbl.set_wrap(true);
+        err_lbl.set_margin_start(46);
+        outer.append(&err_lbl);
+    }
+
+    outer.upcast()
 }

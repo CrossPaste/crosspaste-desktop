@@ -19,6 +19,7 @@ pub struct PluginState {
 
 impl PluginState {
     pub const SOURCE_LOCAL: &'static str = "local";
+    pub const SOURCE_OFFICIAL: &'static str = "official";
 }
 
 /// Persisted runtime and capabilities granted by the user when enabling a plugin version.
@@ -140,6 +141,15 @@ ON CONFLICT(id) DO UPDATE SET
                 )?;
             }
         }
+        tx.commit()
+    }
+
+    /// Atomically removes both `PluginStateEntity` and `PluginApprovalEntity` rows for `id`.
+    pub fn delete_by_id(&self, id: &str) -> Result<()> {
+        let mut conn = self.database.write_connection();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM PluginApprovalEntity WHERE id = ?", params![id])?;
+        tx.execute("DELETE FROM PluginStateEntity WHERE id = ?", params![id])?;
         tx.commit()
     }
 }

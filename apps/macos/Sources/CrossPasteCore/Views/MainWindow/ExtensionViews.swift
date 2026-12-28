@@ -1246,7 +1246,7 @@ public struct PluginsExtensionView: View {
                         SettingRowDivider()
 
                         Button {
-                            pluginsStore.reload()
+                            pluginsStore.reload(refreshCatalogForce: true)
                         } label: {
                             HStack(spacing: CrossPasteUISize.medium) {
                                 SettingIconBadge(icon: .refresh, iconColor: theme.iconColors.blue)
@@ -1307,14 +1307,18 @@ public struct PluginsExtensionView: View {
 
             if let plugin = pluginsStore.pendingEnablePlugin {
                 enablePluginDialog(for: plugin)
+            } else if let official = pluginsStore.pendingUninstallPlugin {
+                uninstallPluginDialog(for: official)
             }
         }
         .onAppear {
-            // Opening the page picks up plugins copied in since the last scan (Kotlin PluginsContentView.kt).
-            pluginsStore.reload()
+            // Opening the page picks up plugins copied in since the last scan (Kotlin PluginsContentView.kt)
+            // and checks official plugin release metadata (cached for 15 minutes unless Reload is clicked).
+            pluginsStore.reload(refreshCatalogForce: false)
         }
         .onDisappear {
             pluginsStore.pendingEnablePlugin = nil
+            pluginsStore.pendingUninstallPlugin = nil
         }
     }
 
@@ -1357,6 +1361,29 @@ public struct PluginsExtensionView: View {
                 handleToggle(plugin: plugin, enabled: !plugin.enabled)
             }
 
+            let official: OfficialPluginViewModel? = {
+                guard let candidate = pluginsStore.officialPlugin(for: plugin.id),
+                      candidate.installedDirectory == plugin.directoryPath
+                else {
+                    return nil
+                }
+                return candidate
+            }()
+            if let official, official.hasUpdate, official.action == .update {
+                Button {
+                    pluginsStore.installOrUpdateOfficialPlugin(pluginId: official.pluginId)
+                } label: {
+                    Text(localeStore.t("plugin_official_update"))
+                        .font(theme.font(size: 11.5, weight: .semibold))
+                        .foregroundStyle(theme.onPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(theme.primary))
+                }
+                .buttonStyle(.plain)
+                .help(official.primaryActionLabel)
+            }
+
             if plugin.hasSettingsUi {
                 let settingsLabel = localeStore.t("plugin_open_settings")
                 Button {
@@ -1385,6 +1412,21 @@ public struct PluginsExtensionView: View {
                 .buttonStyle(.plain)
                 .help(restartLabel)
                 .accessibilityLabel(restartLabel)
+            }
+
+            if let official, official.canUninstall {
+                let uninstallLabel = localeStore.t("plugin_official_uninstall")
+                Button {
+                    pluginsStore.pendingUninstallPlugin = official
+                } label: {
+                    CrossPasteIconView(.delete, size: 16)
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(uninstallLabel)
+                .accessibilityLabel(uninstallLabel)
             }
 
             Toggle(
@@ -1523,6 +1565,61 @@ public struct PluginsExtensionView: View {
                             directoryPath: dir,
                             enabled: true,
                             approval: approval
+                        )
+                    }
+                }
+            }
+            .padding(CrossPasteUISize.xLarge)
+            .frame(width: 360)
+            .background(theme.sectionCardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(theme.outlineVariant, lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(theme.isDark ? 0.5 : 0.18), radius: 20, x: 0, y: 8)
+        }
+    }
+
+    @ViewBuilder
+    private func uninstallPluginDialog(for official: OfficialPluginViewModel) -> some View {
+        ZStack {
+            Color.black.opacity(theme.isDark ? 0.45 : 0.25)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    pluginsStore.pendingUninstallPlugin = nil
+                }
+
+            VStack(alignment: .leading, spacing: CrossPasteUISize.medium) {
+                Text(
+                    localeStore.t(
+                        "plugin_official_uninstall_confirm_title",
+                        ["name": official.displayName]
+                    )
+                )
+                .font(theme.font(size: 17, weight: .semibold))
+                .foregroundStyle(theme.onSurface)
+
+                Text(localeStore.t("plugin_official_uninstall_confirm_desc"))
+                    .font(theme.font(size: 13, weight: .regular))
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: CrossPasteUISize.tiny) {
+                    Spacer()
+                    CrossPasteDialogButton(
+                        title: localeStore.t("cancel"),
+                        type: .text
+                    ) {
+                        pluginsStore.pendingUninstallPlugin = nil
+                    }
+                    CrossPasteDialogButton(
+                        title: localeStore.t("plugin_official_uninstall"),
+                        type: .filled
+                    ) {
+                        pluginsStore.uninstallOfficialPlugin(
+                            pluginId: official.pluginId,
+                            expectedDirectory: official.installedDirectory
                         )
                     }
                 }

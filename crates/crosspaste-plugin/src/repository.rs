@@ -301,6 +301,52 @@ impl PluginRepository {
         let _ = self.plugins_tx.send_replace(updated.clone());
         updated
     }
+
+    /// Persists official-plugin enablement & approval metadata directly into SQLite (used by the
+    /// official plugin installer during atomic upgrades/installs right before [`Self::reload`]).
+    pub async fn persist_official_state(
+        &self,
+        id: &str,
+        version: &str,
+        enabled: bool,
+        approval: Option<&PluginEnableApproval>,
+    ) -> Result<(), String> {
+        let _guard = self.reload_mutex.lock().await;
+        if enabled && approval.is_none() {
+            return Err("cannot persist enabled plugin state without approval".to_owned());
+        }
+        let state = PluginState {
+            id: id.to_owned(),
+            version: version.to_owned(),
+            enabled,
+            source: PluginState::SOURCE_OFFICIAL.to_owned(),
+            installed_at: now_epoch_millis(),
+        };
+        let approval_record = approval.map(|a| PluginApprovalRecord {
+            id: a.id.clone(),
+            version: a.version.clone(),
+            runtime: a.runtime.clone(),
+            capabilities: a.capabilities.clone(),
+        });
+        let dao = self.plugin_state_dao.clone();
+        tokio::task::spawn_blocking(move || {
+            dao.upsert_with_approval(&state, approval_record.as_ref())
+        })
+        .await
+        .map_err(|e| format!("plugin state worker failed: {e}"))?
+        .map_err(|e| format!("failed to persist plugin state: {e}"))
+    }
+
+    /// Removes persisted state & approval rows for an uninstalled plugin id.
+    pub async fn delete_plugin_state(&self, id: &str) -> Result<(), String> {
+        let _guard = self.reload_mutex.lock().await;
+        let dao = self.plugin_state_dao.clone();
+        let id_owned = id.to_owned();
+        tokio::task::spawn_blocking(move || dao.delete_by_id(&id_owned))
+            .await
+            .map_err(|e| format!("plugin state worker failed: {e}"))?
+            .map_err(|e| format!("failed to delete plugin state: {e}"))
+    }
 }
 
 fn scan_plugins(
@@ -314,7 +360,14 @@ fn scan_plugins(
         Ok(entries) => entries
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
+            .filter(|path| {
+                // Skip hidden/internal directories (e.g. `.crosspaste-staging-*`, `.crosspaste-backup-*`, `.git`).
+                let is_hidden = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.'));
+                !is_hidden && std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+            })
             .collect(),
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {

@@ -22,6 +22,7 @@ use crate::mcp_bridge::AppMcpBridge;
 use crate::paste::AppPluginPasteSink;
 use crate::pid_file::DesktopPidFileService;
 use crate::platform_utils::platform;
+use crate::plugin_installer::OfficialPluginManager;
 
 use super::LaunchMode;
 use super::paste::PasteSubsystem;
@@ -36,6 +37,7 @@ pub(super) struct ControlSubsystem {
     pub(super) plugin_runner: Arc<ProcessPluginRunner>,
     pub(super) plugin_session_registry: Arc<PluginSessionRegistry>,
     pub(super) plugin_supervisor: Arc<ServicePluginSupervisor>,
+    pub(super) official_plugin_manager: Arc<OfficialPluginManager>,
     bundled_plugin_installer: Arc<BundledPluginInstaller>,
     plugin_init_task: Option<tokio::task::JoinHandle<()>>,
     pid_file: DesktopPidFileService,
@@ -81,6 +83,11 @@ impl ControlSubsystem {
                 storage.user_data_path_provider.clone(),
             )
             .with_language(initial_language),
+        );
+        let official_plugin_manager = OfficialPluginManager::new(
+            storage.config_manager.clone(),
+            plugin_repository.clone(),
+            plugin_supervisor.clone(),
         );
         let bundled_plugin_installer = Arc::new(BundledPluginInstaller::new(
             plugin_repository.plugins_directory(),
@@ -162,6 +169,7 @@ impl ControlSubsystem {
             plugin_runner,
             plugin_session_registry,
             plugin_supervisor,
+            official_plugin_manager,
             bundled_plugin_installer,
             plugin_init_task: None,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
@@ -195,6 +203,7 @@ impl ControlSubsystem {
     }
 
     pub(super) async fn stop_service_plugins(&self) {
+        self.official_plugin_manager.shutdown();
         self.plugin_supervisor.stop().await;
     }
 

@@ -8,7 +8,8 @@ use crosspaste_ui_core::CliSymlinkState;
 use std::sync::Arc;
 
 use crosspaste_ui_core::{
-    AppHost, CrossMousePromoListener, CrossMousePromoSnapshot, PluginItemViewModel,
+    AppHost, CROSSMOUSE_PLUGIN_ID, CrossMousePromoListener, CrossMousePromoSnapshot,
+    OfficialPluginViewModel, OfficialPluginsListener, OfficialPluginsSnapshot, PluginItemViewModel,
     PluginListSnapshot, PluginsListener, UiError,
 };
 
@@ -27,6 +28,13 @@ pub trait PluginsHost: Send + Sync {
     fn subscribe_crossmouse_promo(
         &self,
         listener: Arc<dyn CrossMousePromoListener>,
+    ) -> Result<Box<dyn CancelableSubscription>, UiError>;
+
+    fn current_official_plugins(&self) -> Result<OfficialPluginsSnapshot, UiError>;
+
+    fn subscribe_official_plugins(
+        &self,
+        listener: Arc<dyn OfficialPluginsListener>,
     ) -> Result<Box<dyn CancelableSubscription>, UiError>;
 }
 
@@ -50,10 +58,22 @@ impl PluginsHost for AppHost {
         AppHost::subscribe_crossmouse_promo(self, listener)
             .map(|handle| Box::new(handle) as Box<dyn CancelableSubscription>)
     }
+
+    fn current_official_plugins(&self) -> Result<OfficialPluginsSnapshot, UiError> {
+        AppHost::current_official_plugins(self)
+    }
+
+    fn subscribe_official_plugins(
+        &self,
+        listener: Arc<dyn OfficialPluginsListener>,
+    ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+        AppHost::subscribe_official_plugins(self, listener)
+            .map(|handle| Box::new(handle) as Box<dyn CancelableSubscription>)
+    }
 }
 
-/// App-scoped GTK-free store for installed plugins, reload state, and CrossMouse discovery/owned
-/// prompt state.
+/// App-scoped GTK-free store for installed plugins, reload state, official catalog install/update
+/// state, and CrossMouse discovery/owned prompt state.
 pub struct PluginsStore {
     snapshot: Option<PluginListSnapshot>,
     reloading: bool,
@@ -61,6 +81,9 @@ pub struct PluginsStore {
     crossmouse_promo: CrossMousePromoSnapshot,
     promo_revision: u64,
     promo_subscription: CoalescedSubscription<CrossMousePromoSnapshot>,
+    official_plugins: OfficialPluginsSnapshot,
+    official_revision: u64,
+    official_subscription: CoalescedSubscription<OfficialPluginsSnapshot>,
 }
 
 impl Default for PluginsStore {
@@ -78,6 +101,9 @@ impl PluginsStore {
             crossmouse_promo: CrossMousePromoSnapshot::default(),
             promo_revision: 0,
             promo_subscription: CoalescedSubscription::new(),
+            official_plugins: OfficialPluginsSnapshot::default(),
+            official_revision: 0,
+            official_subscription: CoalescedSubscription::new(),
         }
     }
 
@@ -106,10 +132,30 @@ impl PluginsStore {
         })
     }
 
+    pub fn attach_official_plugins<W>(
+        &mut self,
+        host: &dyn PluginsHost,
+        schedule_wakeup: W,
+    ) -> Result<(), UiError>
+    where
+        W: Fn() + Send + Sync + 'static,
+    {
+        self.official_revision = 0;
+        if let Ok(initial) = host.current_official_plugins() {
+            self.apply_official_snapshot(initial);
+        }
+        self.official_subscription
+            .attach(schedule_wakeup, |listener| {
+                host.subscribe_official_plugins(listener)
+            })
+    }
+
     pub fn detach(&mut self) {
         self.subscription.detach();
         self.promo_subscription.detach();
+        self.official_subscription.detach();
         self.promo_revision = 0;
+        self.official_revision = 0;
     }
 
     /// Drains the latest coalesced plugin catalog snapshot. Returns `true` if a new snapshot arrived.
@@ -129,8 +175,31 @@ impl PluginsStore {
         self.apply_promo_snapshot(snapshot)
     }
 
+    /// Drains the latest coalesced official plugins snapshot. Returns `true` if state updated.
+    pub fn drain_official_mailbox(&mut self) -> bool {
+        let Some(snapshot) = self.official_subscription.take_latest() else {
+            return false;
+        };
+        self.apply_official_snapshot(snapshot)
+    }
+
     pub fn crossmouse_promo(&self) -> &CrossMousePromoSnapshot {
         &self.crossmouse_promo
+    }
+
+    pub fn official_plugins(&self) -> &OfficialPluginsSnapshot {
+        &self.official_plugins
+    }
+
+    pub fn official_plugin(&self, plugin_id: &str) -> Option<&OfficialPluginViewModel> {
+        self.official_plugins
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id == plugin_id)
+    }
+
+    pub fn crossmouse_official_plugin(&self) -> Option<&OfficialPluginViewModel> {
+        self.official_plugin(CROSSMOUSE_PLUGIN_ID)
     }
 
     pub fn apply_promo_snapshot(&mut self, next: CrossMousePromoSnapshot) -> bool {
@@ -140,6 +209,16 @@ impl PluginsStore {
         self.promo_revision = next.revision;
         let changed = self.crossmouse_promo != next;
         self.crossmouse_promo = next;
+        changed
+    }
+
+    pub fn apply_official_snapshot(&mut self, next: OfficialPluginsSnapshot) -> bool {
+        if next.revision < self.official_revision {
+            return false;
+        }
+        self.official_revision = next.revision;
+        let changed = self.official_plugins != next;
+        self.official_plugins = next;
         changed
     }
 
@@ -273,6 +352,9 @@ mod tests {
         promo_listener: Mutex<Option<Arc<dyn CrossMousePromoListener>>>,
         promo_cancelled: Arc<AtomicBool>,
         initial_promo: Mutex<CrossMousePromoSnapshot>,
+        official_listener: Mutex<Option<Arc<dyn OfficialPluginsListener>>>,
+        official_cancelled: Arc<AtomicBool>,
+        initial_official: Mutex<OfficialPluginsSnapshot>,
     }
 
     impl FakePluginsHost {
@@ -283,6 +365,9 @@ mod tests {
                 promo_listener: Mutex::new(None),
                 promo_cancelled: Arc::new(AtomicBool::new(false)),
                 initial_promo: Mutex::new(CrossMousePromoSnapshot::default()),
+                official_listener: Mutex::new(None),
+                official_cancelled: Arc::new(AtomicBool::new(false)),
+                initial_official: Mutex::new(OfficialPluginsSnapshot::default()),
             }
         }
 
@@ -295,6 +380,12 @@ mod tests {
         fn emit_promo(&self, snapshot: CrossMousePromoSnapshot) {
             if let Some(l) = self.promo_listener.lock().unwrap().as_ref() {
                 l.on_crossmouse_promo_changed(snapshot);
+            }
+        }
+
+        fn emit_official(&self, snapshot: OfficialPluginsSnapshot) {
+            if let Some(l) = self.official_listener.lock().unwrap().as_ref() {
+                l.on_official_plugins_changed(snapshot);
             }
         }
     }
@@ -318,6 +409,18 @@ mod tests {
         ) -> Result<Box<dyn CancelableSubscription>, UiError> {
             *self.promo_listener.lock().unwrap() = Some(listener);
             Ok(Box::new(FakeSub(self.promo_cancelled.clone())))
+        }
+
+        fn current_official_plugins(&self) -> Result<OfficialPluginsSnapshot, UiError> {
+            Ok(self.initial_official.lock().unwrap().clone())
+        }
+
+        fn subscribe_official_plugins(
+            &self,
+            listener: Arc<dyn OfficialPluginsListener>,
+        ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+            *self.official_listener.lock().unwrap() = Some(listener);
+            Ok(Box::new(FakeSub(self.official_cancelled.clone())))
         }
     }
 
@@ -395,6 +498,17 @@ mod tests {
             fn subscribe_crossmouse_promo(
                 &self,
                 _listener: Arc<dyn CrossMousePromoListener>,
+            ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+                Ok(Box::new(FakeSub(Arc::new(AtomicBool::new(false)))))
+            }
+
+            fn current_official_plugins(&self) -> Result<OfficialPluginsSnapshot, UiError> {
+                Ok(OfficialPluginsSnapshot::default())
+            }
+
+            fn subscribe_official_plugins(
+                &self,
+                _listener: Arc<dyn OfficialPluginsListener>,
             ) -> Result<Box<dyn CancelableSubscription>, UiError> {
                 Ok(Box::new(FakeSub(Arc::new(AtomicBool::new(false)))))
             }
@@ -578,5 +692,107 @@ mod tests {
 
         store.detach();
         assert!(host.promo_cancelled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn coalesces_official_plugins_updates_enforces_monotonic_revisions_and_cancels_on_detach() {
+        use crosspaste_ui_core::{
+            OfficialPluginAction, OfficialPluginInstallPhase, OfficialPluginViewModel,
+        };
+
+        let make_item =
+            |phase: OfficialPluginInstallPhase,
+             action: OfficialPluginAction,
+             installed: bool,
+             progress_percent: Option<u8>| OfficialPluginViewModel {
+                plugin_id: CROSSMOUSE_PLUGIN_ID.to_owned(),
+                display_name: "CrossMouse".to_owned(),
+                description: "Mouse sharing".to_owned(),
+                installed,
+                installed_directory: installed
+                    .then(|| "/tmp/plugins/com.crosspaste.mouse".to_owned()),
+                installed_version: installed.then(|| "0.1.0".to_owned()),
+                latest_version: Some("0.1.0".to_owned()),
+                has_update: false,
+                action,
+                primary_action_label: "Install".to_owned(),
+                secondary_status_text: None,
+                install_phase: phase,
+                progress_percent,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                progress_text: None,
+                error_message: None,
+                can_cancel: matches!(
+                    phase,
+                    OfficialPluginInstallPhase::Checking | OfficialPluginInstallPhase::Downloading
+                ),
+                can_uninstall: installed,
+                learn_more_url: "https://crosspaste.com/en/crossmouse".to_owned(),
+            };
+
+        let host = FakePluginsHost::new();
+        *host.initial_official.lock().unwrap() = OfficialPluginsSnapshot {
+            revision: 2,
+            checking_updates: false,
+            plugins: vec![make_item(
+                OfficialPluginInstallPhase::Idle,
+                OfficialPluginAction::Install,
+                false,
+                None,
+            )],
+        };
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let w = wakeups.clone();
+
+        let mut store = PluginsStore::new();
+        store
+            .attach_official_plugins(&host, move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        assert_eq!(store.official_plugins().revision, 2);
+        assert_eq!(
+            store.crossmouse_official_plugin().unwrap().action,
+            OfficialPluginAction::Install
+        );
+
+        // Stale revision 1 is dropped.
+        host.emit_official(OfficialPluginsSnapshot {
+            revision: 1,
+            checking_updates: true,
+            plugins: Vec::new(),
+        });
+        assert!(!store.drain_official_mailbox());
+        assert_eq!(store.official_plugins().revision, 2);
+
+        // Coalesced revisions 3 and 4 deliver the latest snapshot.
+        host.emit_official(OfficialPluginsSnapshot {
+            revision: 3,
+            checking_updates: false,
+            plugins: vec![make_item(
+                OfficialPluginInstallPhase::Downloading,
+                OfficialPluginAction::Busy,
+                false,
+                Some(45),
+            )],
+        });
+        host.emit_official(OfficialPluginsSnapshot {
+            revision: 4,
+            checking_updates: false,
+            plugins: vec![make_item(
+                OfficialPluginInstallPhase::Idle,
+                OfficialPluginAction::Enable,
+                true,
+                None,
+            )],
+        });
+        assert!(store.drain_official_mailbox());
+        let item = store.crossmouse_official_plugin().unwrap();
+        assert!(item.installed);
+        assert_eq!(item.action, OfficialPluginAction::Enable);
+
+        store.detach();
+        assert!(host.official_cancelled.load(Ordering::SeqCst));
     }
 }

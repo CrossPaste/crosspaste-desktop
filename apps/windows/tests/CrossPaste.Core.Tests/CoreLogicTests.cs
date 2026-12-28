@@ -76,6 +76,13 @@ internal sealed class FakeCrossMousePromoSubscriptionHandle : ICrossMousePromoSu
     public bool IsCancelled() => Cancelled;
 }
 
+internal sealed class FakeOfficialPluginsSubscriptionHandle : IOfficialPluginsSubscriptionHandle
+{
+    public bool Cancelled { get; private set; }
+    public void Cancel() => Cancelled = true;
+    public bool IsCancelled() => Cancelled;
+}
+
 internal sealed class FakeAccountSubscriptionHandle : IAccountSubscriptionHandle
 {
     public bool Cancelled { get; private set; }
@@ -942,6 +949,8 @@ internal sealed class FakeHost : ICrossPasteHost
     public FakePluginsSubscriptionHandle? LastPluginsSubscription { get; private set; }
     public CrossMousePromoListener? LastCrossMousePromoListener { get; private set; }
     public FakeCrossMousePromoSubscriptionHandle? LastCrossMousePromoSubscription { get; private set; }
+    public OfficialPluginsListener? LastOfficialPluginsListener { get; private set; }
+    public FakeOfficialPluginsSubscriptionHandle? LastOfficialPluginsSubscription { get; private set; }
     public Func<PluginListSnapshot>? OnCurrentPlugins { get; set; }
     public Func<PluginListSnapshot>? OnReloadPlugins { get; set; }
     public Func<string, bool, PluginEnableApproval?, PluginListSnapshot>? OnSetPluginEnabled { get; set; }
@@ -952,6 +961,11 @@ internal sealed class FakeHost : ICrossPasteHost
     public Func<CrossMousePromoSnapshot>? OnMarkCrossmousePromoShown { get; set; }
     public Func<bool, CrossMousePromoSnapshot>? OnDismissCrossmousePromo { get; set; }
     public Func<CrossMousePromoSnapshot>? OnDismissCrossmouseOwnedPrompt { get; set; }
+    public Func<OfficialPluginsSnapshot>? OnCurrentOfficialPlugins { get; set; }
+    public Func<bool, OfficialPluginsSnapshot>? OnRefreshOfficialPlugins { get; set; }
+    public Func<string, OfficialPluginInstallOutcome>? OnInstallOrUpdateOfficialPlugin { get; set; }
+    public Action<string>? OnCancelOfficialPluginInstall { get; set; }
+    public Func<string, string?, PluginListSnapshot>? OnUninstallOfficialPlugin { get; set; }
 
     public PluginListSnapshot CurrentPlugins() =>
         OnCurrentPlugins is not null
@@ -1016,6 +1030,44 @@ internal sealed class FakeHost : ICrossPasteHost
         OnDismissCrossmouseOwnedPrompt is not null
             ? OnDismissCrossmouseOwnedPrompt()
             : CurrentCrossmousePromo();
+
+    public OfficialPluginsSnapshot CurrentOfficialPlugins() =>
+        OnCurrentOfficialPlugins is not null
+            ? OnCurrentOfficialPlugins()
+            : PluginsStore.DefaultOfficialPluginsSnapshot();
+
+    public IOfficialPluginsSubscriptionHandle SubscribeOfficialPlugins(OfficialPluginsListener listener)
+    {
+        LastOfficialPluginsListener = listener;
+        var handle = new FakeOfficialPluginsSubscriptionHandle();
+        LastOfficialPluginsSubscription = handle;
+        return handle;
+    }
+
+    public OfficialPluginsSnapshot RefreshOfficialPlugins(bool force) =>
+        OnRefreshOfficialPlugins is not null
+            ? OnRefreshOfficialPlugins(force)
+            : CurrentOfficialPlugins();
+
+    public OfficialPluginInstallOutcome InstallOrUpdateOfficialPlugin(string pluginId) =>
+        OnInstallOrUpdateOfficialPlugin is not null
+            ? OnInstallOrUpdateOfficialPlugin(pluginId)
+            : new OfficialPluginInstallOutcome(
+                PluginId: pluginId,
+                Version: "0.1.0",
+                DirectoryPath: StoredPluginsDirectory,
+                WasUpgrade: false,
+                AutoEnabled: false,
+                RequiresEnableConsent: false,
+                PluginForConsent: null);
+
+    public void CancelOfficialPluginInstall(string pluginId) =>
+        OnCancelOfficialPluginInstall?.Invoke(pluginId);
+
+    public PluginListSnapshot UninstallOfficialPlugin(string pluginId, string? expectedDirectory) =>
+        OnUninstallOfficialPlugin is not null
+            ? OnUninstallOfficialPlugin(pluginId, expectedDirectory)
+            : CurrentPlugins();
 
     public long? ConsumeDroppedContent(DroppedPastePayload payload)
     {

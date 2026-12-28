@@ -62,7 +62,7 @@ public sealed class SettingsStore : IDisposable
         }
     }
 
-    public static SettingsSnapshot DefaultSnapshot(string appVersion = "3.0.0") => new(
+    public static SettingsSnapshot DefaultSnapshot(string appVersion = "3.0.1") => new(
         Revision: 0,
         AppVersion: appVersion,
         LanguageCode: null,

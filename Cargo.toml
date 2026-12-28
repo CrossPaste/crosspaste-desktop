@@ -4,7 +4,7 @@ default-members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "3.0.0"
+version = "3.0.1"
 edition = "2024"
 rust-version = "1.89"
 license = "AGPL-3.0-only"
@@ -14,6 +14,7 @@ publish = false
 base64 = "0.22"
 ego-tree = "0.11"
 encoding_rs = "0.8"
+flate2 = "1"
 fluent-bundle = "0.16"
 fluent-syntax = "0.12"
 html5ever = "0.40"
@@ -25,12 +26,15 @@ serde = { version = "1", features = ["derive"] }
 # `preserve_order` is required for wire compatibility: `extraInfo` keys must keep their
 # original order, as Kotlin's JsonObject does. Do not remove it.
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
 sys-locale = "0.3"
+tar = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unic-langid = "0.9"
 unicode-width = "0.2"
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tempfile = "3"

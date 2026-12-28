@@ -14,6 +14,10 @@ use crate::notification_center::{
 use crate::notifications::{
     NotificationListener, NotificationMessageType, NotificationSubscriptionHandle,
 };
+use crate::official_plugins::{
+    OfficialPluginInstallOutcome, OfficialPluginsListener, OfficialPluginsSnapshot,
+    OfficialPluginsSubscriptionHandle,
+};
 use crate::plugins::{
     PluginListSnapshot, PluginRunResult, PluginsListener, PluginsSubscriptionHandle,
 };
@@ -347,5 +351,88 @@ impl AppHost {
             .clone()
             .ok_or(UiError::HostStopped)?;
         promo.dismiss_owned_prompt()
+    }
+
+    /// Returns the latest cached official plugins catalog & install-progress snapshot.
+    pub fn current_official_plugins(&self) -> Result<OfficialPluginsSnapshot, UiError> {
+        let svc = self
+            .official_plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        Ok(svc.current_snapshot())
+    }
+
+    /// Subscribes `listener` to official plugin catalog, update-availability, and download
+    /// progress snapshots.
+    pub fn subscribe_official_plugins(
+        &self,
+        listener: Arc<dyn OfficialPluginsListener>,
+    ) -> Result<OfficialPluginsSubscriptionHandle, UiError> {
+        let svc = self
+            .official_plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        Ok(svc.subscribe(listener))
+    }
+
+    /// Refreshes remote official plugin release metadata (respecting a 15-minute cache unless
+    /// `force` is `true`).
+    pub fn refresh_official_plugins(
+        &self,
+        force: bool,
+    ) -> Result<OfficialPluginsSnapshot, UiError> {
+        let svc = self
+            .official_plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        svc.refresh(force)
+    }
+
+    /// Downloads, verifies (SHA-256 + optional `SHA256SUMS.txt`), safely extracts, and
+    /// atomically installs or updates the official plugin identified by `plugin_id`.
+    pub fn install_or_update_official_plugin(
+        &self,
+        plugin_id: String,
+    ) -> Result<OfficialPluginInstallOutcome, UiError> {
+        let svc = self
+            .official_plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        svc.install_or_update(&plugin_id)
+    }
+
+    /// Cancels an active download/check for `plugin_id`.
+    pub fn cancel_official_plugin_install(&self, plugin_id: String) -> Result<(), UiError> {
+        let svc = self
+            .official_plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        svc.cancel_install(&plugin_id)
+    }
+
+    /// Stops and removes an installed official plugin by `plugin_id`, optionally checking that
+    /// the active directory still matches `expected_directory`.
+    pub fn uninstall_official_plugin(
+        &self,
+        plugin_id: String,
+        expected_directory: Option<String>,
+    ) -> Result<PluginListSnapshot, UiError> {
+        let svc = self
+            .official_plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        svc.uninstall(&plugin_id, expected_directory.as_deref())
     }
 }

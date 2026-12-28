@@ -34,6 +34,7 @@ use crate::notification_center::{
 use crate::notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationMessageType, NotificationService,
 };
+use crate::official_plugins::OfficialPluginsService;
 use crate::plugins::PluginsService;
 use crate::settings::SettingsService;
 use crate::shortcuts::ShortcutsService;
@@ -68,6 +69,7 @@ pub struct AppHost {
     account: Mutex<Option<Arc<AccountService>>>,
     plugins: Mutex<Option<Arc<PluginsService>>>,
     crossmouse_promo: Mutex<Option<Arc<CrossMousePromoService>>>,
+    official_plugins: Mutex<Option<Arc<OfficialPluginsService>>>,
     storage_transfer: Arc<StorageTransferCoordinator>,
     /// Coordinates long-running storage operations (import, export, clear-untagged) against
     /// storage directory migration: transfers hold a read guard so migration waits for any
@@ -226,6 +228,14 @@ impl AppHost {
             localization.clone(),
             runtime.clone(),
         );
+        let official_plugins = OfficialPluginsService::new(
+            app.official_plugin_manager().clone(),
+            plugins.clone(),
+            crossmouse_promo.clone(),
+            localization.clone(),
+            notifications.clone(),
+            runtime.clone(),
+        );
         let history = Arc::new(HistoryService::new(paste_service, runtime.clone()));
         let storage_transfer = Arc::new(StorageTransferCoordinator::new(
             localization.clone(),
@@ -337,6 +347,7 @@ impl AppHost {
             account: Mutex::new(Some(account)),
             plugins: Mutex::new(Some(plugins)),
             crossmouse_promo: Mutex::new(Some(crossmouse_promo)),
+            official_plugins: Mutex::new(Some(official_plugins)),
             storage_transfer,
             storage_lifecycle_lock: RwLock::new(()),
             mcp_update_lock: Mutex::new(()),
@@ -421,6 +432,14 @@ impl AppHost {
         self.shortcuts.shutdown();
         self.notifications.shutdown();
         self.notification_center.shutdown();
+        if let Some(official_plugins) = self
+            .official_plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            official_plugins.shutdown();
+        }
         if let Some(crossmouse_promo) = self
             .crossmouse_promo
             .lock()

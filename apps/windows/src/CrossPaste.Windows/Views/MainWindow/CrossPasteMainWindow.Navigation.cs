@@ -804,6 +804,7 @@ public sealed partial class CrossPasteMainWindow
                 _settingsStore,
                 _pluginsStore,
                 _pluginsModalOverlay.ShowEnableConsent,
+                _pluginsModalOverlay.ShowUninstallConfirm,
                 _palette);
             _activePluginsView = pluginsView;
             _activeRouteCleanups.Add(() =>

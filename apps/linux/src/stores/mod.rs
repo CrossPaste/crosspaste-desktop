@@ -15,8 +15,8 @@ use crosspaste_ui_core::{
     AccountSubscriptionHandle, CrossMousePromoSubscriptionHandle, DevicesSubscriptionHandle,
     LocaleSubscriptionHandle, NetworkInterfacesSubscriptionHandle,
     NotificationCenterSubscriptionHandle, NotificationSubscriptionHandle,
-    PluginsSubscriptionHandle, SettingsSubscriptionHandle, ShortcutsSubscriptionHandle,
-    SyncProgressSubscriptionHandle,
+    OfficialPluginsSubscriptionHandle, PluginsSubscriptionHandle, SettingsSubscriptionHandle,
+    ShortcutsSubscriptionHandle, SyncProgressSubscriptionHandle,
 };
 
 pub mod account_store;
@@ -105,6 +105,7 @@ impl_cancelable_subscription!(
     NetworkInterfacesSubscriptionHandle,
     NotificationCenterSubscriptionHandle,
     NotificationSubscriptionHandle,
+    OfficialPluginsSubscriptionHandle,
     PluginsSubscriptionHandle,
     SettingsSubscriptionHandle,
     ShortcutsSubscriptionHandle,

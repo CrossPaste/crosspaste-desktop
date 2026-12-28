@@ -100,7 +100,7 @@ public struct SparkleLaunchConfiguration: Equatable, Sendable {
 
         let currentVersion = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "3.0.0"
+            ?? "3.0.1"
 
         return SparkleLaunchConfiguration(
             isAppBundle: isAppBundle,

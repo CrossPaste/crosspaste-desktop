@@ -392,3 +392,181 @@ pub fn evaluate_crossmouse_promo(input: CrossMousePromoInput) -> CrossMousePromo
     let core: ui::CrossMousePromoInput = input.into();
     ui::evaluate_crossmouse_promo(&core).into()
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OfficialPluginInstallPhase {
+    Idle,
+    Checking,
+    Downloading,
+    Verifying,
+    Installing,
+    Failed,
+}
+
+impl From<ui::OfficialPluginInstallPhase> for OfficialPluginInstallPhase {
+    fn from(phase: ui::OfficialPluginInstallPhase) -> Self {
+        match phase {
+            ui::OfficialPluginInstallPhase::Idle => Self::Idle,
+            ui::OfficialPluginInstallPhase::Checking => Self::Checking,
+            ui::OfficialPluginInstallPhase::Downloading => Self::Downloading,
+            ui::OfficialPluginInstallPhase::Verifying => Self::Verifying,
+            ui::OfficialPluginInstallPhase::Installing => Self::Installing,
+            ui::OfficialPluginInstallPhase::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OfficialPluginAction {
+    Install,
+    Update,
+    Enable,
+    OpenSettings,
+    Installed,
+    Starting,
+    Restart,
+    Busy,
+    Retry,
+    Incompatible,
+}
+
+impl From<ui::OfficialPluginAction> for OfficialPluginAction {
+    fn from(action: ui::OfficialPluginAction) -> Self {
+        match action {
+            ui::OfficialPluginAction::Install => Self::Install,
+            ui::OfficialPluginAction::Update => Self::Update,
+            ui::OfficialPluginAction::Enable => Self::Enable,
+            ui::OfficialPluginAction::OpenSettings => Self::OpenSettings,
+            ui::OfficialPluginAction::Installed => Self::Installed,
+            ui::OfficialPluginAction::Starting => Self::Starting,
+            ui::OfficialPluginAction::Restart => Self::Restart,
+            ui::OfficialPluginAction::Busy => Self::Busy,
+            ui::OfficialPluginAction::Retry => Self::Retry,
+            ui::OfficialPluginAction::Incompatible => Self::Incompatible,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OfficialPluginViewModel {
+    pub plugin_id: String,
+    pub display_name: String,
+    pub description: String,
+    pub installed: bool,
+    pub installed_directory: Option<String>,
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub has_update: bool,
+    pub action: OfficialPluginAction,
+    pub primary_action_label: String,
+    pub secondary_status_text: Option<String>,
+    pub install_phase: OfficialPluginInstallPhase,
+    pub progress_percent: Option<u8>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub progress_text: Option<String>,
+    pub error_message: Option<String>,
+    pub can_cancel: bool,
+    pub can_uninstall: bool,
+    pub learn_more_url: String,
+}
+
+impl From<ui::OfficialPluginViewModel> for OfficialPluginViewModel {
+    fn from(v: ui::OfficialPluginViewModel) -> Self {
+        Self {
+            plugin_id: v.plugin_id,
+            display_name: v.display_name,
+            description: v.description,
+            installed: v.installed,
+            installed_directory: v.installed_directory,
+            installed_version: v.installed_version,
+            latest_version: v.latest_version,
+            has_update: v.has_update,
+            action: v.action.into(),
+            primary_action_label: v.primary_action_label,
+            secondary_status_text: v.secondary_status_text,
+            install_phase: v.install_phase.into(),
+            progress_percent: v.progress_percent,
+            downloaded_bytes: v.downloaded_bytes,
+            total_bytes: v.total_bytes,
+            progress_text: v.progress_text,
+            error_message: v.error_message,
+            can_cancel: v.can_cancel,
+            can_uninstall: v.can_uninstall,
+            learn_more_url: v.learn_more_url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OfficialPluginsSnapshot {
+    pub revision: u64,
+    pub checking_updates: bool,
+    pub plugins: Vec<OfficialPluginViewModel>,
+}
+
+impl From<ui::OfficialPluginsSnapshot> for OfficialPluginsSnapshot {
+    fn from(s: ui::OfficialPluginsSnapshot) -> Self {
+        Self {
+            revision: s.revision,
+            checking_updates: s.checking_updates,
+            plugins: s.plugins.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OfficialPluginInstallOutcome {
+    pub plugin_id: String,
+    pub version: String,
+    pub directory_path: String,
+    pub was_upgrade: bool,
+    pub auto_enabled: bool,
+    pub requires_enable_consent: bool,
+    pub plugin_for_consent: Option<PluginItemViewModel>,
+}
+
+impl From<ui::OfficialPluginInstallOutcome> for OfficialPluginInstallOutcome {
+    fn from(o: ui::OfficialPluginInstallOutcome) -> Self {
+        Self {
+            plugin_id: o.plugin_id,
+            version: o.version,
+            directory_path: o.directory_path,
+            was_upgrade: o.was_upgrade,
+            auto_enabled: o.auto_enabled,
+            requires_enable_consent: o.requires_enable_consent,
+            plugin_for_consent: o.plugin_for_consent.map(Into::into),
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait OfficialPluginsListener: Send + Sync {
+    fn on_official_plugins_changed(&self, snapshot: OfficialPluginsSnapshot);
+}
+
+pub(crate) struct OfficialPluginsListenerBridge {
+    pub(crate) foreign: Arc<dyn OfficialPluginsListener>,
+}
+
+impl ui::OfficialPluginsListener for OfficialPluginsListenerBridge {
+    fn on_official_plugins_changed(&self, snapshot: ui::OfficialPluginsSnapshot) {
+        self.foreign.on_official_plugins_changed(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct OfficialPluginsSubscriptionHandle {
+    pub(crate) inner: ui::OfficialPluginsSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl OfficialPluginsSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}

@@ -25,6 +25,7 @@ internal sealed partial class PluginsPageView : Grid
     private readonly SettingsStore _settingsStore;
     private readonly PluginsStore _pluginsStore;
     private readonly Action<PluginItemViewModel> _onRequestEnablePlugin;
+    private readonly Action<OfficialPluginViewModel> _onRequestUninstallPlugin;
     private readonly ScrollViewer _scrollViewer;
 
     private ThemePalette _palette;
@@ -35,12 +36,14 @@ internal sealed partial class PluginsPageView : Grid
         SettingsStore settingsStore,
         PluginsStore pluginsStore,
         Action<PluginItemViewModel> onRequestEnablePlugin,
+        Action<OfficialPluginViewModel> onRequestUninstallPlugin,
         ThemePalette palette)
     {
         _localeStore = localeStore;
         _settingsStore = settingsStore;
         _pluginsStore = pluginsStore;
         _onRequestEnablePlugin = onRequestEnablePlugin;
+        _onRequestUninstallPlugin = onRequestUninstallPlugin;
         _palette = palette;
 
         _scrollViewer = new ScrollViewer
@@ -54,10 +57,11 @@ internal sealed partial class PluginsPageView : Grid
 
         _pluginsStore.PluginsChanged += OnPluginsChanged;
         _pluginsStore.CrossMousePromoChanged += OnPluginsChanged;
+        _pluginsStore.OfficialPluginsChanged += OnPluginsChanged;
         RebuildLayout();
 
-        // Opening the page picks up plugins copied in since the last scan (Kotlin PluginsContentView.kt).
-        _pluginsStore.Reload();
+        // Opening the page picks up plugins copied in since the last scan and uses cached official catalog.
+        _pluginsStore.Reload(refreshCatalogForce: false);
     }
 
     public void UpdateVisuals(ThemePalette palette)
@@ -81,6 +85,7 @@ internal sealed partial class PluginsPageView : Grid
         _detached = true;
         _pluginsStore.PluginsChanged -= OnPluginsChanged;
         _pluginsStore.CrossMousePromoChanged -= OnPluginsChanged;
+        _pluginsStore.OfficialPluginsChanged -= OnPluginsChanged;
     }
 
     private void OnPluginsChanged()
@@ -147,7 +152,7 @@ internal sealed partial class PluginsPageView : Grid
             iconColor: _palette.IconColors.Blue,
             trailing: reloadTrailing);
         var reloadBtn = ExtensionUiHelpers.CreateInteractiveRowButton(_palette, reloadRowBody);
-        reloadBtn.Click += (_, _) => _pluginsStore.Reload();
+        reloadBtn.Click += (_, _) => _pluginsStore.Reload(refreshCatalogForce: true);
 
         root.Children.Add(ExtensionUiHelpers.CreateSectionCard(
             _palette,
@@ -200,16 +205,30 @@ internal sealed partial class PluginsPageView : Grid
         }
 
         var promoKind = _pluginsStore.CrossMousePromo.PluginsCardKind;
-        if (promoKind != CrossMousePromoKind.None)
+        var visibleOfficial = _pluginsStore.OfficialPlugins.Plugins
+            .Where(item => !(string.Equals(item.PluginId, PluginsStore.CrossMousePluginId, StringComparison.Ordinal)
+                && !item.Installed
+                && item.InstallPhase == OfficialPluginInstallPhase.Idle
+                && promoKind == CrossMousePromoKind.None))
+            .ToList();
+        if (visibleOfficial.Count > 0)
         {
             root.Children.Add(ExtensionUiHelpers.CreateSectionHeader(
                 _palette,
                 fontUri,
                 _localeStore.T("crossmouse_official_plugins_section"),
                 topPadding: 16));
-            root.Children.Add(ExtensionUiHelpers.CreateSectionCard(
-                _palette,
-                [BuildOfficialCrossMouseRow(promoKind, fontFamily)]));
+            var officialRows = new List<UIElement>(visibleOfficial.Count * 2);
+            for (var i = 0; i < visibleOfficial.Count; i++)
+            {
+                if (i > 0)
+                {
+                    officialRows.Add(ExtensionUiHelpers.CreateRowDivider(_palette, leadingInset: 56));
+                }
+
+                officialRows.Add(BuildOfficialPluginRow(visibleOfficial[i], promoKind, fontFamily));
+            }
+            root.Children.Add(ExtensionUiHelpers.CreateSectionCard(_palette, officialRows));
         }
 
         _scrollViewer.Content = root;
@@ -343,7 +362,20 @@ internal sealed partial class PluginsPageView : Grid
         Grid.SetColumn(textStack, 1);
         grid.Children.Add(textStack);
 
-        if (plugin.HasSettingsUi || plugin.CanRestart)
+        var officialCandidate = _pluginsStore.OfficialPlugin(plugin.Id);
+        var official = officialCandidate is not null
+            && string.Equals(
+                officialCandidate.InstalledDirectory,
+                plugin.DirectoryPath,
+                StringComparison.Ordinal)
+            ? officialCandidate
+            : null;
+        var showUpdateBtn = official is not null
+            && official.HasUpdate
+            && official.Action == OfficialPluginAction.Update;
+        var showUninstallBtn = official is not null && official.CanUninstall;
+
+        if (showUpdateBtn || plugin.HasSettingsUi || plugin.CanRestart || showUninstallBtn)
         {
             var actionPanel = new StackPanel
             {
@@ -351,6 +383,26 @@ internal sealed partial class PluginsPageView : Grid
                 Spacing = 4,
                 VerticalAlignment = VerticalAlignment.Center,
             };
+
+            if (showUpdateBtn && official is not null)
+            {
+                var updateBtn = new Button
+                {
+                    Content = _localeStore.T("plugin_official_update"),
+                    FontFamily = fontFamily,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnPrimary),
+                    Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
+                    BorderThickness = new Thickness(0),
+                    CornerRadius = new CornerRadius(12),
+                    Padding = new Thickness(10, 4, 10, 4),
+                    MinHeight = 24,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                updateBtn.Click += (_, _) => _pluginsStore.InstallOrUpdateOfficialPlugin(official.PluginId);
+                actionPanel.Children.Add(updateBtn);
+            }
 
             if (plugin.HasSettingsUi)
             {
@@ -370,6 +422,16 @@ internal sealed partial class PluginsPageView : Grid
                     label,
                     () => _pluginsStore.RestartServicePlugin(plugin.DirectoryPath));
                 actionPanel.Children.Add(restartBtn);
+            }
+
+            if (showUninstallBtn && official is not null)
+            {
+                var label = _localeStore.T("plugin_official_uninstall");
+                var uninstallBtn = CreateServiceActionButton(
+                    CrossPasteIcon.Delete,
+                    label,
+                    () => _onRequestUninstallPlugin(official));
+                actionPanel.Children.Add(uninstallBtn);
             }
 
             Grid.SetColumn(actionPanel, 2);
@@ -425,19 +487,48 @@ internal sealed partial class PluginsPageView : Grid
         return button;
     }
 
-    private UIElement BuildOfficialCrossMouseRow(CrossMousePromoKind kind, FontFamily fontFamily)
+    private UIElement BuildOfficialPluginRow(
+        OfficialPluginViewModel item,
+        CrossMousePromoKind promoKind,
+        FontFamily fontFamily)
     {
-        var isOwned = kind == CrossMousePromoKind.OwnedInstall;
-        var title = _localeStore.T(isOwned ? "crossmouse_owned_banner_title" : "crossmouse_discovery_card_title");
-        var desc = _localeStore.T(isOwned ? "crossmouse_owned_banner_desc" : "crossmouse_discovery_card_desc");
-        var cta = _localeStore.T(isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta");
+        var isCrossMouseNotInstalled =
+            string.Equals(item.PluginId, PluginsStore.CrossMousePluginId, StringComparison.Ordinal)
+            && !item.Installed;
+        var isOwned = promoKind == CrossMousePromoKind.OwnedInstall;
+
+        var title = isCrossMouseNotInstalled
+            ? _localeStore.T(isOwned ? "crossmouse_owned_banner_title" : "crossmouse_discovery_card_title")
+            : item.DisplayName;
+        var desc = isCrossMouseNotInstalled
+            ? _localeStore.T(isOwned ? "crossmouse_owned_banner_desc" : "crossmouse_discovery_card_desc")
+            : item.Description;
+        var cta = isCrossMouseNotInstalled && item.Action == OfficialPluginAction.Install
+            ? _localeStore.T(isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta")
+            : item.PrimaryActionLabel;
+
+        var isBusy = item.InstallPhase is OfficialPluginInstallPhase.Checking
+            or OfficialPluginInstallPhase.Downloading
+            or OfficialPluginInstallPhase.Verifying
+            or OfficialPluginInstallPhase.Installing;
+        var isFailed = item.InstallPhase == OfficialPluginInstallPhase.Failed;
+        var isActionEnabled = item.Action is not OfficialPluginAction.Installed
+            and not OfficialPluginAction.Starting
+            and not OfficialPluginAction.Busy
+            and not OfficialPluginAction.Incompatible;
+
+        var rootStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 8,
+            Padding = new Thickness(16, 12, 16, 12),
+            Background = new SolidColorBrush(Colors.Transparent),
+        };
 
         var grid = new Grid
         {
-            Padding = new Thickness(16, 12, 16, 12),
-            MinHeight = 60,
+            MinHeight = 40,
             ColumnSpacing = 14,
-            Background = new SolidColorBrush(Colors.Transparent),
         };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -449,7 +540,7 @@ internal sealed partial class PluginsPageView : Grid
             Height = 32,
             CornerRadius = new CornerRadius(8),
             Background = ThemeBrushHelper.BrushFromArgb(_palette.IconColors.Purple.BgColor),
-            VerticalAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
             Child = new CrossPasteIconView
             {
                 Icon = CrossPasteIcon.Extension,
@@ -485,28 +576,113 @@ internal sealed partial class PluginsPageView : Grid
             Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
             TextWrapping = TextWrapping.Wrap,
         });
+        if (!string.IsNullOrEmpty(item.SecondaryStatusText))
+        {
+            Brush statusBrush = item.Action == OfficialPluginAction.Incompatible
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error)
+                : item.HasUpdate
+                    ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary)
+                    : ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant);
+            textStack.Children.Add(new TextBlock
+            {
+                Text = item.SecondaryStatusText,
+                FontFamily = fontFamily,
+                FontSize = 11.5,
+                Foreground = statusBrush,
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
         Grid.SetColumn(textStack, 1);
         grid.Children.Add(textStack);
 
-        var actionBtn = new Button
+        if (!isBusy)
         {
-            Content = cta,
-            FontFamily = fontFamily,
-            FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnPrimary),
-            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(12, 6, 12, 6),
-            MinHeight = 28,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        actionBtn.Click += (_, _) => _pluginsStore.OpenCrossMouseInstallUrl();
-        Grid.SetColumn(actionBtn, 2);
-        grid.Children.Add(actionBtn);
+            var actionBtn = new Button
+            {
+                Content = cta,
+                FontFamily = fontFamily,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnPrimary),
+                Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(12, 6, 12, 6),
+                MinHeight = 28,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsEnabled = isActionEnabled,
+            };
+            actionBtn.Click += (_, _) => _pluginsStore.PerformOfficialPluginPrimaryAction(item);
+            Grid.SetColumn(actionBtn, 2);
+            grid.Children.Add(actionBtn);
+        }
 
-        return grid;
+        rootStack.Children.Add(grid);
+
+        if (isBusy)
+        {
+            var progressBar = new ProgressBar
+            {
+                Maximum = 100,
+                Value = item.ProgressPercent ?? 0,
+                IsIndeterminate = item.ProgressPercent is null,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
+            };
+            rootStack.Children.Add(progressBar);
+
+            var progressFooter = new Grid { ColumnSpacing = 8 };
+            progressFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            progressFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            if (!string.IsNullOrEmpty(item.ProgressText))
+            {
+                var progressLabel = new TextBlock
+                {
+                    Text = item.ProgressText,
+                    FontFamily = fontFamily,
+                    FontSize = 11.5,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap,
+                };
+                Grid.SetColumn(progressLabel, 0);
+                progressFooter.Children.Add(progressLabel);
+            }
+
+            if (item.CanCancel)
+            {
+                var cancelBtn = new Button
+                {
+                    Content = _localeStore.T("cancel"),
+                    FontFamily = fontFamily,
+                    FontSize = 12,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
+                    Background = new SolidColorBrush(Colors.Transparent),
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(8, 4, 8, 4),
+                    MinHeight = 24,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                cancelBtn.Click += (_, _) => _pluginsStore.CancelOfficialPluginInstall(item.PluginId);
+                Grid.SetColumn(cancelBtn, 1);
+                progressFooter.Children.Add(cancelBtn);
+            }
+
+            rootStack.Children.Add(progressFooter);
+        }
+        else if (isFailed && !string.IsNullOrEmpty(item.ErrorMessage))
+        {
+            rootStack.Children.Add(new TextBlock
+            {
+                Text = item.ErrorMessage,
+                FontFamily = fontFamily,
+                FontSize = 11.5,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error),
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
+
+        return rootStack;
     }
 }
 

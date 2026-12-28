@@ -405,6 +405,122 @@ public sealed class OcrAndPluginsParityTests
         Assert.True(sub!.Cancelled);
     }
 
+    [Fact]
+    public async Task PluginsStore_OfficialPluginsInstallConsentCancelUninstallAndDispatch()
+    {
+        var host = new FakeHost();
+        var consentPlugin = MakePlugin(
+            dirName: PluginsStore.CrossMousePluginId,
+            displayName: "CrossMouse",
+            supportedKinds: Array.Empty<PasteKind>(),
+            enabled: false,
+            toggleable: true,
+            runnable: false,
+            hasErrorStatus: false,
+            statusText: "Disabled",
+            hosts: Array.Empty<string>(),
+            runtime: "service",
+            isService: true,
+            pasteTypes: Array.Empty<string>(),
+            capabilities: new[] { "devices.read" },
+            capabilityLabels: new[] { "Read devices" },
+            serviceStatus: ServicePluginStatus.Stopped,
+            hasSettingsUi: false,
+            canRestart: false) with
+        {
+            Id = PluginsStore.CrossMousePluginId,
+            Version = "0.1.0",
+        };
+
+        var initialOfficial = new OfficialPluginsSnapshot(
+            Revision: 2,
+            CheckingUpdates: false,
+            Plugins: new[]
+            {
+                new OfficialPluginViewModel(
+                    PluginId: PluginsStore.CrossMousePluginId,
+                    DisplayName: "CrossMouse",
+                    Description: "Share mouse and keyboard across devices",
+                    Installed: false,
+                    InstalledDirectory: null,
+                    InstalledVersion: null,
+                    LatestVersion: "0.1.0",
+                    HasUpdate: false,
+                    Action: OfficialPluginAction.Install,
+                    PrimaryActionLabel: "Install",
+                    SecondaryStatusText: "v0.1.0",
+                    InstallPhase: OfficialPluginInstallPhase.Idle,
+                    ProgressPercent: null,
+                    DownloadedBytes: 0,
+                    TotalBytes: 0,
+                    ProgressText: null,
+                    ErrorMessage: null,
+                    CanCancel: false,
+                    CanUninstall: false,
+                    LearnMoreUrl: "https://crosspaste.com/en/crossmouse"),
+            });
+
+        host.OnCurrentOfficialPlugins = () => initialOfficial;
+        var installGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelCalledTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var uninstallCalledTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        host.OnInstallOrUpdateOfficialPlugin = pluginId =>
+        {
+            installGate.Task.GetAwaiter().GetResult();
+            return new OfficialPluginInstallOutcome(
+                PluginId: pluginId,
+                Version: "0.1.0",
+                DirectoryPath: consentPlugin.DirectoryPath,
+                WasUpgrade: false,
+                AutoEnabled: false,
+                RequiresEnableConsent: true,
+                PluginForConsent: consentPlugin);
+        };
+        host.OnCancelOfficialPluginInstall = pluginId => cancelCalledTcs.TrySetResult(pluginId);
+        host.OnUninstallOfficialPlugin = (pluginId, _) =>
+        {
+            uninstallCalledTcs.TrySetResult(pluginId);
+            return new PluginListSnapshot(5, host.StoredPluginsDirectory, Array.Empty<PluginItemViewModel>());
+        };
+
+        using var store = new PluginsStore(new ImmediateDispatcher());
+        var consentRequestedTcs = new TaskCompletionSource<PluginItemViewModel>(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.EnableConsentRequested += p => consentRequestedTcs.TrySetResult(p);
+
+        store.Attach(host);
+        Assert.NotNull(store.CrossMouseOfficialPlugin);
+        Assert.Equal(OfficialPluginAction.Install, store.CrossMouseOfficialPlugin!.Action);
+
+        // Starting install must NOT block CancelOfficialPluginInstall.
+        store.PerformOfficialPluginPrimaryAction(store.CrossMouseOfficialPlugin!);
+        store.CancelOfficialPluginInstall(PluginsStore.CrossMousePluginId);
+        Assert.Equal(
+            PluginsStore.CrossMousePluginId,
+            await cancelCalledTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // Completing install with RequiresEnableConsent triggers EnableConsentRequested.
+        installGate.TrySetResult(true);
+        var requested = await consentRequestedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(consentPlugin.DirectoryPath, requested.DirectoryPath);
+
+        // Stale official revision is dropped; newer revision updates the view model.
+        host.LastOfficialPluginsListener!.OnOfficialPluginsChanged(initialOfficial with { Revision = 1 });
+        Assert.Equal(2UL, store.OfficialPlugins.Revision);
+        host.LastOfficialPluginsListener!.OnOfficialPluginsChanged(initialOfficial with { Revision = 3 });
+        Assert.Equal(3UL, store.OfficialPlugins.Revision);
+
+        // Uninstall forwards plugin ID and applies returned plugin list snapshot.
+        store.UninstallOfficialPlugin(PluginsStore.CrossMousePluginId);
+        Assert.Equal(
+            PluginsStore.CrossMousePluginId,
+            await uninstallCalledTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        var officialSub = host.LastOfficialPluginsSubscription;
+        store.Detach();
+        Assert.True(officialSub!.Cancelled);
+    }
+
     // -------------------------------------------------------------------------
     // Windows OCR Language Catalog, Preferences Store & Text Formatter
     // -------------------------------------------------------------------------

@@ -49,6 +49,7 @@ use crate::paste::paste_service::{PasteService, PasteServiceError};
 use crate::paste::pasteboard_service::PasteboardService;
 use crate::paste::transferable_consumer::TransferableConsumer;
 use crate::paste::{system_image_writer, system_pasteboard};
+use crate::plugin_installer::OfficialPluginManager;
 use crate::rendering::OpenGraphScheduler;
 use crate::secure::SecureStore;
 use crate::shortcut_keys::ShortcutKeysManager;
@@ -277,6 +278,10 @@ impl AppModule {
 
     pub fn plugin_supervisor(&self) -> &Arc<ServicePluginSupervisor> {
         &self.control.plugin_supervisor
+    }
+
+    pub fn official_plugin_manager(&self) -> &Arc<OfficialPluginManager> {
+        &self.control.official_plugin_manager
     }
 
     pub fn config_manager(&self) -> &Arc<ConfigManager> {

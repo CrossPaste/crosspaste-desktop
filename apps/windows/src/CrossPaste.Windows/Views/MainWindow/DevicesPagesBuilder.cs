@@ -1514,11 +1514,16 @@ internal static class DevicesPagesBuilder
         }
 
         var isOwned = kind == CrossMousePromoKind.OwnedInstall;
+        var official = ctx.PluginsStore.CrossMouseOfficialPlugin;
+        var isBusy = official is not null && official.Action == OfficialPluginAction.Busy;
+        var isFailed = official is not null && official.InstallPhase == OfficialPluginInstallPhase.Failed;
         var palette = ctx.Palette;
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(ctx.SettingsStore.Snapshot.Font);
         var title = ctx.LocaleStore.T(isOwned ? "crossmouse_owned_banner_title" : "crossmouse_discovery_card_title");
         var desc = ctx.LocaleStore.T(isOwned ? "crossmouse_owned_banner_desc" : "crossmouse_discovery_card_desc");
-        var cta = ctx.LocaleStore.T(isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta");
+        var cta = official is not null && official.Action != OfficialPluginAction.Install
+            ? official.PrimaryActionLabel
+            : ctx.LocaleStore.T(isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta");
 
         var rootStack = new StackPanel
         {
@@ -1616,26 +1621,114 @@ internal static class DevicesPagesBuilder
         topGrid.Children.Add(closeBtn);
         rootStack.Children.Add(topGrid);
 
-        var ctaBtn = new Button
+        if (isBusy && official is not null)
         {
-            Content = cta,
-            FontFamily = fontFamily,
-            FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnPrimary),
-            Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(14, 6, 14, 6),
-            MinHeight = 28,
-            HorizontalAlignment = HorizontalAlignment.Right,
-        };
-        ctaBtn.Click += (_, _) =>
+            var progressBar = new ProgressBar
+            {
+                Maximum = 100,
+                Value = official.ProgressPercent ?? 0,
+                IsIndeterminate = official.ProgressPercent is null,
+                Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
+            };
+            rootStack.Children.Add(progressBar);
+
+            var progressFooter = new Grid { ColumnSpacing = 8 };
+            progressFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            progressFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            if (!string.IsNullOrEmpty(official.ProgressText))
+            {
+                var progressLabel = new TextBlock
+                {
+                    Text = official.ProgressText,
+                    FontFamily = fontFamily,
+                    FontSize = 11.5,
+                    Foreground = isOwned
+                        ? ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnPrimaryContainer, 0.85)
+                        : ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurfaceVariant),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap,
+                };
+                Grid.SetColumn(progressLabel, 0);
+                progressFooter.Children.Add(progressLabel);
+            }
+
+            if (official.CanCancel)
+            {
+                var cancelBtn = new Button
+                {
+                    Content = ctx.LocaleStore.T("cancel"),
+                    FontFamily = fontFamily,
+                    FontSize = 12,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
+                    Background = new SolidColorBrush(Colors.Transparent),
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(8, 4, 8, 4),
+                    MinHeight = 24,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                cancelBtn.Click += (_, _) => ctx.PluginsStore.CancelOfficialPluginInstall(official.PluginId);
+                Grid.SetColumn(cancelBtn, 1);
+                progressFooter.Children.Add(cancelBtn);
+            }
+
+            rootStack.Children.Add(progressFooter);
+        }
+        else
         {
-            ctx.PluginsStore.OpenCrossMouseInstallUrl();
-            ctx.Router.Navigate(MainWindowRoute.Plugins);
-        };
-        rootStack.Children.Add(ctaBtn);
+            if (isFailed && !string.IsNullOrEmpty(official?.ErrorMessage))
+            {
+                rootStack.Children.Add(new TextBlock
+                {
+                    Text = official.ErrorMessage,
+                    FontFamily = fontFamily,
+                    FontSize = 11.5,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Error),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+            }
+
+            var isCtaEnabled = official is null
+                || (official.Action != OfficialPluginAction.Installed
+                    && official.Action != OfficialPluginAction.Starting
+                    && official.Action != OfficialPluginAction.Busy
+                    && official.Action != OfficialPluginAction.Incompatible);
+
+            var ctaBtn = new Button
+            {
+                Content = cta,
+                FontFamily = fontFamily,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnPrimary),
+                Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(14, 6, 14, 6),
+                MinHeight = 28,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                IsEnabled = isCtaEnabled,
+            };
+            ctaBtn.Click += (_, _) =>
+            {
+                if (official is not null)
+                {
+                    if (official.Action is OfficialPluginAction.Install
+                        or OfficialPluginAction.Update
+                        or OfficialPluginAction.Retry)
+                    {
+                        ctx.Router.Navigate(MainWindowRoute.Plugins);
+                    }
+                    ctx.PluginsStore.PerformOfficialPluginPrimaryAction(official);
+                }
+                else
+                {
+                    ctx.Router.Navigate(MainWindowRoute.Plugins);
+                    ctx.PluginsStore.InstallOrUpdateOfficialPlugin(PluginsStore.CrossMousePluginId);
+                }
+            };
+            rootStack.Children.Add(ctaBtn);
+        }
 
         return new Border
         {

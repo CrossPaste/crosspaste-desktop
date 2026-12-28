@@ -84,6 +84,9 @@ impl ShellController {
                 crossmouse_promo: Box::new(|| {
                     glib::idle_add_once(drain_crossmouse_promo_mailbox_on_main_thread);
                 }),
+                official_plugins: Box::new(|| {
+                    glib::idle_add_once(drain_official_plugins_mailbox_on_main_thread);
+                }),
                 account: Box::new(|| {
                     glib::idle_add_once(drain_account_mailbox_on_main_thread);
                 }),
@@ -732,6 +735,14 @@ impl ShellController {
             && let Some(mw) = self.main_window.borrow().as_ref().cloned()
         {
             mw.on_crossmouse_promo_updated();
+        }
+    }
+
+    pub(super) fn drain_official_plugins_mailbox(self: &Rc<Self>) {
+        if self.stores.plugins.borrow_mut().drain_official_mailbox()
+            && let Some(mw) = self.main_window.borrow().as_ref().cloned()
+        {
+            mw.on_official_plugins_updated();
         }
     }
 

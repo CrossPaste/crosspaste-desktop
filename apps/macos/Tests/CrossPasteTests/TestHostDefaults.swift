@@ -125,4 +125,31 @@ extension AppHostProtocol {
     public func dismissCrossmouseOwnedPrompt() throws -> CrossMousePromoSnapshot {
         try currentCrossmousePromo()
     }
+
+    public func currentOfficialPlugins() throws -> OfficialPluginsSnapshot {
+        OfficialPluginsSnapshot(revision: 0, checkingUpdates: false, plugins: [])
+    }
+
+    public func subscribeOfficialPlugins(
+        listener: OfficialPluginsListener
+    ) throws -> OfficialPluginsSubscriptionHandle {
+        throw NSError(domain: "CrossPasteTests", code: 0)
+    }
+
+    public func refreshOfficialPlugins(force: Bool) throws -> OfficialPluginsSnapshot {
+        try currentOfficialPlugins()
+    }
+
+    public func installOrUpdateOfficialPlugin(pluginId: String) throws -> OfficialPluginInstallOutcome {
+        throw NSError(domain: "CrossPasteTests", code: 0)
+    }
+
+    public func cancelOfficialPluginInstall(pluginId: String) throws {}
+
+    public func uninstallOfficialPlugin(
+        pluginId: String,
+        expectedDirectory: String?
+    ) throws -> PluginListSnapshot {
+        PluginListSnapshot(revision: 0, pluginsDirectory: "", plugins: [])
+    }
 }

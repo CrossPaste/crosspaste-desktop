@@ -162,6 +162,15 @@ enum CoordinatorCommand {
         directory: PathBuf,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    PauseDirectory {
+        directory: PathBuf,
+        reason: ShutdownReason,
+        ack: oneshot::Sender<()>,
+    },
+    ResumeDirectory {
+        directory: PathBuf,
+        ack: oneshot::Sender<()>,
+    },
 }
 
 struct RuntimeStateStore {
@@ -432,6 +441,54 @@ impl ServicePluginSupervisor {
             .map_err(|_| "service plugin supervisor dropped request".to_owned())?
     }
 
+    /// Gracefully stops any running worker for `directory` and prevents automatic respawn until
+    /// [`Self::resume_directory`] is called (used during atomic in-place upgrades and uninstalls
+    /// so Windows/Unix never hold open binary handles during directory replacement).
+    pub async fn pause_directory(&self, directory: &Path, reason: ShutdownReason) {
+        let tx = self
+            .coordinator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cmd_tx
+            .clone();
+        if let Some(tx) = tx {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx
+                .send(CoordinatorCommand::PauseDirectory {
+                    directory: directory.to_path_buf(),
+                    reason,
+                    ack: ack_tx,
+                })
+                .is_ok()
+            {
+                let _ = ack_rx.await;
+            }
+        }
+    }
+
+    /// Lifts a prior [`Self::pause_directory`] hold and immediately reconciles `directory` against
+    /// the current [`PluginRepository`] state.
+    pub async fn resume_directory(&self, directory: &Path) {
+        let tx = self
+            .coordinator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cmd_tx
+            .clone();
+        if let Some(tx) = tx {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx
+                .send(CoordinatorCommand::ResumeDirectory {
+                    directory: directory.to_path_buf(),
+                    ack: ack_tx,
+                })
+                .is_ok()
+            {
+                let _ = ack_rx.await;
+            }
+        }
+    }
+
     pub fn current_states(&self) -> HashMap<PathBuf, ServicePluginRuntimeState> {
         self.state_store
             .lock()
@@ -470,6 +527,7 @@ async fn run_coordinator(
     let mut repo_rx = ctx.repository.subscribe();
     let mut api_endpoint: Option<String> = None;
     let mut workers: HashMap<PathBuf, ManagedWorker> = HashMap::new();
+    let mut paused_dirs: HashSet<PathBuf> = HashSet::new();
 
     loop {
         tokio::select! {
@@ -478,7 +536,7 @@ async fn run_coordinator(
                     Some(CoordinatorCommand::Start { api_endpoint: endpoint }) => {
                         api_endpoint = Some(endpoint);
                         let plugins = ctx.repository.current_plugins();
-                        reconcile_workers(&ctx, api_endpoint.as_deref(), &plugins, &mut workers).await;
+                        reconcile_workers(&ctx, api_endpoint.as_deref(), &plugins, &mut workers, &paused_dirs).await;
                     }
                     Some(CoordinatorCommand::LocaleChanged { language }) => {
                         for worker in workers.values() {
@@ -531,6 +589,10 @@ async fn run_coordinator(
                             let _ = reply.send(Err("service plugin supervisor is not running".to_owned()));
                             continue;
                         };
+                        if paused_dirs.contains(&directory) {
+                            let _ = reply.send(Err("service plugin is currently updating".to_owned()));
+                            continue;
+                        }
                         if resolve_desired_service_spec(&ctx, &directory).is_none() {
                             let _ = reply.send(Err("service plugin is not enabled and runnable".to_owned()));
                             continue;
@@ -538,6 +600,10 @@ async fn run_coordinator(
                         if let Some(worker) = workers.remove(&directory) {
                             let _ = worker.cmd_tx.send(WorkerCommand::Stop(ShutdownReason::Reload)).await;
                             let _ = worker.handle.await;
+                        }
+                        if paused_dirs.contains(&directory) {
+                            let _ = reply.send(Err("service plugin is currently updating".to_owned()));
+                            continue;
                         }
                         // Re-check repository state after waiting for the old worker to stop so a
                         // concurrent disable/reload/uninstall during shutdown cannot respawn it.
@@ -560,6 +626,34 @@ async fn run_coordinator(
                         );
                         let _ = reply.send(Ok(()));
                     }
+                    Some(CoordinatorCommand::PauseDirectory { directory, reason, ack }) => {
+                        paused_dirs.insert(directory.clone());
+                        if let Some(worker) = workers.remove(&directory) {
+                            let _ = worker.cmd_tx.send(WorkerCommand::Stop(reason)).await;
+                            let _ = worker.handle.await;
+                        }
+                        {
+                            let mut store = ctx
+                                .state_store
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(entry) = store.states.get_mut(&directory) {
+                                entry.state = ServiceLifecycleState::Stopped;
+                                entry.has_settings_ui = false;
+                                entry.permission_hint = None;
+                                entry.status_message = None;
+                                entry.restart_count = 0;
+                                let _ = store.tx.send_replace(store.states.clone());
+                            }
+                        }
+                        let _ = ack.send(());
+                    }
+                    Some(CoordinatorCommand::ResumeDirectory { directory, ack }) => {
+                        paused_dirs.remove(&directory);
+                        let plugins = ctx.repository.current_plugins();
+                        reconcile_workers(&ctx, api_endpoint.as_deref(), &plugins, &mut workers, &paused_dirs).await;
+                        let _ = ack.send(());
+                    }
                     Some(CoordinatorCommand::Stop { ack }) => {
                         stop_all_workers(&mut workers, ShutdownReason::AppExit).await;
                         let _ = ack.send(());
@@ -577,7 +671,7 @@ async fn run_coordinator(
                     break;
                 }
                 let plugins = repo_rx.borrow_and_update().clone();
-                reconcile_workers(&ctx, api_endpoint.as_deref(), &plugins, &mut workers).await;
+                reconcile_workers(&ctx, api_endpoint.as_deref(), &plugins, &mut workers, &paused_dirs).await;
             }
         }
     }
@@ -635,6 +729,7 @@ async fn reconcile_workers(
     api_endpoint: Option<&str>,
     plugins: &[LocalPlugin],
     workers: &mut HashMap<PathBuf, ManagedWorker>,
+    paused_dirs: &HashSet<PathBuf>,
 ) {
     let env = ctx.repository.environment();
     let mut desired: HashMap<PathBuf, DesiredServiceSpec> = HashMap::new();
@@ -649,6 +744,9 @@ async fn reconcile_workers(
         }
         known_service_dirs.insert(plugin.directory.clone());
 
+        if paused_dirs.contains(&plugin.directory) {
+            continue;
+        }
         if !plugin.is_runnable() {
             continue;
         }

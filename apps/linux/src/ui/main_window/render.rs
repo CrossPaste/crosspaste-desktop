@@ -823,6 +823,10 @@ impl MainWindowController {
                     secondary_pages::build_enable_plugin_consent_modal(self, &plugin),
                     None,
                 ),
+                ActiveAppModal::UninstallOfficialPlugin(official) => (
+                    secondary_pages::build_uninstall_official_plugin_modal(self, &official),
+                    None,
+                ),
                 ActiveAppModal::ClearSavedNotifications => {
                     (secondary_pages::build_clear_notifications_modal(self), None)
                 }
