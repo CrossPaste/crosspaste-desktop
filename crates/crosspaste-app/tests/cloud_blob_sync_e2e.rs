@@ -78,7 +78,7 @@ struct MockDeviceRecord {
     is_owner: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct MockBlobDecl {
     idx: i32,
     cipher_size: i64,
@@ -154,6 +154,7 @@ struct MockStageBState {
     r2_saw_auth_header: AtomicBool,
     // Fault injection
     next_put_error: Mutex<Option<InjectedPutError>>,
+    drop_response_after_persisting_next_put: AtomicBool,
     truncate_next_get_at_bytes: AtomicU64,
 }
 
@@ -181,6 +182,7 @@ impl MockStageBState {
             r2_range_206_calls: AtomicUsize::new(0),
             r2_saw_auth_header: AtomicBool::new(false),
             next_put_error: Mutex::new(None),
+            drop_response_after_persisting_next_put: AtomicBool::new(false),
             truncate_next_get_at_bytes: AtomicU64::new(0),
         })
     }
@@ -744,12 +746,60 @@ async fn api_put_item(
     }
 
     let mut items = state.items.lock().unwrap();
-    if let Some(existing) = items.get(&item_id)
-        && existing.deleted
-    {
+    if let Some(existing) = items.get(&item_id) {
+        if existing.deleted {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code": "item_deleted", "message": "Item was deleted"})),
+            )
+                .into_response();
+        }
+        // Mirror Stage B `AccountHub.ts` `putMatchesExisting`: idempotent PUT replay MUST match
+        // origin device, kind, keyId, total ciphertext size, byte-exact inlineCipher, and blobs.
+        let matches = existing.origin_device_id == caller_id
+            && existing.kind == kind
+            && existing.key_id == key_id
+            && existing.blob_count == decls.len() as i32
+            && existing.cipher_size == total_cipher_size
+            && existing.inline_cipher == inline_cipher
+            && existing.blobs == decls;
+        if !matches {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "code": "conflict",
+                    "message": "itemId already exists with a different origin device or content"
+                })),
+            )
+                .into_response();
+        }
+        if existing.ready {
+            return Json(json!({
+                "itemId": item_id,
+                "complete": true,
+                "seq": existing.seq,
+                "uploads": [],
+            }))
+            .into_response();
+        }
+        return Json(json!({
+            "itemId": item_id,
+            "complete": false,
+            "seq": Value::Null,
+            "uploads": uploads,
+        }))
+        .into_response();
+    }
+
+    // Mirror Stage B `AccountHub.ts` / `quota.ts`: enforce total ciphertext <= maxItemBytes (100 MiB).
+    const MAX_ITEM_CIPHER_BYTES: i64 = 104_857_600;
+    if total_cipher_size > MAX_ITEM_CIPHER_BYTES {
         return (
-            StatusCode::CONFLICT,
-            Json(json!({"code": "item_deleted", "message": "Item was deleted"})),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "code": "item_too_large",
+                "message": "item ciphertext exceeds maxItemBytes limit"
+            })),
         )
             .into_response();
     }
@@ -780,6 +830,23 @@ async fn api_put_item(
         },
     );
     drop(items);
+
+    // Fault injection: simulate the first PUT succeeding on the server (creating a pending row)
+    // while its HTTP response fails with 503 before reaching the client, verifying byte-exact
+    // idempotent PUT replay on retry.
+    if state
+        .drop_response_after_persisting_next_put
+        .swap(false, Ordering::SeqCst)
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "code": "upstream_unavailable",
+                "message": "simulated dropped PUT response after server persisted pending row"
+            })),
+        )
+            .into_response();
+    }
 
     if let Some(s) = seq {
         state.broadcast_seq(s);
@@ -1630,12 +1697,96 @@ async fn e2e_20mb_image_progressive_thumbnail_and_on_demand_original_download() 
     );
     assert_eq!(sha256_file_hex(&auto_paths[0]), auto_sha);
 
+    // Part 3: Deleting a cloudOriginalPending preview while cloud sync is OFF, then re-enabling
+    // cloud sync MUST NOT resurrect the deleted image from CloudPendingFallbackEntity.
+    desktop_b
+        .app
+        .config_manager()
+        .update(|cfg| cfg.sync.auto_download_cloud_original_image = false)
+        .unwrap();
+    let del_png = tmp.path().join("delete_while_off.png");
+    write_uncompressed_rgb_png(&del_png, 640, 480).unwrap();
+    let uuid_del_preview = "uuid-e2e-image-delete-while-cloud-off";
+    let paste_del = insert_managed_local_file_paste(
+        &desktop_a,
+        true,
+        uuid_del_preview,
+        vec![("delete_while_off.png", del_png)],
+    );
+    desktop_a
+        .app
+        .send_file_paste(paste_del.id, &desktop_b.id)
+        .await
+        .unwrap();
+    wait_until(
+        "Desktop B persists preview before toggle off",
+        Duration::from_secs(15),
+        || async {
+            desktop_b
+                .app
+                .paste_dao()
+                .get_loaded_paste_data_by_uuid(uuid_del_preview)
+                .unwrap()
+                .is_some_and(|p| p.is_cloud_original_pending())
+        },
+    )
+    .await;
+    let preview_to_delete = desktop_b
+        .app
+        .paste_dao()
+        .get_loaded_paste_data_by_uuid(uuid_del_preview)
+        .unwrap()
+        .unwrap();
+
+    // Disable cloud sync -> delete the preview locally -> re-enable cloud sync!
+    desktop_b
+        .app
+        .config_manager()
+        .update(|cfg| cfg.sync.enable_cloud_sync = false)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    desktop_b
+        .app
+        .paste_service()
+        .delete_paste(preview_to_delete.id)
+        .unwrap();
+    assert!(
+        desktop_b
+            .app
+            .cloud_sync_store()
+            .pending_fallbacks()
+            .get(&server.state.account_id, uuid_del_preview)
+            .unwrap()
+            .is_none(),
+        "deleting a thumbnail preview locally must clear its CloudPendingFallbackEntity"
+    );
+    server.state.reset_counters();
+    desktop_b
+        .app
+        .config_manager()
+        .update(|cfg| cfg.sync.enable_cloud_sync = true)
+        .unwrap();
+    desktop_b.wait_ws_connected().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(server.state.downloads_api_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state.r2_get_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        desktop_b
+            .app
+            .paste_dao()
+            .get_no_delete_paste_data_by_uuid(uuid_del_preview)
+            .unwrap()
+            .is_none(),
+        "re-enabling cloud sync must never resurrect a locally deleted preview image"
+    );
+
     desktop_a.app.shutdown().await;
     desktop_b.app.shutdown().await;
 }
 
 // ============================================================================
-// 2. 100 MB large file streaming AEAD upload/download + 206 Range resume, no OOM
+// 2. Near-100 MiB streaming AEAD + dropped-PUT idempotent retry + 206 resume
+//    and exact 100 MiB ciphertext quota rejection
 // ============================================================================
 
 #[tokio::test]
@@ -1651,9 +1802,11 @@ async fn e2e_100mb_large_file_streaming_aead_with_range_resume_no_oom() {
     desktop_a.wait_sees_device(&desktop_b.id).await;
     desktop_b.wait_sees_device(&desktop_a.id).await;
 
+    // Stream-generate a 99 MiB file (25 chunks: 24 x 4 MiB + 3 MiB) whose full AEAD ciphertext +
+    // manifest stays under Stage B's 104_857_600-byte total ciphertext ceiling.
     let tmp = tempfile::tempdir().unwrap();
-    let big_file = tmp.path().join("dataset_100mb.bin");
-    let total_size: usize = 100 * 1024 * 1024;
+    let big_file = tmp.path().join("dataset_99mb.bin");
+    let total_size: usize = 99 * 1024 * 1024;
     let mut hasher = Sha256::new();
     {
         let mut out = io::BufWriter::new(File::create(&big_file).unwrap());
@@ -1678,41 +1831,52 @@ async fn e2e_100mb_large_file_streaming_aead_with_range_resume_no_oom() {
         .map(|b| format!("{b:02x}"))
         .collect();
 
-    // Inject mid-stream R2 GET truncation at 10 MiB (after 2 complete 4 MiB chunks + mid 3rd chunk)
-    // to prove chunk-aligned HTTP 206 Partial Content Range resume works on real 100 MiB streams!
+    // Fault injection #1: first PUT persists pending row on server then drops response (503),
+    // proving CloudOutbox replays byte-exact persisted manifest matching `putMatchesExisting`!
+    server
+        .state
+        .drop_response_after_persisting_next_put
+        .store(true, Ordering::SeqCst);
+
+    // Fault injection #2: mid-stream R2 GET truncation at 10 MiB (after 2 complete 4 MiB chunks +
+    // mid 3rd chunk) proving chunk-aligned HTTP 206 Partial Content Range resume!
     server
         .state
         .truncate_next_get_at_bytes
         .store(10 * 1024 * 1024, Ordering::SeqCst);
 
-    let uuid_100mb = "uuid-e2e-100mb-streaming-file";
+    let uuid_big = "uuid-e2e-99mb-streaming-file";
     let paste_a = insert_managed_local_file_paste(
         &desktop_a,
         false,
-        uuid_100mb,
-        vec![("dataset_100mb.bin", big_file)],
+        uuid_big,
+        vec![("dataset_99mb.bin", big_file)],
     );
 
     desktop_a
         .app
         .send_file_paste(paste_a.id, &desktop_b.id)
         .await
-        .expect("100 MiB file send should enqueue");
+        .expect("99 MiB file send should enqueue");
 
     wait_until(
-        "Desktop B finishes streaming 100 MiB download with Range resume",
+        "Desktop B finishes streaming 99 MiB download with idempotent PUT retry + Range resume",
         Duration::from_secs(60),
         || async {
             desktop_b
                 .app
                 .paste_dao()
-                .get_loaded_paste_data_by_uuid(uuid_100mb)
+                .get_loaded_paste_data_by_uuid(uuid_big)
                 .unwrap()
                 .is_some()
         },
     )
     .await;
 
+    assert!(
+        server.state.put_item_calls.load(Ordering::SeqCst) >= 2,
+        "dropped first PUT response must trigger a byte-exact idempotent PUT retry"
+    );
     assert_eq!(server.state.r2_put_calls.load(Ordering::SeqCst), 1);
     assert!(
         server.state.r2_range_206_calls.load(Ordering::SeqCst) >= 1,
@@ -1726,7 +1890,7 @@ async fn e2e_100mb_large_file_streaming_aead_with_range_resume_no_oom() {
     let landed = desktop_b
         .app
         .paste_dao()
-        .get_loaded_paste_data_by_uuid(uuid_100mb)
+        .get_loaded_paste_data_by_uuid(uuid_big)
         .unwrap()
         .unwrap();
     let landed_paths = get_file_paths(
@@ -1740,8 +1904,8 @@ async fn e2e_100mb_large_file_streaming_aead_with_range_resume_no_oom() {
     };
     assert!(
         rel_path.starts_with(&format!("{}/", desktop_a.id))
-            && rel_path.ends_with(&format!("/{}/dataset_100mb.bin", landed.id)),
-        "100 MiB file relative path must match <appInstanceId>/<date>/<id>/<name>, got {rel_path}"
+            && rel_path.ends_with(&format!("/{}/dataset_99mb.bin", landed.id)),
+        "99 MiB file relative path must match <appInstanceId>/<date>/<id>/<name>, got {rel_path}"
     );
     let files_root = desktop_b
         .app
@@ -1749,7 +1913,7 @@ async fn e2e_100mb_large_file_streaming_aead_with_range_resume_no_oom() {
         .resolve(AppFileType::File);
     assert!(
         landed_paths[0].starts_with(&files_root),
-        "100 MiB file must land under managed files/ layout, got {}",
+        "99 MiB file must land under managed files/ layout, got {}",
         landed_paths[0].display()
     );
     assert_eq!(
@@ -1759,8 +1923,51 @@ async fn e2e_100mb_large_file_streaming_aead_with_range_resume_no_oom() {
     assert_eq!(
         sha256_file_hex(&landed_paths[0]),
         expected_sha,
-        "100 MiB decrypted file SHA-256 must match original"
+        "99 MiB decrypted file SHA-256 must match original"
     );
+
+    // Also verify exact 100 MiB plaintext (whose AEAD ciphertext + manifest exceeds Stage B's
+    // 104_857_600-byte total ciphertext limit) is rejected BEFORE PUT with FileTooLarge notice.
+    let mut notice_rx_a = desktop_a.app.cloud_transfer_state().subscribe_notices();
+    let exact_100mb = tmp.path().join("exact_100mb.bin");
+    File::create(&exact_100mb)
+        .unwrap()
+        .set_len(100 * 1024 * 1024)
+        .unwrap();
+    let uuid_exact_100 = "uuid-e2e-exact-100mb-cipher-over-limit";
+    let paste_100 = insert_managed_local_file_paste(
+        &desktop_a,
+        false,
+        uuid_exact_100,
+        vec![("exact_100mb.bin", exact_100mb)],
+    );
+    server.state.reset_counters();
+    desktop_a
+        .app
+        .send_file_paste(paste_100.id, &desktop_b.id)
+        .await
+        .unwrap();
+    let cipher_notice = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(n) = notice_rx_a.recv().await
+                && n.paste_uuid() == uuid_exact_100
+            {
+                return n;
+            }
+        }
+    })
+    .await
+    .expect("exact 100 MiB file whose ciphertext exceeds maxItemBytes must emit FileTooLarge");
+    assert!(matches!(
+        cipher_notice,
+        CloudSyncNotice::FileTooLarge { .. }
+    ));
+    assert_eq!(
+        server.state.put_item_calls.load(Ordering::SeqCst),
+        0,
+        "ciphertext quota guard must reject before issuing PUT"
+    );
+    assert_eq!(server.state.r2_put_calls.load(Ordering::SeqCst), 0);
 
     let cloud_dl_dir = desktop_b
         .app
@@ -1915,6 +2122,83 @@ async fn e2e_already_loaded_dual_path_arrival_skips_r2_download() {
             .unwrap()
             .id,
         existing_id
+    );
+
+    // Also verify a sender with `allowReceive = false` skips R2 download BEFORE calling /downloads
+    // or downloading any byte, leaving zero temp files in `cloud_dl/`.
+    register_lan_peer_in_db(&desktop_b, "peer-blocked");
+    let mut blocked_info = desktop_b
+        .app
+        .sync_runtime_info_dao()
+        .get_sync_runtime_info("peer-blocked")
+        .unwrap()
+        .unwrap();
+    blocked_info.allow_receive = false;
+    desktop_b
+        .app
+        .sync_runtime_info_dao()
+        .update_allow_receive(&blocked_info)
+        .unwrap();
+
+    let blocked_uuid = "uuid-e2e-blocked-peer-skip-r2";
+    let blocked_cipher = tmp.path().join("blocked.enc");
+    let _ = encrypt_blob_v2(
+        &server.state.content_key,
+        &server.state.account_id,
+        blocked_uuid,
+        0,
+        &mut File::open(&plain_path).unwrap(),
+        &mut File::create(&blocked_cipher).unwrap(),
+        DEFAULT_CHUNK_SIZE_BYTES,
+        None,
+    )
+    .unwrap();
+    let blocked_payload = CloudItemPayloadV1 {
+        paste_uuid: blocked_uuid.to_owned(),
+        ..payload
+    };
+    server.state.reset_counters();
+    let blocked_seq = server.state.inject_ready_item_with_blobs(
+        "dev-blocked",
+        "peer-blocked",
+        "file",
+        &blocked_payload,
+        vec![(0, blocked_cipher)],
+    );
+    wait_until(
+        "blocked peer seq processed",
+        Duration::from_secs(10),
+        || async {
+            desktop_b
+                .app
+                .cloud_sync_store()
+                .sync_state()
+                .get(&server.state.account_id)
+                .unwrap()
+                .is_some_and(|st| st.last_seq >= blocked_seq)
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        server.state.downloads_api_calls.load(Ordering::SeqCst),
+        0,
+        "allowReceive=false peer must skip /downloads before any R2 download"
+    );
+    assert_eq!(
+        server.state.r2_get_calls.load(Ordering::SeqCst),
+        0,
+        "allowReceive=false peer must skip R2 GET completely"
+    );
+    assert!(
+        desktop_b
+            .app
+            .cloud_sync_store()
+            .pending_fallbacks()
+            .get(&server.state.account_id, blocked_uuid)
+            .unwrap()
+            .is_none(),
+        "allowReceive=false fallback must be cleaned up"
     );
 
     desktop_b.app.shutdown().await;
@@ -2852,6 +3136,88 @@ async fn e2e_quota_exceeded_subscription_required_size_limits_and_large_text_pay
         Some(PasteItem::Text(t)) => assert_eq!(t.text, large_text),
         other => panic!("expected Text item, got {other:?}"),
     }
+
+    // ---- Subcase E: Already-synced inline text edited past 64 KiB fails cleanly with notice ----
+    let small_uuid = "uuid-e2e-inline-edited-over-64kib";
+    let small_item = PasteItem::Text(create::text(
+        vec!["text/plain".into()],
+        "initial small synced text".into(),
+        None,
+    ));
+    let small_id = desktop_a
+        .app
+        .paste_dao()
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: desktop_a.id.clone(),
+                remote: false,
+                paste_type: PasteType::TEXT.code,
+                source: Some("Editor".into()),
+                size: small_item.size(),
+                hash: small_item.hash().to_owned(),
+                paste_appear_item: Some(small_item),
+                paste_uuid: small_uuid.to_owned(),
+                ..PasteData::default()
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    desktop_a
+        .app
+        .send_paste(small_id, &desktop_b.id)
+        .await
+        .unwrap();
+    wait_until(
+        "initial small inline text synced to B",
+        Duration::from_secs(10),
+        || async {
+            desktop_b
+                .app
+                .paste_dao()
+                .get_loaded_paste_data_by_uuid(small_uuid)
+                .unwrap()
+                .is_some()
+        },
+    )
+    .await;
+    let initial_row = desktop_a
+        .app
+        .paste_dao()
+        .get_loaded_paste_data(small_id)
+        .unwrap()
+        .unwrap();
+    let grown_text = "X".repeat(100 * 1024);
+    desktop_a
+        .app
+        .paste_service()
+        .update_paste_text_content(small_id, grown_text, &initial_row.hash)
+        .unwrap();
+    server.state.reset_counters();
+    desktop_a
+        .app
+        .send_paste(small_id, &desktop_b.id)
+        .await
+        .unwrap();
+    let edit_notice = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(n) = notice_rx.recv().await
+                && n.paste_uuid() == small_uuid
+            {
+                return n;
+            }
+        }
+    })
+    .await
+    .expect("editing synced inline text past 64 KiB must emit ContentTooLarge notice");
+    assert!(matches!(
+        edit_notice,
+        CloudSyncNotice::ContentTooLarge { .. }
+    ));
+    assert_eq!(
+        server.state.put_item_calls.load(Ordering::SeqCst),
+        0,
+        "must not issue doomed PUT 409 against existing inline item"
+    );
 
     desktop_a.app.shutdown().await;
     desktop_b.app.shutdown().await;

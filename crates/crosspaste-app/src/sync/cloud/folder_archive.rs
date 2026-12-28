@@ -12,12 +12,13 @@
 //!   colons, NUL / ASCII control chars) and ZIP bombs via bounded streaming `Read::take(limit + 1)`
 //!   counting actual inflated bytes (defeating spoofed central-directory sizes).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crosspaste_storage::paste::files::resolve_non_conflict_component_with;
 use crosspaste_storage::path::normalize_windows_verbatim_path;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -485,6 +486,11 @@ pub fn extract_safe_zip(
         let mut total_extracted_bytes: u64 = 0;
         let mut top_level_set = BTreeSet::new();
         let mut buf = vec![0u8; COPY_BUF_SIZE];
+        // Track per-directory taken names (case-insensitive) and directory mappings so folders
+        // created on case-sensitive filesystems (e.g. Linux `report.txt` + `Report.txt`) never
+        // silently overwrite each other on case-insensitive macOS/Windows volumes.
+        let mut used_names_by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        let mut dir_mapping: HashMap<(PathBuf, String), String> = HashMap::new();
 
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).map_err(|err| {
@@ -503,16 +509,42 @@ pub fn extract_safe_zip(
                 })?
                 .into_owned();
             let segments = validate_archive_entry_path(&raw_name)?;
-            if let Some(first) = segments.first() {
-                top_level_set.insert((*first).to_owned());
+            let is_dir = raw_name.ends_with('/');
+            let dir_segment_count = if is_dir {
+                segments.len()
+            } else {
+                segments.len().saturating_sub(1)
+            };
+
+            let mut resolved_segments: Vec<String> = Vec::with_capacity(segments.len());
+            let mut current_dir = target_dir.to_path_buf();
+            for seg in &segments[..dir_segment_count] {
+                let exact_seg = (*seg).to_owned();
+                let resolved_dir_name = if let Some(existing) =
+                    dir_mapping.get(&(current_dir.clone(), exact_seg.clone()))
+                {
+                    existing.clone()
+                } else {
+                    let taken = used_names_by_dir.entry(current_dir.clone()).or_default();
+                    let unique =
+                        resolve_non_conflict_component_with(seg, taken, true, |candidate| {
+                            fs::symlink_metadata(current_dir.join(candidate)).is_err()
+                        });
+                    dir_mapping.insert((current_dir.clone(), exact_seg), unique.clone());
+                    unique
+                };
+                current_dir.push(&resolved_dir_name);
+                resolved_segments.push(resolved_dir_name);
             }
 
-            let out_path = join_safe_segments(target_dir, &segments);
-            ensure_no_symlink_ancestors(target_dir, &segments)?;
-
-            if raw_name.ends_with('/') {
-                fs::create_dir_all(&out_path).map_err(CloudArchiveError::io)?;
-                ensure_no_symlink_ancestors(target_dir, &segments)?;
+            if is_dir {
+                let seg_refs: Vec<&str> = resolved_segments.iter().map(String::as_str).collect();
+                if let Some(first) = seg_refs.first() {
+                    top_level_set.insert((*first).to_owned());
+                }
+                ensure_no_symlink_ancestors(target_dir, &seg_refs)?;
+                fs::create_dir_all(&current_dir).map_err(CloudArchiveError::io)?;
+                ensure_no_symlink_ancestors(target_dir, &seg_refs)?;
                 continue;
             }
 
@@ -524,12 +556,32 @@ pub fn extract_safe_zip(
                 ));
             }
 
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent).map_err(CloudArchiveError::io)?;
+            if !resolved_segments.is_empty() {
+                let parent_refs: Vec<&str> = resolved_segments.iter().map(String::as_str).collect();
+                ensure_no_symlink_ancestors(target_dir, &parent_refs)?;
+                fs::create_dir_all(&current_dir).map_err(CloudArchiveError::io)?;
+                ensure_no_symlink_ancestors(target_dir, &parent_refs)?;
             }
-            ensure_no_symlink_ancestors(target_dir, &segments)?;
 
-            let mut out_file = File::create(&out_path).map_err(CloudArchiveError::io)?;
+            let leaf = *segments.last().expect("validated non-empty segments");
+            let taken = used_names_by_dir.entry(current_dir.clone()).or_default();
+            let resolved_leaf =
+                resolve_non_conflict_component_with(leaf, taken, true, |candidate| {
+                    fs::symlink_metadata(current_dir.join(candidate)).is_err()
+                });
+            resolved_segments.push(resolved_leaf.clone());
+            let seg_refs: Vec<&str> = resolved_segments.iter().map(String::as_str).collect();
+            if let Some(first) = seg_refs.first() {
+                top_level_set.insert((*first).to_owned());
+            }
+            ensure_no_symlink_ancestors(target_dir, &seg_refs)?;
+
+            let out_path = current_dir.join(&resolved_leaf);
+            let mut out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+                .map_err(CloudArchiveError::io)?;
             let remaining = max_bytes.saturating_sub(total_extracted_bytes);
             let mut limited = (&mut entry).take(remaining.saturating_add(1));
 
@@ -723,14 +775,6 @@ fn validate_archive_entry_path(raw_name: &str) -> Result<Vec<&str>, CloudArchive
     Ok(segments)
 }
 
-fn join_safe_segments(base: &Path, segments: &[&str]) -> PathBuf {
-    let mut path = base.to_path_buf();
-    for seg in segments {
-        path.push(seg);
-    }
-    path
-}
-
 fn ensure_no_symlink_ancestors(
     target_dir: &Path,
     segments: &[&str],
@@ -886,5 +930,39 @@ mod tests {
         let err = extract_safe_zip(&bomb_zip, &out3, 64 * 1024, 10).unwrap_err();
         assert_eq!(err.reason, CloudArchiveErrorReason::ArchiveTooLarge);
         assert!(!out3.exists());
+    }
+
+    #[test]
+    fn extract_preserves_case_colliding_files_without_silent_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("case_collision.zip");
+        {
+            let mut zw = ZipWriter::new(File::create(&zip_path).unwrap());
+            zw.start_file("folder/report.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"lowercase-content").unwrap();
+            zw.start_file("folder/Report.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"uppercase-content").unwrap();
+            zw.start_file("Folder/other.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"sibling-dir-content").unwrap();
+            zw.finish().unwrap();
+        }
+        let out_dir = dir.path().join("out");
+        let extracted = extract_safe_zip(&zip_path, &out_dir, 4096, 10).unwrap();
+        assert_eq!(extracted.file_count, 3);
+        assert_eq!(
+            fs::read(out_dir.join("folder/report.txt")).unwrap(),
+            b"lowercase-content"
+        );
+        assert_eq!(
+            fs::read(out_dir.join("folder/Report(1).txt")).unwrap(),
+            b"uppercase-content"
+        );
+        assert_eq!(
+            fs::read(out_dir.join("Folder(1)/other.txt")).unwrap(),
+            b"sibling-dir-content"
+        );
     }
 }

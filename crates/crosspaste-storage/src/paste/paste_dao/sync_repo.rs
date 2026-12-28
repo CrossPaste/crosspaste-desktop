@@ -653,6 +653,17 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
         update_file_path(&self.database.write_connection(), paste, true)
     }
 
+    /// Checks whether inbound cloud sync from `origin_app_instance_id` is currently allowed under
+    /// unified per-device `allowReceive` policy (`SyncRuntimeInfoEntity` / `CloudAccountDeviceEntity`).
+    pub fn is_cloud_receive_allowed(
+        &self,
+        account_id: &str,
+        origin_app_instance_id: &str,
+    ) -> Result<bool> {
+        let conn = self.database.connection();
+        cloud_receive_allowed(&conn, account_id, origin_app_instance_id)
+    }
+
     /// Atomically reserves a `LOADING` row for an inbound cloud file/image/archive download while
     /// enforcing unified `allowReceive`, `CloudTombstoneEntity`, already-`LOADED` `pasteUuid`
     /// deduplication, and concurrent LAN `LOADING` detection.

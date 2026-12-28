@@ -484,6 +484,13 @@ impl CloudBlobDownloadManager {
                 let bound_row = self.get_paste_by_id(bound_id).await;
                 match bound_row {
                     None => {
+                        // Distinguish deleted/cut cloud thumbnail previews (never resurrect, and
+                        // keep fallback intact while a delayed Cut could still be cancelled) from
+                        // startup-interrupted LAN LOADING rows (`discard_file_receive` or legacy
+                        // `discard_interrupted_receives` with `settle_receipts = false`).
+                        if self.is_row_marked_deleted_preview(bound_id).await {
+                            continue;
+                        }
                         // Interrupted LAN LOADING row was discarded on startup: detach and take over.
                         fallback.local_paste_id = None;
                         fallback.updated_at = now;
@@ -652,6 +659,26 @@ impl CloudBlobDownloadManager {
             row.paste_state == paste_state::LOADED && row.is_cloud_original_pending()
         });
 
+        // 4. Pre-download allowReceive policy guard: never pull R2 bytes or leave temp files for
+        //    senders whose `allowReceive` is disabled (unless the user explicitly requested an
+        //    already-accepted thumbnail preview's original image).
+        if !user_initiated {
+            let dao = Arc::clone(&self.paste_dao);
+            let acc = account_id.to_owned();
+            let origin_id = fallback.origin_app_instance_id.clone();
+            let allowed =
+                tokio::task::spawn_blocking(move || dao.is_cloud_receive_allowed(&acc, &origin_id))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(true);
+            if !allowed {
+                self.delete_fallback(account_id, paste_uuid).await;
+                self.cleanup_blob_temp_files(paste_uuid);
+                return CloudBlobDownloadOutcome::SkippedByPolicy;
+            }
+        }
+
         let origin = RemoteOrigin::Cloud {
             app_instance_id: fallback.origin_app_instance_id.clone(),
             account_id: account_id.to_owned(),
@@ -798,21 +825,40 @@ impl CloudBlobDownloadManager {
         };
 
         match &outcome {
-            CloudBlobDownloadOutcome::Completed { .. } => {
+            CloudBlobDownloadOutcome::Completed { .. }
+            | CloudBlobDownloadOutcome::AlreadyLoaded { .. }
+            | CloudBlobDownloadOutcome::Suppressed
+            | CloudBlobDownloadOutcome::SkippedByPolicy
+            | CloudBlobDownloadOutcome::NotFound => {
                 self.cleanup_blob_temp_files(paste_uuid);
-                self.transfer_state_tracker
-                    .clear_failed_download(paste_uuid);
+                if matches!(outcome, CloudBlobDownloadOutcome::Completed { .. }) {
+                    self.transfer_state_tracker
+                        .clear_failed_download(paste_uuid);
+                }
             }
-            CloudBlobDownloadOutcome::Failed { reason, .. }
-                if user_initiated || is_thumbnail_upgrade =>
-            {
-                self.transfer_state_tracker
-                    .mark_download_failed(paste_uuid, reason.clone());
+            CloudBlobDownloadOutcome::Failed { reason, retryable } => {
+                if !retryable {
+                    self.cleanup_blob_temp_files(paste_uuid);
+                }
+                if user_initiated || is_thumbnail_upgrade {
+                    self.transfer_state_tracker
+                        .mark_download_failed(paste_uuid, reason.clone());
+                }
             }
-            _ => {}
+            CloudBlobDownloadOutcome::DeferredToActiveLan => {}
         }
 
         outcome
+    }
+
+    async fn is_row_marked_deleted_preview(&self, local_id: i64) -> bool {
+        let dao = Arc::clone(&self.paste_dao);
+        tokio::task::spawn_blocking(move || dao.get_delete_paste_data(local_id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .is_some_and(|row| row.is_cloud_original_pending())
     }
 
     async fn download_all_blobs(

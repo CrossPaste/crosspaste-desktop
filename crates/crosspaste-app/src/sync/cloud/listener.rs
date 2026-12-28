@@ -961,24 +961,19 @@ impl CloudListener {
                 }
             } else {
                 // Existing row is LOADING (e.g. in-flight LAN file transfer): persist recoverable
-                // fallback atomically with lastSeq advancement.
-                return match self
-                    .save_pending_fallback_and_advance(
+                // fallback atomically with lastSeq advancement, then Dekker re-check in case LAN
+                // failed or completed concurrently before our bind landed.
+                return self
+                    .save_lan_loading_fallback_with_dekker_check(
                         account_id,
                         item,
                         &origin_app_instance_id,
-                        Some(existing.id),
+                        existing.id,
                         &plaintext_json,
                         &payload,
                         now,
                     )
-                    .await
-                {
-                    Ok(()) => ItemProcessOutcome::Advanced,
-                    Err(_) => ItemProcessOutcome::RetryLater {
-                        retry_after_seconds: None,
-                    },
-                };
+                    .await;
             }
         } else if payload.blobs.is_empty() {
             // Check forked-remote revision watermark: if an earlier synced row for
@@ -1075,23 +1070,17 @@ impl CloudListener {
                 if legacy.paste_state == paste_state::LOADED {
                     return self.finish_advance(account_id, item.seq, now).await;
                 }
-                return match self
-                    .save_pending_fallback_and_advance(
+                return self
+                    .save_lan_loading_fallback_with_dekker_check(
                         account_id,
                         item,
                         &origin_app_instance_id,
-                        Some(legacy.id),
+                        legacy.id,
                         &plaintext_json,
                         &payload,
                         now,
                     )
-                    .await
-                {
-                    Ok(()) => ItemProcessOutcome::Advanced,
-                    Err(_) => ItemProcessOutcome::RetryLater {
-                        retry_after_seconds: None,
-                    },
-                };
+                    .await;
             }
         }
 
@@ -1146,23 +1135,17 @@ impl CloudListener {
                         return ItemProcessOutcome::Advanced;
                     }
                     ThumbnailPersistOutcome::DeferredToActiveLan { local_id } => {
-                        return match self
-                            .save_pending_fallback_and_advance(
+                        return self
+                            .save_lan_loading_fallback_with_dekker_check(
                                 account_id,
                                 item,
                                 &origin_app_instance_id,
-                                Some(local_id),
+                                local_id,
                                 &plaintext_json,
                                 &payload,
                                 now,
                             )
-                            .await
-                        {
-                            Ok(()) => ItemProcessOutcome::Advanced,
-                            Err(_) => ItemProcessOutcome::RetryLater {
-                                retry_after_seconds: None,
-                            },
-                        };
+                            .await;
                     }
                     ThumbnailPersistOutcome::Skipped => {
                         return self.finish_advance(account_id, item.seq, now).await;
@@ -1206,6 +1189,23 @@ impl CloudListener {
             return self.finish_advance(account_id, item.seq, now).await;
         };
 
+        // Record inline seq before writing to clipboard so any slower in-flight R2 blob download
+        // from an earlier seq cannot overwrite this newer inline clipboard item when it finishes.
+        if write_clipboard && let Some(manager) = self.blob_download_manager.get() {
+            let dao = Arc::clone(&self.paste_dao);
+            let acc = account_id.to_owned();
+            let orig = origin_app_instance_id.clone();
+            let allowed =
+                tokio::task::spawn_blocking(move || dao.is_cloud_receive_allowed(&acc, &orig))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(true);
+            if allowed {
+                manager.record_clipboard_eligible_seq(account_id, item.seq);
+            }
+        }
+
         let paste_data = PasteData {
             id: 0,
             app_instance_id: origin_app_instance_id.clone(),
@@ -1234,9 +1234,13 @@ impl CloudListener {
             .ingest_cloud_non_file(paste_data, origin, write_clipboard, relay_eligible)
             .await
         {
-            CloudIngestOutcome::Ingested { .. }
-            | CloudIngestOutcome::DiscardedByPolicy
-            | CloudIngestOutcome::Suppressed(_) => {
+            CloudIngestOutcome::Ingested { .. } => {
+                if write_clipboard && let Some(manager) = self.blob_download_manager.get() {
+                    manager.record_clipboard_eligible_seq(account_id, item.seq);
+                }
+                self.finish_advance(account_id, item.seq, now).await
+            }
+            CloudIngestOutcome::DiscardedByPolicy | CloudIngestOutcome::Suppressed(_) => {
                 self.finish_advance(account_id, item.seq, now).await
             }
             CloudIngestOutcome::Failed(err) => {
@@ -1250,6 +1254,94 @@ impl CloudListener {
                 }
             }
         }
+    }
+
+    /// Saves a `CloudPendingFallbackEntity` bound to an active LAN `LOADING` row and performs a
+    /// post-commit Dekker re-check so a LAN failure or completion racing right before the bind
+    /// never strands the fallback or leaves stale entries behind.
+    #[allow(clippy::too_many_arguments)]
+    async fn save_lan_loading_fallback_with_dekker_check(
+        &self,
+        account_id: &str,
+        item: &CloudItem,
+        origin_app_instance_id: &str,
+        loading_local_id: i64,
+        plaintext_json: &str,
+        payload: &CloudItemPayloadV1,
+        now: i64,
+    ) -> ItemProcessOutcome {
+        if self
+            .save_pending_fallback_and_advance(
+                account_id,
+                item,
+                origin_app_instance_id,
+                Some(loading_local_id),
+                plaintext_json,
+                payload,
+                now,
+            )
+            .await
+            .is_err()
+        {
+            return ItemProcessOutcome::RetryLater {
+                retry_after_seconds: None,
+            };
+        }
+
+        let dao = Arc::clone(&self.paste_dao);
+        let post_state = tokio::task::spawn_blocking(move || {
+            let live = dao.get_no_delete_paste_data(loading_local_id)?;
+            let deleted = if live.is_none() {
+                dao.get_delete_paste_data(loading_local_id)?.is_some()
+            } else {
+                false
+            };
+            Ok::<_, crosspaste_storage::Error>((live, deleted))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+
+        match post_state {
+            Some((Some(row), _)) if row.paste_state == paste_state::LOADING => {
+                // Bound LAN transfer is genuinely still active.
+            }
+            Some((Some(row), _))
+                if row.paste_state == paste_state::LOADED && !row.is_cloud_original_pending() =>
+            {
+                // LAN completed concurrently before our bind landed: drop fallback immediately.
+                let store = Arc::clone(&self.cloud_sync_store);
+                let acc = account_id.to_owned();
+                let uuid = payload.paste_uuid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.pending_fallbacks().delete(&acc, &uuid)
+                })
+                .await;
+            }
+            Some((None, true)) => {
+                // User soft-deleted the row concurrently: drop fallback and never resurrect.
+                let store = Arc::clone(&self.cloud_sync_store);
+                let acc = account_id.to_owned();
+                let uuid = payload.paste_uuid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.pending_fallbacks().delete(&acc, &uuid)
+                })
+                .await;
+            }
+            Some((None, false)) => {
+                // LAN failed and discarded the LOADING row during our bind window: immediately
+                // trigger cloud blob takeover so the item is not stranded until next wake.
+                if let Some(manager) = self.blob_download_manager.get() {
+                    manager.trigger_takeover_from_failed_lan_receive(
+                        loading_local_id,
+                        Some(&payload.paste_uuid),
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        ItemProcessOutcome::Advanced
     }
 
     async fn finish_advance(&self, account_id: &str, seq: i64, now: i64) -> ItemProcessOutcome {

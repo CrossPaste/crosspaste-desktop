@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::cloud::CloudTargetScope;
-use crosspaste_core::codec::base64_encode;
+use crosspaste_core::codec::{base64_decode, base64_encode};
 use crosspaste_core::paste::{
     FileInfoTree, FilesPasteItem, ImagesPasteItem, PasteCollection, PasteData, PasteItem,
     PasteType, paste_state,
@@ -626,6 +626,8 @@ impl CloudOutbox {
     }
 
     async fn process_delete(&self, entry: CloudOutboxEntry) -> bool {
+        self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+            .await;
         let now = (self.clock_ms)();
         let store = Arc::clone(&self.cloud_sync_store);
         let acc = entry.account_id.clone();
@@ -676,6 +678,8 @@ impl CloudOutbox {
                 paste_uuid = %entry.paste_uuid,
                 "Dropping CloudOutbox upload for tombstoned pasteUuid"
             );
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             self.complete_in_flight(entry.id, entry.version).await;
             return false;
         }
@@ -685,6 +689,8 @@ impl CloudOutbox {
                 paste_uuid = %entry.paste_uuid,
                 "Dropping CloudOutbox upload for missing/deleted/ineligible local paste"
             );
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             self.complete_in_flight(entry.id, entry.version).await;
             return false;
         };
@@ -735,10 +741,14 @@ impl CloudOutbox {
                 .await;
             match merge_result {
                 CloudManifestMergeResult::Updated { .. } => {
+                    self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                        .await;
                     self.complete_in_flight(entry.id, entry.version).await;
                     return false;
                 }
                 CloudManifestMergeResult::ItemDeleted { .. } => {
+                    self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                        .await;
                     self.record_remote_tombstone_and_complete(&entry).await;
                     return false;
                 }
@@ -751,82 +761,116 @@ impl CloudOutbox {
                 }
                 CloudManifestMergeResult::Failed(failure) => {
                     if failure.code.as_deref() == Some("inline_cipher_too_large") {
-                        // Edited payload outgrew 64 KiB inline limit; fall through to PUT + R2 PAYLOAD blob.
-                    } else {
-                        self.handle_manifest_merge_failure(&entry, &paste_data, failure)
+                        // Stage B rejects adding a PAYLOAD blob to an already-existing inline-only
+                        // itemId. Because `inline_cipher_too_large` only fires after GET confirmed
+                        // the item exists on the server, stop immediately and surface a clear error.
+                        self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
                             .await;
+                        self.transfer_state_tracker
+                            .emit_notice(CloudSyncNotice::ContentTooLarge {
+                                paste_uuid: entry.paste_uuid.clone(),
+                                actual_bytes: paste_data.size,
+                                max_bytes: MAX_INLINE_CIPHER_BYTES as i64,
+                            });
+                        self.mark_terminal_failure(
+                            &entry,
+                            "edited_inline_item_exceeds_64kib_limit",
+                        )
+                        .await;
                         return false;
                     }
+                    self.handle_manifest_merge_failure(&entry, &paste_data, failure)
+                        .await;
+                    return false;
                 }
             }
         }
 
-        let content_key = match self
-            .content_key_manager
-            .resolve_encrypt_key(&entry.account_id)
-            .await
-        {
-            ContentKeyResolution::Ready(key) => key,
-            ContentKeyResolution::SignedOut { code } => {
-                self.requeue_entry(&entry, &code, None, false).await;
-                return true;
-            }
-            ContentKeyResolution::ClockSkew { .. } => {
-                self.requeue_entry(&entry, "clock_skew", None, true).await;
-                return false;
-            }
-            ContentKeyResolution::Failed(failure) => {
-                if failure.is_subscription_required() {
-                    self.transfer_state_tracker.emit_notice(
-                        CloudSyncNotice::SubscriptionRequired {
-                            paste_uuid: entry.paste_uuid.clone(),
-                            message: failure.message.clone(),
-                        },
-                    );
-                    self.mark_terminal_failure(&entry, &failure.describe())
-                        .await;
-                } else if failure.is_retryable() {
-                    self.requeue_or_fail(&entry, &failure.describe(), failure.retry_after_seconds)
-                        .await;
-                } else {
-                    self.mark_terminal_failure(&entry, &failure.describe())
-                        .await;
-                }
-                return false;
-            }
-            ContentKeyResolution::KeyMismatch { .. } => {
-                self.mark_terminal_failure(&entry, "content_key_mismatch")
+        // Reuse the persisted byte-exact PUT request snapshot across retries & app restarts so
+        // Stage B `putMatchesExisting` matches identical `inlineCipher` + `blobs` declarations
+        // when recovering an unfinished upload (e.g. dropped PUT response or restart before /complete).
+        let prepared =
+            if let Some(reused) = self.load_persisted_upload(&entry, &paste_data, kind).await {
+                reused
+            } else {
+                self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
                     .await;
-                return false;
-            }
-        };
+                let content_key = match self
+                    .content_key_manager
+                    .resolve_encrypt_key(&entry.account_id)
+                    .await
+                {
+                    ContentKeyResolution::Ready(key) => key,
+                    ContentKeyResolution::SignedOut { code } => {
+                        self.requeue_entry(&entry, &code, None, false).await;
+                        return true;
+                    }
+                    ContentKeyResolution::ClockSkew { .. } => {
+                        self.requeue_entry(&entry, "clock_skew", None, true).await;
+                        return false;
+                    }
+                    ContentKeyResolution::Failed(failure) => {
+                        if failure.is_subscription_required() {
+                            self.transfer_state_tracker.emit_notice(
+                                CloudSyncNotice::SubscriptionRequired {
+                                    paste_uuid: entry.paste_uuid.clone(),
+                                    message: failure.message.clone(),
+                                },
+                            );
+                            self.mark_terminal_failure(&entry, &failure.describe())
+                                .await;
+                        } else if failure.is_retryable() {
+                            self.requeue_or_fail(
+                                &entry,
+                                &failure.describe(),
+                                failure.retry_after_seconds,
+                            )
+                            .await;
+                        } else {
+                            self.mark_terminal_failure(&entry, &failure.describe())
+                                .await;
+                        }
+                        return false;
+                    }
+                    ContentKeyResolution::KeyMismatch { .. } => {
+                        self.mark_terminal_failure(&entry, "content_key_mismatch")
+                            .await;
+                        return false;
+                    }
+                };
 
-        let prepared = match self
-            .prepare_upload(&entry, &paste_data, kind, content_key)
-            .await
-        {
-            PrepareUploadOutcome::Ready(prepared) => prepared,
-            PrepareUploadOutcome::SkipDropped(reason) => {
-                debug!(
-                    paste_uuid = %entry.paste_uuid,
-                    %reason,
-                    "Dropping CloudOutbox upload"
-                );
-                self.complete_in_flight(entry.id, entry.version).await;
-                return false;
-            }
-            PrepareUploadOutcome::TerminalError { error_code, notice } => {
-                if let Some(notice) = notice {
-                    self.transfer_state_tracker.emit_notice(notice);
-                }
-                self.mark_terminal_failure(&entry, &error_code).await;
-                return false;
-            }
-        };
+                let prepared = match self
+                    .prepare_upload(&entry, &paste_data, kind, content_key)
+                    .await
+                {
+                    PrepareUploadOutcome::Ready(prepared) => prepared,
+                    PrepareUploadOutcome::SkipDropped(reason) => {
+                        debug!(
+                            paste_uuid = %entry.paste_uuid,
+                            %reason,
+                            "Dropping CloudOutbox upload"
+                        );
+                        self.complete_in_flight(entry.id, entry.version).await;
+                        return false;
+                    }
+                    PrepareUploadOutcome::TerminalError { error_code, notice } => {
+                        if let Some(notice) = notice {
+                            self.transfer_state_tracker.emit_notice(notice);
+                        }
+                        self.mark_terminal_failure(&entry, &error_code).await;
+                        return false;
+                    }
+                };
 
-        let _cleanup = UploadTempGuard {
+                // Persist the exact encrypted manifest + blob declarations BEFORE the first PUT so
+                // retries and restarts replay byte-for-byte identical requests.
+                self.save_persisted_upload(&entry, &paste_data, &prepared)
+                    .await;
+                prepared
+            };
+
+        let _progress_guard = UploadProgressGuard {
             paste_uuid: entry.paste_uuid.clone(),
-            paths: prepared.temp_paths_to_clean.clone(),
             tracker: Arc::clone(&self.transfer_state_tracker),
         };
         self.execute_prepared_upload(&entry, &paste_data, &local_snapshot_for_patch, prepared)
@@ -858,7 +902,7 @@ impl CloudOutbox {
             type_hard_limit
         };
 
-        if !paste_data.is_file_type() {
+        let outcome = if !paste_data.is_file_type() {
             self.prepare_non_file_upload(entry, paste_data, kind, content_key, effective_hard_limit)
                 .await
         } else if paste_type == PasteType::IMAGE {
@@ -873,7 +917,56 @@ impl CloudOutbox {
                 effective_hard_limit,
             )
             .await
+        };
+
+        let PrepareUploadOutcome::Ready(prepared) = outcome else {
+            return outcome;
+        };
+
+        // Stage B enforces `inlineBytes + sum(blob.cipherSize) <= quota.maxItemBytes`. Validate
+        // total ciphertext size before issuing PUT so exact-boundary items (e.g. 100 MiB plaintext
+        // whose AEAD overhead exceeds 100 MiB) fail fast with a clear notice and zero R2 PUTs.
+        let inline_bytes =
+            base64_decode(&prepared.inline_cipher_base64).map_or(0, |bytes| bytes.len() as i64);
+        let blobs_cipher_bytes: i64 = prepared
+            .blobs
+            .iter()
+            .map(|b| b.declaration.cipher_size)
+            .fold(0i64, i64::saturating_add);
+        let total_cipher_bytes = inline_bytes.saturating_add(blobs_cipher_bytes);
+        let max_cipher_bytes = if quota_max > 0 {
+            quota_max
+        } else {
+            DEFAULT_MAX_FILE_BYTES
+        };
+        if total_cipher_bytes > max_cipher_bytes {
+            for path in &prepared.temp_paths_to_clean {
+                let _ = fs::remove_file(path);
+            }
+            let notice = match paste_type {
+                PasteType::IMAGE => CloudSyncNotice::ImageTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: total_cipher_bytes,
+                    max_bytes: max_cipher_bytes,
+                },
+                PasteType::FILE => CloudSyncNotice::FileTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: total_cipher_bytes,
+                    max_bytes: max_cipher_bytes,
+                },
+                _ => CloudSyncNotice::ContentTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: total_cipher_bytes,
+                    max_bytes: max_cipher_bytes,
+                },
+            };
+            return PrepareUploadOutcome::TerminalError {
+                error_code: format!("item_cipher_too_large:{total_cipher_bytes}"),
+                notice: Some(notice),
+            };
         }
+
+        PrepareUploadOutcome::Ready(prepared)
     }
 
     async fn prepare_non_file_upload(
@@ -1809,6 +1902,8 @@ impl CloudOutbox {
         };
 
         if upsert_response.complete || prepared.blobs.is_empty() {
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             self.complete_in_flight(entry.id, entry.version).await;
             return false;
         }
@@ -1885,6 +1980,11 @@ impl CloudOutbox {
                             CloudResult::Ok(refreshed) => {
                                 upsert_response = refreshed;
                                 if upsert_response.complete {
+                                    self.cleanup_upload_checkpoint(
+                                        &entry.account_id,
+                                        &entry.paste_uuid,
+                                    )
+                                    .await;
                                     self.complete_in_flight(entry.id, entry.version).await;
                                     return false;
                                 }
@@ -1975,6 +2075,11 @@ impl CloudOutbox {
                                 continue;
                             }
                             if failure.code.as_deref() == Some(ERROR_SOURCE_MODIFIED) {
+                                self.cleanup_upload_checkpoint(
+                                    &entry.account_id,
+                                    &entry.paste_uuid,
+                                )
+                                .await;
                                 self.requeue_or_fail(entry, &failure.describe(), None).await;
                                 return false;
                             }
@@ -1998,6 +2103,8 @@ impl CloudOutbox {
                                 .await;
                                 return false;
                             }
+                            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                                .await;
                             self.mark_terminal_failure(entry, &failure.describe()).await;
                             return false;
                         }
@@ -2011,6 +2118,8 @@ impl CloudOutbox {
 
             match self.sync_api.complete_item(&entry.paste_uuid).await {
                 CloudResult::Ok(_) => {
+                    self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                        .await;
                     self.complete_in_flight(entry.id, entry.version).await;
                     return false;
                 }
@@ -2057,10 +2166,14 @@ impl CloudOutbox {
         allow_conflict_manifest_reconcile: bool,
     ) -> bool {
         if failure.is_item_deleted() {
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             self.record_remote_tombstone_and_complete(entry).await;
             return false;
         }
         if failure.is_quota_exceeded() {
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             self.transfer_state_tracker
                 .emit_notice(CloudSyncNotice::QuotaExceeded {
                     paste_uuid: entry.paste_uuid.clone(),
@@ -2070,6 +2183,8 @@ impl CloudOutbox {
             return false;
         }
         if failure.is_subscription_required() {
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             self.transfer_state_tracker
                 .emit_notice(CloudSyncNotice::SubscriptionRequired {
                     paste_uuid: entry.paste_uuid.clone(),
@@ -2079,6 +2194,8 @@ impl CloudOutbox {
             return false;
         }
         if failure.is_item_too_large() {
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             let notice = match paste_data.paste_type() {
                 PasteType::IMAGE => CloudSyncNotice::ImageTooLarge {
                     paste_uuid: entry.paste_uuid.clone(),
@@ -2101,18 +2218,20 @@ impl CloudOutbox {
             return false;
         }
         if allow_conflict_manifest_reconcile && failure.is_conflict() {
-            // A prior PUT may have succeeded on the server before the response dropped
-            // (and fresh encryption uses a new random nonce, so idempotent PUT returns
-            // 409 conflict). Reconcile via the optimistic-lock GET + PATCH manifest flow
-            // so newly merged targetScope or edited content is preserved without failing.
+            // Item already exists on the server with a different manifest (e.g. edited content or
+            // completed earlier from another attempt). Reconcile via GET + PATCH manifest.
             let merge_result = self
                 .run_manifest_patch_merge(entry, local_snapshot_for_patch)
                 .await;
             match merge_result {
                 CloudManifestMergeResult::Updated { .. } => {
+                    self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                        .await;
                     self.complete_in_flight(entry.id, entry.version).await;
                 }
                 CloudManifestMergeResult::ItemDeleted { .. } => {
+                    self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                        .await;
                     self.record_remote_tombstone_and_complete(entry).await;
                 }
                 CloudManifestMergeResult::SignedOut { code } => {
@@ -2134,9 +2253,182 @@ impl CloudOutbox {
             self.requeue_or_fail(entry, &failure.describe(), failure.retry_after_seconds)
                 .await;
         } else {
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             self.mark_terminal_failure(entry, &failure.describe()).await;
         }
         false
+    }
+
+    fn upload_checkpoint_path(
+        &self,
+        path_provider: &UserDataPathProvider,
+        account_id: &str,
+        paste_uuid: &str,
+    ) -> PathBuf {
+        let acc_hash = crosspaste_core::codec::hash_str(account_id);
+        let acc_prefix: String = acc_hash.chars().take(12).collect();
+        let safe_uuid: String = paste_uuid
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let uuid_token = if safe_uuid.is_empty() {
+            "upload".to_owned()
+        } else {
+            safe_uuid
+        };
+        path_provider
+            .resolve(AppFileType::Temp)
+            .join("cloud_ul")
+            .join(format!("{acc_prefix}__{uuid_token}.put_req.json"))
+    }
+
+    async fn load_persisted_upload(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        expected_kind: CloudItemKind,
+    ) -> Option<PreparedUpload> {
+        let path_provider = self.user_data_path_provider.as_ref()?;
+        let ckpt_path =
+            self.upload_checkpoint_path(path_provider, &entry.account_id, &entry.paste_uuid);
+        let saved: PersistedPreparedUpload = tokio::task::spawn_blocking(move || {
+            let bytes = fs::read(&ckpt_path).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        })
+        .await
+        .ok()??;
+
+        if saved.outbox_id != entry.id
+            || saved.local_paste_id != paste_data.id
+            || saved.paste_hash != paste_data.hash
+            || saved.content_revision != paste_data.content_revision()
+            || saved.target_scope != entry.target_scope
+            || saved.kind != expected_kind
+        {
+            return None;
+        }
+
+        let content_key = match self
+            .content_key_manager
+            .resolve_decrypt_key(&entry.account_id, &saved.key_id)
+            .await
+        {
+            ContentKeyResolution::Ready(key) => key,
+            _ => return None,
+        };
+
+        // Ensure every staged blob source file still exists as a non-symlink regular file with
+        // the exact byte size declared in the persisted PUT manifest.
+        let blob_checks: Vec<(PathBuf, u64)> = saved
+            .blobs
+            .iter()
+            .map(|b| (b.local_source_path.clone(), b.descriptor.size.max(0) as u64))
+            .collect();
+        let sources_valid = tokio::task::spawn_blocking(move || {
+            blob_checks.into_iter().all(|(path, expected_len)| {
+                fs::symlink_metadata(&path).is_ok_and(|meta| {
+                    !meta.file_type().is_symlink() && meta.is_file() && meta.len() == expected_len
+                })
+            })
+        })
+        .await
+        .ok()
+        .unwrap_or(false);
+        if !sources_valid {
+            return None;
+        }
+
+        Some(PreparedUpload {
+            kind: saved.kind,
+            content_key,
+            inline_cipher_base64: saved.inline_cipher_base64,
+            blobs: saved
+                .blobs
+                .into_iter()
+                .map(|b| StagedBlob {
+                    descriptor: b.descriptor,
+                    declaration: b.declaration,
+                    local_source_path: b.local_source_path,
+                })
+                .collect(),
+            temp_paths_to_clean: saved.temp_paths_to_clean,
+        })
+    }
+
+    async fn save_persisted_upload(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        prepared: &PreparedUpload,
+    ) {
+        let Some(path_provider) = self.user_data_path_provider.as_ref() else {
+            return;
+        };
+        let ckpt_path =
+            self.upload_checkpoint_path(path_provider, &entry.account_id, &entry.paste_uuid);
+        let payload = PersistedPreparedUpload {
+            outbox_id: entry.id,
+            local_paste_id: paste_data.id,
+            paste_hash: paste_data.hash.clone(),
+            content_revision: paste_data.content_revision(),
+            target_scope: entry.target_scope.clone(),
+            kind: prepared.kind,
+            key_id: prepared.content_key.key_id.clone(),
+            inline_cipher_base64: prepared.inline_cipher_base64.clone(),
+            blobs: prepared
+                .blobs
+                .iter()
+                .map(|b| PersistedStagedBlob {
+                    descriptor: b.descriptor.clone(),
+                    declaration: b.declaration.clone(),
+                    local_source_path: b.local_source_path.clone(),
+                })
+                .collect(),
+            temp_paths_to_clean: prepared.temp_paths_to_clean.clone(),
+        };
+        let Ok(json_bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = ckpt_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let tmp_path = ckpt_path.with_extension("json.tmp");
+            if let Ok(mut f) = File::create(&tmp_path) {
+                if std::io::Write::write_all(&mut f, &json_bytes).is_ok() && f.sync_all().is_ok() {
+                    let _ = fs::rename(&tmp_path, &ckpt_path);
+                } else {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn cleanup_upload_checkpoint(&self, account_id: &str, paste_uuid: &str) {
+        let Some(path_provider) = self.user_data_path_provider.as_ref() else {
+            return;
+        };
+        let ckpt_path = self.upload_checkpoint_path(path_provider, account_id, paste_uuid);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(bytes) = fs::read(&ckpt_path)
+                && let Ok(saved) = serde_json::from_slice::<PersistedPreparedUpload>(&bytes)
+            {
+                for temp_path in saved.temp_paths_to_clean {
+                    let _ = fs::remove_file(temp_path);
+                }
+            }
+            let _ = fs::remove_file(&ckpt_path);
+            let _ = fs::remove_file(ckpt_path.with_extension("json.tmp"));
+        })
+        .await;
     }
 
     fn upload_temp_path(
@@ -2198,9 +2490,24 @@ impl CloudOutbox {
         paste_data: &PasteData,
         failure: CloudFailure,
     ) {
-        if failure.is_item_deleted() {
+        if failure.code.as_deref() == Some("inline_cipher_too_large") {
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
+            self.transfer_state_tracker
+                .emit_notice(CloudSyncNotice::ContentTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: paste_data.size,
+                    max_bytes: MAX_INLINE_CIPHER_BYTES as i64,
+                });
+            self.mark_terminal_failure(entry, "edited_inline_item_exceeds_64kib_limit")
+                .await;
+        } else if failure.is_item_deleted() {
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             self.record_remote_tombstone_and_complete(entry).await;
         } else if failure.is_quota_exceeded() {
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             self.transfer_state_tracker
                 .emit_notice(CloudSyncNotice::QuotaExceeded {
                     paste_uuid: entry.paste_uuid.clone(),
@@ -2298,6 +2605,8 @@ impl CloudOutbox {
     ) {
         let next_attempt = entry.attempt_count + 1;
         if next_attempt >= self.config.max_retry_attempts {
+            self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+                .await;
             self.mark_terminal_failure(
                 entry,
                 &format!("{error_code} (exhausted {next_attempt} attempts)"),
@@ -2345,6 +2654,8 @@ impl CloudOutbox {
     }
 
     async fn mark_terminal_failure(&self, entry: &CloudOutboxEntry, error_code: &str) {
+        self.cleanup_upload_checkpoint(&entry.account_id, &entry.paste_uuid)
+            .await;
         let now = (self.clock_ms)();
         warn!(
             paste_uuid = %entry.paste_uuid,
@@ -2391,6 +2702,27 @@ fn entitled_account_id(snapshot: &crate::account::CloudSessionSnapshot) -> Optio
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedStagedBlob {
+    descriptor: CloudBlobDescriptor,
+    declaration: CloudBlobDeclaration,
+    local_source_path: PathBuf,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedPreparedUpload {
+    outbox_id: i64,
+    local_paste_id: i64,
+    paste_hash: String,
+    content_revision: u64,
+    target_scope: CloudTargetScope,
+    kind: CloudItemKind,
+    key_id: String,
+    inline_cipher_base64: String,
+    blobs: Vec<PersistedStagedBlob>,
+    temp_paths_to_clean: Vec<PathBuf>,
+}
+
 struct StagedBlob {
     descriptor: CloudBlobDescriptor,
     declaration: CloudBlobDeclaration,
@@ -2414,18 +2746,14 @@ enum PrepareUploadOutcome {
     },
 }
 
-struct UploadTempGuard {
+struct UploadProgressGuard {
     paste_uuid: String,
-    paths: Vec<PathBuf>,
     tracker: Arc<CloudTransferStateTracker>,
 }
 
-impl Drop for UploadTempGuard {
+impl Drop for UploadProgressGuard {
     fn drop(&mut self) {
         self.tracker.finish_transfer(&self.paste_uuid);
-        for path in &self.paths {
-            let _ = fs::remove_file(path);
-        }
     }
 }
 
