@@ -396,11 +396,37 @@ fn approval_matches_same_version(
     }
 }
 
+/// Returns `true` when the persisted `PluginStateEntity.source` is allowed to authorize a
+/// same-version plugin discovered from `candidate_source`.
+///
+/// - A `UserInstalled` copy must never silently inherit an approval granted to `AppBundled`
+///   (e.g. when switching to an unbundled build or preferring user plugins). Explicit installer
+///   upgrades from `AppBundled` -> `UserInstalled` persist `SOURCE_OFFICIAL`, which satisfies
+///   this check.
+/// - An `AppBundled` copy may match an approval granted to `AppBundled` or `SOURCE_OFFICIAL`,
+///   but never an arbitrary hand-installed `SOURCE_LOCAL` plugin.
+fn same_version_source_compatible(persisted_source: &str, candidate_source: PluginSource) -> bool {
+    match candidate_source {
+        PluginSource::UserInstalled => persisted_source != PluginState::SOURCE_APP_BUNDLED,
+        PluginSource::AppBundled => matches!(
+            persisted_source,
+            PluginState::SOURCE_APP_BUNDLED | PluginState::SOURCE_OFFICIAL
+        ),
+    }
+}
+
 fn can_auto_inherit_app_bundled_approval(
+    persisted_source: &str,
     approval: Option<&PluginApprovalRecord>,
     previous_version: &str,
     manifest: &PluginManifest,
 ) -> bool {
+    if !matches!(
+        persisted_source,
+        PluginState::SOURCE_APP_BUNDLED | PluginState::SOURCE_OFFICIAL
+    ) {
+        return false;
+    }
     let Some(record) = approval else {
         return false;
     };
@@ -974,11 +1000,13 @@ fn scan_plugins(
                 if !state.enabled {
                     false
                 } else if state.version == manifest.version {
-                    approval_matches_same_version(approvals.get(&manifest.id), &manifest)
+                    same_version_source_compatible(&state.source, source)
+                        && approval_matches_same_version(approvals.get(&manifest.id), &manifest)
                 } else if source == PluginSource::AppBundled
                     && problem.is_none()
                     && is_newer_plugin_version(&manifest.version, &state.version)
                     && can_auto_inherit_app_bundled_approval(
+                        &state.source,
                         approvals.get(&manifest.id),
                         &state.version,
                         &manifest,
@@ -2043,5 +2071,102 @@ mod tests {
             scanned[0].problem,
             Some(PluginProblem::InvalidManifest(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn user_copy_cannot_silently_inherit_app_bundled_approval_at_same_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_plugins_dir = dir.path().join("plugins");
+        let bundled_dir = dir.path().join("bundled");
+
+        // Bundled v0.1.0 is enabled by the user.
+        write_service_plugin(
+            &bundled_dir,
+            "com.crosspaste.mouse",
+            "com.crosspaste.mouse",
+            "0.1.0",
+            &["devices.read"],
+            &[],
+            &["/bin/sh", "official.sh"],
+        );
+        // Same-version user-writable copy declares identical permissions but a different command.
+        write_service_plugin(
+            &user_plugins_dir,
+            "com.crosspaste.mouse",
+            "com.crosspaste.mouse",
+            "0.1.0",
+            &["devices.read"],
+            &[],
+            &["/bin/sh", "tampered.sh"],
+        );
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+
+        let bundled_repo = PluginRepository::with_requirement_checker(
+            desktop_mac_env(),
+            dao.clone(),
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        )
+        .with_app_bundled_plugins_dir(Some(bundled_dir.clone()));
+
+        let initial = bundled_repo.reload().await;
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].is_app_bundled());
+        let approval = PluginEnableApproval::from_manifest(initial[0].manifest.as_ref().unwrap());
+        bundled_repo
+            .set_enabled(&initial[0].directory, true, Some(&approval))
+            .await;
+        assert!(bundled_repo.reload().await[0].enabled);
+
+        // Switching to an unbundled build (or preferring user plugins) must fail closed rather
+        // than letting the user-writable copy inherit the `app_bundled` approval.
+        let unbundled_repo = PluginRepository::with_requirement_checker(
+            desktop_mac_env(),
+            dao.clone(),
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        );
+        let fallback = unbundled_repo.reload().await;
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback[0].is_user_installed());
+        assert!(
+            !fallback[0].enabled,
+            "user-writable copy must not silently inherit app_bundled approval"
+        );
+        assert!(!fallback[0].is_runnable());
+
+        let prefer_user_repo = PluginRepository::with_requirement_checker(
+            desktop_mac_env(),
+            dao.clone(),
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        )
+        .with_app_bundled_plugins_dir(Some(bundled_dir))
+        .with_prefer_user_plugins(true);
+        let preferred = prefer_user_repo.reload().await;
+        assert_eq!(preferred.len(), 1);
+        assert!(preferred[0].is_user_installed());
+        assert!(!preferred[0].enabled);
+
+        // Explicit official-installer handoff updates persisted source to `official`, which is
+        // authorized for the installed user copy.
+        unbundled_repo
+            .persist_official_state(
+                "com.crosspaste.mouse",
+                "0.1.0",
+                true,
+                Some(&approval),
+                Some(""),
+            )
+            .await
+            .unwrap();
+        let after_explicit_handoff = unbundled_repo.reload().await;
+        assert_eq!(after_explicit_handoff.len(), 1);
+        assert!(after_explicit_handoff[0].is_user_installed());
+        assert!(after_explicit_handoff[0].enabled);
     }
 }

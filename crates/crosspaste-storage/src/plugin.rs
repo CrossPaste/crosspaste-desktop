@@ -146,7 +146,10 @@ ON CONFLICT(id) DO UPDATE SET version = excluded.version, enabled = excluded.ena
         tx.execute(
             "INSERT INTO PluginStateEntity(id, version, enabled, source, installedAt)
 VALUES (?, ?, ?, ?, ?)
-ON CONFLICT(id) DO UPDATE SET version = excluded.version, enabled = excluded.enabled",
+ON CONFLICT(id) DO UPDATE SET
+    version = excluded.version,
+    enabled = excluded.enabled,
+    source = excluded.source",
             params![
                 state.id,
                 state.version,
@@ -261,5 +264,25 @@ mod tests {
         dao.upsert_with_approval(&state("1.0.0", false, PluginState::SOURCE_LOCAL, 2), None)
             .unwrap();
         assert!(dao.get_all_approvals().unwrap().is_empty());
+
+        // Switching plugin origin (e.g. local -> app_bundled -> official) must update `source`
+        // so authorization remains bound to the actual approved plugin origin.
+        dao.upsert_with_approval(
+            &state("1.0.0", true, PluginState::SOURCE_APP_BUNDLED, 3),
+            Some(&PluginApprovalRecord {
+                id: "com.example.p".into(),
+                version: "1.0.0".into(),
+                runtime: "service".into(),
+                capabilities: vec!["devices.read".into()],
+                hosts: Some(Vec::new()),
+                paste_types: Some(Vec::new()),
+                output: Some(String::new()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            dao.get_all().unwrap()[0].source,
+            PluginState::SOURCE_APP_BUNDLED
+        );
     }
 }

@@ -232,7 +232,14 @@ impl OfficialPluginsService {
         let mut cancel_rx = self.host_cancel_tx.subscribe();
 
         let task = self.runtime.spawn(async move {
+            let mut prev_enabled: std::collections::HashMap<String, bool> = plugins_rx
+                .borrow()
+                .plugins
+                .iter()
+                .filter_map(|p| p.id.as_ref().map(|id| (id.clone(), p.enabled)))
+                .collect();
             loop {
+                let mut clear_failed_ids: Vec<String> = Vec::new();
                 tokio::select! {
                     biased;
                     _ = wait_cancelled(&mut cancel_rx) => break,
@@ -246,7 +253,17 @@ impl OfficialPluginsService {
                         if res.is_err() {
                             break;
                         }
-                        let _ = plugins_rx.borrow_and_update();
+                        let snap = plugins_rx.borrow_and_update().clone();
+                        let mut next_enabled = std::collections::HashMap::with_capacity(snap.plugins.len());
+                        for plugin in &snap.plugins {
+                            if let Some(id) = &plugin.id {
+                                if prev_enabled.get(id).copied() != Some(plugin.enabled) {
+                                    clear_failed_ids.push(id.clone());
+                                }
+                                next_enabled.insert(id.clone(), plugin.enabled);
+                            }
+                        }
+                        prev_enabled = next_enabled;
                     }
                     res = promo_rx.changed() => {
                         if res.is_err() {
@@ -265,6 +282,9 @@ impl OfficialPluginsService {
                 let Some(svc) = weak.upgrade() else {
                     break;
                 };
+                for id in clear_failed_ids {
+                    svc.manager.clear_failed_operation(&id);
+                }
                 svc.recompute_and_publish();
             }
         });
@@ -729,9 +749,19 @@ fn build_official_plugin_item(
         crate::layout_metrics::CROSSPASTE_HOME_URL.to_owned()
     };
 
-    let phase = operation
+    let is_bundled_disabled_compatible =
+        is_app_bundled && local_plugin.is_some_and(|p| p.toggleable && !p.enabled);
+    let raw_phase = operation
         .map(|o| OfficialPluginInstallPhase::from(o.phase))
         .unwrap_or(OfficialPluginInstallPhase::Idle);
+    // When a compatible app-bundled plugin is currently disabled, a stale failed remote update
+    // must not hijack zero-download local activation with a download `Retry` CTA.
+    let phase = if raw_phase == OfficialPluginInstallPhase::Failed && is_bundled_disabled_compatible
+    {
+        OfficialPluginInstallPhase::Idle
+    } else {
+        raw_phase
+    };
     let downloaded_bytes = operation.map_or(0, |o| o.downloaded_bytes);
     let total_bytes = operation.map_or(0, |o| o.total_bytes);
 
@@ -834,17 +864,7 @@ fn build_official_plugin_item(
         }
         OfficialPluginInstallPhase::Idle => {
             if let Some(local) = local_plugin {
-                if !local.toggleable {
-                    (
-                        OfficialPluginAction::Incompatible,
-                        localization.translate("plugin_official_incompatible", &[]),
-                        Some(local.status_text.clone()),
-                        None,
-                        None,
-                        None,
-                        false,
-                    )
-                } else if is_app_bundled && !local.enabled {
+                if is_bundled_disabled_compatible {
                     let cta = if is_crossmouse {
                         if is_owned_crossmouse {
                             localization.translate("crossmouse_owned_enable_cta", &[])
@@ -887,6 +907,16 @@ fn build_official_plugin_item(
                         OfficialPluginAction::Update,
                         label,
                         Some(status),
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
+                } else if !local.toggleable {
+                    (
+                        OfficialPluginAction::Incompatible,
+                        localization.translate("plugin_official_incompatible", &[]),
+                        Some(local.status_text.clone()),
                         None,
                         None,
                         None,
@@ -1420,5 +1450,52 @@ mod tests {
         // 11. Store-managed mode without bundled CrossMouse disables remote install button.
         let s11 = build_snapshot(11, &mgr, &empty_local, &promo_trial, &i18n);
         assert_eq!(s11.plugins[0].action, OfficialPluginAction::Incompatible);
+
+        // 12. Incompatible local install (non-toggleable) with a compatible newer remote version
+        //     must still surface `Update` on direct builds so users can recover.
+        mgr.store_managed = false;
+        let mut incompatible_local = sample_local(false, false, "0.1.0");
+        incompatible_local.toggleable = false;
+        incompatible_local.has_error_status = true;
+        incompatible_local.status_text = "Not available for arm64 processors".to_owned();
+        let incompatible_list = PluginListSnapshot {
+            revision: 7,
+            plugins_directory: "/tmp/plugins".to_owned(),
+            plugins: vec![incompatible_local.clone()],
+        };
+        let s12 = build_snapshot(12, &mgr, &incompatible_list, &promo_trial, &i18n);
+        assert_eq!(s12.plugins[0].action, OfficialPluginAction::Update);
+        assert!(s12.plugins[0].has_update);
+
+        // Same for an incompatible app-bundled copy in direct builds (cannot uninstall, must update).
+        let mut incompatible_bundled = incompatible_local;
+        incompatible_bundled.is_app_bundled = true;
+        let incompatible_bundled_list = PluginListSnapshot {
+            revision: 8,
+            plugins_directory: "/tmp/plugins".to_owned(),
+            plugins: vec![incompatible_bundled],
+        };
+        let s13 = build_snapshot(13, &mgr, &incompatible_bundled_list, &promo_trial, &i18n);
+        assert_eq!(s13.plugins[0].action, OfficialPluginAction::Update);
+        assert!(!s13.plugins[0].can_uninstall);
+
+        // 14. Compatible disabled app-bundled plugin with a stale `Failed` remote update operation
+        //     still offers zero-download `Enable` (`Idle`) instead of hijacking activation with `Retry`.
+        mgr.operations.insert(
+            OFFICIAL_CROSSMOUSE_PLUGIN_ID.to_owned(),
+            OfficialPluginOperationState {
+                phase: crosspaste_app::plugin_installer::OfficialPluginInstallPhase::Failed,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                error: Some(PluginInstallError::Network("timeout".to_owned())),
+            },
+        );
+        let s14 = build_snapshot(14, &mgr, &bundled_local, &promo_bundled_trial, &i18n);
+        assert_eq!(s14.plugins[0].action, OfficialPluginAction::Enable);
+        assert_eq!(
+            s14.plugins[0].install_phase,
+            OfficialPluginInstallPhase::Idle
+        );
+        assert!(s14.plugins[0].error_message.is_none());
     }
 }

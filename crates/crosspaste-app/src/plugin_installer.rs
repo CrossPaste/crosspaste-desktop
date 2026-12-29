@@ -608,6 +608,53 @@ impl OfficialPluginManager {
         }
     }
 
+    /// Clears a stale `Failed` install/update operation for `plugin_id` (for example after the
+    /// user toggles an app-bundled plugin locally) without disturbing active in-progress work.
+    pub fn clear_failed_operation(&self, plugin_id: &str) {
+        let has_failed = self
+            .state_tx
+            .borrow()
+            .operations
+            .get(plugin_id)
+            .is_some_and(|op| op.phase == OfficialPluginInstallPhase::Failed);
+        if !has_failed {
+            return;
+        }
+        self.mutate_state(|s| {
+            if s.operations
+                .get(plugin_id)
+                .is_some_and(|op| op.phase == OfficialPluginInstallPhase::Failed)
+            {
+                s.operations.remove(plugin_id);
+            }
+        });
+    }
+
+    async fn should_defer_remote_catalog_for_disabled_bundled_crossmouse(&self) -> bool {
+        // Explicit multi-plugin catalog URLs may describe plugins other than CrossMouse; only
+        // defer automatic/reload fetches when targeting CrossMouse's release manifest.
+        if self
+            .catalog_url
+            .trim_end_matches('/')
+            .ends_with("/catalog.json")
+        {
+            return false;
+        }
+        let mut plugins = self.repository.current_plugins();
+        if plugins.is_empty() && self.repository.app_bundled_plugins_directory().is_some() {
+            plugins = self.repository.reload().await;
+        }
+        plugins.iter().any(|plugin| {
+            plugin.is_app_bundled()
+                && !plugin.enabled
+                && plugin.problem.is_none()
+                && plugin
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|m| m.id == OFFICIAL_CROSSMOUSE_PLUGIN_ID)
+        })
+    }
+
     /// Fetches and validates the official plugin catalog / `release-manifest.json`.
     /// When `force` is `false`, returns the cached snapshot if refreshed within the last 15 min.
     pub async fn refresh_catalog(
@@ -615,6 +662,12 @@ impl OfficialPluginManager {
         force: bool,
     ) -> Result<OfficialPluginManagerSnapshot, PluginInstallError> {
         if !self.packaging_channel.allows_remote_plugin_downloads() {
+            return Ok(self.current_snapshot());
+        }
+        if self
+            .should_defer_remote_catalog_for_disabled_bundled_crossmouse()
+            .await
+        {
             return Ok(self.current_snapshot());
         }
         let now = now_epoch_millis();
@@ -1864,5 +1917,122 @@ mod tests {
             ))
         );
         assert!(mouse_dir.join("manifest.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn direct_build_skips_remote_catalog_while_compatible_bundled_crossmouse_is_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled_dir = tmp.path().join("bundled");
+        let mouse_dir = bundled_dir.join("com.crosspaste.mouse");
+        fs::create_dir_all(&mouse_dir).unwrap();
+        fs::write(
+            mouse_dir.join("manifest.json"),
+            r#"{
+                "id": "com.crosspaste.mouse",
+                "version": "0.1.0",
+                "minAppVersion": "3.0.1",
+                "name": { "en": "CrossMouse" },
+                "runtime": "service",
+                "capabilities": ["devices.read"],
+                "platforms": { "macos": { "command": ["./crossmouse"] } }
+            }"#,
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let dao = Arc::new(PluginStateDao::new(db));
+        let paths = Arc::new(UserDataPathProvider::new(tmp.path().to_path_buf()));
+        let env = PluginEnvironment::desktop_default(
+            Platform {
+                name: Platform::MACOS.to_owned(),
+                arch: "arm64".to_owned(),
+                bit_mode: 64,
+                version: "14".to_owned(),
+            },
+            "3.0.1",
+        );
+        let repo = Arc::new(
+            PluginRepository::with_requirement_checker(
+                env,
+                dao,
+                paths.clone(),
+                Arc::new(|_| Vec::new()),
+            )
+            .with_app_bundled_plugins_dir(Some(bundled_dir)),
+        );
+        let supervisor = Arc::new(ServicePluginSupervisor::new(
+            repo.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            paths,
+        ));
+
+        struct CountingTransport(AtomicUsize);
+        impl OfficialPluginTransport for CountingTransport {
+            fn fetch_bytes<'a>(
+                &'a self,
+                _url: &'a str,
+                _max_bytes: usize,
+                _cancel_rx: &'a mut watch::Receiver<bool>,
+            ) -> BoxFuture<'a, Result<Vec<u8>, PluginInstallError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(PluginInstallError::Network("simulated offline".into())) })
+            }
+
+            fn download_to_file<'a>(
+                &'a self,
+                _url: &'a str,
+                _dest_path: &'a Path,
+                _expected_size: u64,
+                _max_bytes: u64,
+                _cancel_rx: &'a mut watch::Receiver<bool>,
+                _on_progress: ProgressCallback<'a>,
+            ) -> BoxFuture<'a, Result<(String, u64), PluginInstallError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(PluginInstallError::Network("simulated offline".into())) })
+            }
+        }
+
+        let transport = Arc::new(CountingTransport(AtomicUsize::new(0)));
+        let manager = OfficialPluginManager::with_transport(
+            "https://oss.crosspaste.com/plugins/com.crosspaste.mouse/latest/release-manifest.json",
+            transport.clone(),
+            repo.clone(),
+            supervisor,
+            PluginArchiveLimits::default(),
+        );
+
+        // Before explicit enablement, both automatic and forced catalog refreshes stay offline.
+        manager.refresh_catalog(false).await.unwrap();
+        manager.refresh_catalog(true).await.unwrap();
+        assert_eq!(transport.0.load(Ordering::SeqCst), 0);
+
+        // Once enabled, update checks resume normally.
+        let plugins = repo.reload().await;
+        let approval = crosspaste_plugin::PluginEnableApproval::from_manifest(
+            plugins[0].manifest.as_ref().unwrap(),
+        );
+        repo.set_enabled(&mouse_dir, true, Some(&approval)).await;
+        let _ = manager.refresh_catalog(false).await;
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+
+        // An incompatible bundled copy (e.g. requires newer app) still allows remote update lookup
+        // even while disabled so the user can recover via update.
+        repo.set_enabled(&mouse_dir, false, None).await;
+        fs::write(
+            mouse_dir.join("manifest.json"),
+            r#"{
+                "id": "com.crosspaste.mouse",
+                "version": "0.1.0",
+                "minAppVersion": "99.0.0",
+                "name": { "en": "CrossMouse" },
+                "runtime": "service",
+                "capabilities": ["devices.read"],
+                "platforms": { "macos": { "command": ["./crossmouse"] } }
+            }"#,
+        )
+        .unwrap();
+        repo.reload().await;
+        let _ = manager.refresh_catalog(false).await;
+        assert_eq!(transport.0.load(Ordering::SeqCst), 2);
     }
 }
