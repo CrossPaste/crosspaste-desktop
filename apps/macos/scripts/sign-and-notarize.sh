@@ -275,6 +275,74 @@ sign_sparkle_framework() {
     sign_item "${fw}"
 }
 
+sign_nested_helper_app() {
+    local helper_app="$1"
+    [[ -d "${helper_app}" ]] || return 0
+
+    echo "==> Signing nested helper bundle (inside-out): ${helper_app}"
+
+    # Remove any stale stapled notarization ticket from upstream helper releases before
+    # re-signing; the outer CrossPaste.app notarization submission covers all nested Mach-O
+    # binaries and bundles cleanly.
+    if [[ -f "${helper_app}/Contents/CodeResources" ]]; then
+        rm -f "${helper_app}/Contents/CodeResources"
+    fi
+
+    # 1. Sign nested frameworks, XPC services, PlugIns, and inner helper apps deepest-first.
+    local nested_dirs=()
+    for sub in Frameworks PlugIns XPCServices Helpers; do
+        if [[ -d "${helper_app}/Contents/${sub}" ]]; then
+            while IFS= read -r nested; do
+                [[ -n "${nested}" ]] && nested_dirs+=("${nested}")
+            done < <(
+                find "${helper_app}/Contents/${sub}" -depth \
+                    \( -name "*.framework" -o -name "*.xpc" -o -name "*.appex" -o -name "*.app" \) \
+                    -type d 2>/dev/null
+            )
+        fi
+    done
+    local nested_bundle
+    for nested_bundle in "${nested_dirs[@]:-}"; do
+        [[ -n "${nested_bundle}" ]] && sign_item "${nested_bundle}"
+    done
+
+    # 2. Sign any embedded dynamic libraries inside the helper bundle.
+    while IFS= read -r dylib; do
+        [[ -n "${dylib}" ]] && sign_item "${dylib}"
+    done < <(find "${helper_app}/Contents" -type f \( -name "*.dylib" -o -name "*.so" \) 2>/dev/null)
+
+    # 3. Sign any auxiliary Mach-O executables inside Contents/MacOS other than CFBundleExecutable.
+    local main_exec=""
+    if [[ -f "${helper_app}/Contents/Info.plist" ]]; then
+        main_exec="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${helper_app}/Contents/Info.plist" 2>/dev/null || true)"
+    fi
+    if [[ -d "${helper_app}/Contents/MacOS" ]]; then
+        local bin_entry
+        for bin_entry in "${helper_app}/Contents/MacOS"/*; do
+            [[ -f "${bin_entry}" ]] || continue
+            if [[ -n "${main_exec}" && "$(basename "${bin_entry}")" == "${main_exec}" ]]; then
+                continue
+            fi
+            sign_item "${bin_entry}"
+        done
+    fi
+
+    # 4. Sign the nested helper .app bundle itself (sealing main executable + Info.plist + resources).
+    sign_item "${helper_app}"
+}
+
+sign_bundled_helpers() {
+    local app_bundle="$1"
+    local helpers_dir="${app_bundle}/Contents/Helpers"
+    [[ -d "${helpers_dir}" ]] || return 0
+
+    local helper_app
+    for helper_app in "${helpers_dir}"/*.app; do
+        [[ -d "${helper_app}" ]] || continue
+        sign_nested_helper_app "${helper_app}"
+    done
+}
+
 sign_app_bundle() {
     local app_bundle="$1"
     local cli_bin="${app_bundle}/Contents/Resources/bin/crosspaste-cli"
@@ -284,6 +352,7 @@ sign_app_bundle() {
     xattr -cr "${app_bundle}"
 
     sign_sparkle_framework "${app_bundle}"
+    sign_bundled_helpers "${app_bundle}"
 
     if [[ -f "${cli_bin}" ]]; then
         sign_item "${cli_bin}"
@@ -367,6 +436,13 @@ if [[ "${TARGET_KIND}" == "app" ]]; then
 
     echo "==> Verifying code signature on ${TARGET_PATH}..."
     codesign --verify --deep --strict --verbose=2 "${TARGET_PATH}"
+    if [[ -d "${TARGET_PATH}/Contents/Helpers" ]]; then
+        for helper_app in "${TARGET_PATH}/Contents/Helpers"/*.app; do
+            [[ -d "${helper_app}" ]] || continue
+            echo "==> Verifying nested helper code signature: ${helper_app}..."
+            codesign --verify --deep --strict --verbose=2 "${helper_app}"
+        done
+    fi
 
     if [[ "${NOTARIZE}" -eq 1 ]]; then
         TMP_DIR="$(mktemp -d)"
@@ -382,6 +458,14 @@ if [[ "${TARGET_KIND}" == "app" ]]; then
 
         echo "==> Running Gatekeeper assessment on ${TARGET_PATH}..."
         spctl --assess --type execute --verbose=2 "${TARGET_PATH}"
+        if [[ -d "${TARGET_PATH}/Contents/Helpers" ]]; then
+            for helper_app in "${TARGET_PATH}/Contents/Helpers"/*.app; do
+                [[ -d "${helper_app}" ]] || continue
+                echo "==> Running Gatekeeper assessment on nested helper ${helper_app}..."
+                codesign --verify --deep --strict --verbose=2 "${helper_app}"
+                spctl --assess --type execute --verbose=2 "${helper_app}"
+            done
+        fi
     fi
 elif [[ "${TARGET_KIND}" == "dmg" ]]; then
     if [[ "${SIGN_IDENTITY}" == "-" ]]; then

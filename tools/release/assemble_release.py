@@ -68,6 +68,7 @@ IGNORED_PLATFORM_FILES = (
     "metadata.properties",
     "desktop.json",
     "NetSparkle_Ed25519.pub",
+    "bundled-plugins.json",
 )
 
 
@@ -393,12 +394,23 @@ WINDOWS_PORTABLE_ZIP_FORBIDDEN_LOWER = frozenset(
         "crosspaste.exe",
         "bin/bin/crosspaste-cli.exe",
         "netsparkle_ed25519.pub",
+        "packaging-channel.txt",
+        "bin/packaging-channel.txt",
     }
+)
+WINDOWS_PORTABLE_ZIP_BUNDLED_CROSSMOUSE_FILES = (
+    "bin/plugins/com.crosspaste.mouse/manifest.json",
+    "bin/plugins/com.crosspaste.mouse/crossmouse.exe",
+    "bin/plugins/com.crosspaste.mouse/crossmouse_ffi.dll",
+    "bin/LICENSE-CrossMouse.txt",
 )
 
 
 def verify_windows_portable_zip(
-    zip_path: Path, *, require_sparkle_key: bool = False
+    zip_path: Path,
+    *,
+    require_sparkle_key: bool = False,
+    expect_bundled_crossmouse: bool | None = None,
 ) -> None:
     """Validate Windows portable ZIP layout against Kotlin WindowsZipUpdater and native self-update contracts."""
     if not zip_path.is_file():
@@ -478,6 +490,22 @@ def verify_windows_portable_zip(
             f"{zip_path.name}: missing bin/NetSparkle_Ed25519.pub required for signed Windows portable ZIP self-update."
         )
 
+    has_any_cm = ("bin/license-crossmouse.txt" in files_lower) or any(
+        f.startswith("bin/plugins/com.crosspaste.mouse/") for f in files_lower
+    )
+    if expect_bundled_crossmouse is False and has_any_cm:
+        raise ValueError(
+            f"{zip_path.name}: pure AGPL release must not contain bundled CrossMouse entries."
+        )
+    if expect_bundled_crossmouse is True or has_any_cm:
+        missing_cm = [
+            req for req in WINDOWS_PORTABLE_ZIP_BUNDLED_CROSSMOUSE_FILES if req not in files
+        ]
+        if missing_cm:
+            raise ValueError(
+                f"{zip_path.name}: incomplete bundled CrossMouse payload (missing {', '.join(missing_cm)})."
+            )
+
 
 def verify_windows_portable_zips_in_release(
     release_dir: Path,
@@ -485,6 +513,7 @@ def verify_windows_portable_zips_in_release(
     version: str,
     revision: int,
     require_sparkle_key: bool = False,
+    expect_bundled_crossmouse: bool | None = None,
 ) -> None:
     """Ensure release_dir contains the Kotlin-compatible x64 portable ZIP and valid Windows ZIPs."""
     expected_amd64 = f"crosspaste-{version}-{revision}-windows-amd64.zip"
@@ -515,7 +544,101 @@ def verify_windows_portable_zips_in_release(
         )
 
     for zpath in windows_zips:
-        verify_windows_portable_zip(zpath, require_sparkle_key=require_sparkle_key)
+        verify_windows_portable_zip(
+            zpath,
+            require_sparkle_key=require_sparkle_key,
+            expect_bundled_crossmouse=expect_bundled_crossmouse,
+        )
+
+
+def _load_and_merge_platform_bundled_plugins(
+    platform_dirs: dict[str, Path],
+) -> list[dict[str, object]]:
+    """Load optional `bundled-plugins.json` sidecars and enforce cross-platform consistency."""
+    per_platform: dict[str, list[dict[str, object]] | None] = {}
+    for platform, pdir in sorted(platform_dirs.items()):
+        sidecar = pdir / "bundled-plugins.json"
+        if not sidecar.is_file():
+            per_platform[platform] = None
+            continue
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
+        if doc.get("schema_version") != 1 or not isinstance(doc.get("plugins"), list) or not doc["plugins"]:
+            raise ValueError(f"{platform} bundled-plugins.json has invalid schema or empty plugins list.")
+        per_platform[platform] = doc["plugins"]
+
+    bundled_platforms = [p for p, plugins in per_platform.items() if plugins is not None]
+    pure_platforms = [p for p, plugins in per_platform.items() if plugins is None]
+    if bundled_platforms and pure_platforms:
+        raise ValueError(
+            f"Inconsistent bundled plugin state across platforms: bundled={bundled_platforms}, "
+            f"pure_agpl={pure_platforms}. All platforms in one unified release must either bundle "
+            "the same CrossMouse version or all be pure AGPL-3.0."
+        )
+    if not bundled_platforms:
+        return []
+
+    merged: dict[str, dict[str, object]] = {}
+    reference_versions: dict[str, tuple[str, str]] | None = None
+    for platform in bundled_platforms:
+        plugins = per_platform[platform]
+        assert plugins is not None
+        plat_versions: dict[str, tuple[str, str]] = {}
+        for entry in plugins:
+            if not isinstance(entry, dict):
+                raise ValueError(f"{platform} bundled-plugins.json contains non-object plugin entry.")
+            pid = str(entry.get("id") or "").strip()
+            ver = str(entry.get("version") or "").strip()
+            lic = str(entry.get("license") or "").strip()
+            if not pid or not ver or not lic:
+                raise ValueError(
+                    f"{platform} bundled-plugins.json plugin entry missing id/version/license: {entry!r}"
+                )
+            plat_versions[pid] = (ver, lic)
+            if pid not in merged:
+                cloned = dict(entry)
+                cloned["artifacts"] = list(entry.get("artifacts") or [])
+                merged[pid] = cloned
+            else:
+                existing_arts = merged[pid]["artifacts"]
+                assert isinstance(existing_arts, list)
+                seen = {
+                    (a.get("os"), tuple(a.get("arch") or ()), a.get("filename"), a.get("sha256"))
+                    for a in existing_arts
+                }
+                for art in entry.get("artifacts") or []:
+                    key = (
+                        art.get("os"),
+                        tuple(art.get("arch") or ()),
+                        art.get("filename"),
+                        art.get("sha256"),
+                    )
+                    if key not in seen:
+                        existing_arts.append(art)
+                        seen.add(key)
+
+        if reference_versions is None:
+            reference_versions = plat_versions
+        elif plat_versions != reference_versions:
+            raise ValueError(
+                f"Inconsistent bundled plugin versions across platforms: "
+                f"{platform} has {plat_versions}, expected {reference_versions}."
+            )
+
+    result: list[dict[str, object]] = []
+    for pid in sorted(merged.keys()):
+        item = merged[pid]
+        arts = item.get("artifacts")
+        if isinstance(arts, list):
+            item["artifacts"] = sorted(
+                arts,
+                key=lambda a: (
+                    str(a.get("os") or ""),
+                    tuple(a.get("arch") or ()),
+                    str(a.get("filename") or ""),
+                ),
+            )
+        result.append(item)
+    return result
 
 
 def _collect_tree_hashes(root_dir: Path) -> dict[str, dict[str, int | str]]:
@@ -676,8 +799,11 @@ def cmd_stage(args: argparse.Namespace) -> int:
                 "Production staging requires signed Linux APT (site/debian) and DNF (site/rpm) repositories."
             )
 
+    bundled_plugins = _load_and_merge_platform_bundled_plugins(platform_dirs)
+    expect_bundled_cm = any(p.get("id") == "com.crosspaste.mouse" for p in bundled_plugins)
+
     # Verify Windows portable ZIP naming, internal `bin/CrossPaste.exe` + `app/bin/crosspaste-cli.exe`
-    # layout, and embedded Ed25519 key when signed portable self-update is enabled.
+    # layout, bundled CrossMouse consistency, and embedded Ed25519 key when signed portable self-update is enabled.
     if "windows" in platform_dirs:
         require_portable_key = (
             paths.channel == "production"
@@ -688,6 +814,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
             version=version,
             revision=revision,
             require_sparkle_key=require_portable_key,
+            expect_bundled_crossmouse=expect_bundled_cm,
         )
 
     # Verify every staged appcast references valid files in `release/` and matches the target channel prefix.
@@ -737,6 +864,8 @@ def cmd_stage(args: argparse.Namespace) -> int:
         "meta": _collect_tree_hashes(meta_dir),
         "release": _collect_tree_hashes(release_dir),
     }
+    if bundled_plugins:
+        manifest["bundled_plugins"] = bundled_plugins
     (meta_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -850,11 +979,17 @@ def cmd_verify_staging(args: argparse.Namespace) -> int:
                 manifest.get("channel") == "production"
                 or (meta_dir / "appcast-windows-portable.xml").is_file()
             )
+            manifest_bundled = manifest.get("bundled_plugins") or []
+            expect_cm = any(
+                isinstance(p, dict) and p.get("id") == "com.crosspaste.mouse"
+                for p in manifest_bundled
+            )
             verify_windows_portable_zips_in_release(
                 release_dir,
                 version=version,
                 revision=revision,
                 require_sparkle_key=require_portable_key,
+                expect_bundled_crossmouse=expect_cm,
             )
 
         expected_base = (
@@ -1135,8 +1270,9 @@ def render_github_release_notes(
     channel: str,
     prerelease: bool,
     manifest_path: Path | None = None,
+    bundled_crossmouse_version: str | None = None,
 ) -> str:
-    """Render GitHub Release notes from CHANGELOG.md plus preview/verification metadata."""
+    """Render GitHub Release notes from CHANGELOG.md plus preview, licensing, and verification metadata."""
     if not changelog_path.is_file():
         raise FileNotFoundError(f"Changelog file not found: {changelog_path}")
     parse_full_version(full_version)
@@ -1156,18 +1292,42 @@ def render_github_release_notes(
 
     sections.append(body)
 
+    manifest_data: dict[str, object] | None = None
+    if manifest_path is not None:
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Staged manifest.json not found: {manifest_path}")
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    bundled_plugins: list[dict[str, object]] = []
+    if isinstance(manifest_data, dict) and isinstance(manifest_data.get("bundled_plugins"), list):
+        bundled_plugins = [p for p in manifest_data["bundled_plugins"] if isinstance(p, dict)]
+
+    cm_entry = next((p for p in bundled_plugins if p.get("id") == "com.crosspaste.mouse"), None)
+    cm_version = (
+        str(cm_entry.get("version") or "").strip()
+        if cm_entry is not None
+        else (bundled_crossmouse_version or "").strip()
+    )
+    if cm_version:
+        license_lines = [
+            "## Licensing & Bundled Plugins (AGPL-3.0 Section 5 Mere Aggregation)",
+            "",
+            "- **CrossPaste Desktop**: Free software licensed under **GNU AGPL-3.0-only** (`LICENSE`), built from the public `CrossPaste/crosspaste-desktop` source repository.",
+            f"- **Bundled CrossMouse (`com.crosspaste.mouse` v`{cm_version}`)**: These official prebuilt packages (identical verified binaries mirrored from OSS to GitHub Releases) aggregate the independent proprietary commercial plugin **CrossMouse** (`LicenseRef-CrossMouse-Proprietary`, see `LICENSE-CrossMouse.txt` inside each package) strictly as **Mere Aggregation** under **GNU AGPL-3.0 Section 5**.",
+            "- **Process isolation & defaults**: CrossMouse runs exclusively as a separate OS process communicating over CrossPaste's public `/plugin/v1` and stdin/stdout NDJSON plugin protocol. It ships **disabled by default** (zero background startup, zero OS permission prompts, and zero CrossMouse network requests until explicitly enabled in **Extensions → Plugins**), and you may turn it off at any time.",
+            "- **Pure AGPL-3.0 builds**: Building CrossPaste Desktop from source omits CrossMouse by default and produces 100% pure AGPL-3.0 packages.",
+        ]
+        sections.append("\n".join(license_lines))
+
     verification_lines = [
         "## Verification",
         "",
         f"- Build version: `{full_version}` (`{channel}`)",
-        "- Integrity: verify downloaded packages against `checksum.txt` (SHA-256).",
+        "- Integrity: verify downloaded packages against `checksum.txt` (SHA-256); GitHub Release assets mirror the exact same verified artifacts published on OSS.",
     ]
-    if manifest_path is not None:
-        if not manifest_path.is_file():
-            raise FileNotFoundError(f"Staged manifest.json not found: {manifest_path}")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        platforms = ", ".join(manifest.get("platforms") or [])
-        release_files = manifest.get("release") or {}
+    if isinstance(manifest_data, dict):
+        platforms = ", ".join(manifest_data.get("platforms") or [])
+        release_files = manifest_data.get("release") or {}
         artifact_count = sum(1 for name in release_files if name != "checksum.txt")
         if platforms:
             verification_lines.append(
@@ -1249,6 +1409,7 @@ def cmd_render_release_notes(args: argparse.Namespace) -> int:
         channel=args.channel,
         prerelease=args.prerelease,
         manifest_path=Path(args.manifest) if args.manifest else None,
+        bundled_crossmouse_version=args.bundled_crossmouse_version or None,
     )
     if args.output:
         Path(args.output).write_text(rendered, encoding="utf-8")
@@ -1368,6 +1529,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_notes.add_argument("--channel", required=True, choices=CHANNELS)
     p_notes.add_argument("--prerelease", action="store_true")
     p_notes.add_argument("--manifest", help="Optional staged meta/manifest.json for platform/artifact summary.")
+    p_notes.add_argument(
+        "--bundled-crossmouse-version",
+        help="Optional explicit CrossMouse version for AGPL Section 5 disclosure when --manifest is omitted.",
+    )
     p_notes.add_argument("--output", help="Optional output markdown path (prints to stdout if omitted).")
     p_notes.set_defaults(func=cmd_render_release_notes)
 

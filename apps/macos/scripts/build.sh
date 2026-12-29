@@ -27,6 +27,11 @@ NOTARY_KEY_PATH="${AUTH_KEY_FILE_PATH:-${CROSSPASTE_NOTARY_KEY_PATH:-}}"
 NOTARY_KEY_ID="${KEY_ID:-${CROSSPASTE_NOTARY_KEY_ID:-}}"
 NOTARY_ISSUER_ID="${ISSUER_ID:-${CROSSPASTE_NOTARY_ISSUER_ID:-}}"
 NOTARY_PROFILE="${CROSSPASTE_NOTARY_PROFILE:-}"
+BUNDLED_CROSSMOUSE_DIR="${CROSSPASTE_BUNDLED_CROSSMOUSE_DIR:-}"
+BUNDLED_CROSSMOUSE_TAG="${CROSSPASTE_BUNDLED_CROSSMOUSE_TAG:-}"
+BUNDLED_CROSSMOUSE_MANIFEST_URL="${CROSSPASTE_BUNDLED_CROSSMOUSE_MANIFEST_URL:-}"
+BUNDLED_CROSSMOUSE_REPO="${CROSSPASTE_BUNDLED_CROSSMOUSE_REPO:-CrossPaste/crossmouse}"
+BUNDLED_CROSSMOUSE_METADATA_OUT=""
 
 usage() {
     cat >&2 <<EOF
@@ -54,6 +59,13 @@ Options:
   --notary-key-id <id>          App Store Connect API Key ID (env: KEY_ID).
   --notary-issuer-id <uuid>     App Store Connect API Issuer ID (env: ISSUER_ID).
   --notary-profile <name>       xcrun notarytool keychain profile name.
+  --bundled-crossmouse-dir <d>  Optional local CrossMouse release dir (default: omitted -> pure AGPL-3.0).
+  --bundled-crossmouse-tag <t>  Optional CrossMouse GitHub Release tag (e.g. v0.1.0).
+  --bundled-crossmouse-manifest-url <u>
+                                Optional HTTPS URL to CrossMouse release-manifest.json.
+  --bundled-crossmouse-repo <r> GitHub repo for --bundled-crossmouse-tag (default: CrossPaste/crossmouse).
+  --bundled-crossmouse-metadata-out <p>
+                                Optional output path for bundled-plugins metadata JSON.
   --strip / --no-strip          Strip non-global symbols from release binaries (default: strip on release).
   --dist-dir <dir>              Output directory for .zip/.dmg packages (default: apps/macos/dist).
   -h, --help                    Show this help.
@@ -166,6 +178,31 @@ while [[ $# -gt 0 ]]; do
             NOTARY_PROFILE="$2"
             shift 2
             ;;
+        --bundled-crossmouse-dir)
+            [[ $# -ge 2 ]] || usage
+            BUNDLED_CROSSMOUSE_DIR="$2"
+            shift 2
+            ;;
+        --bundled-crossmouse-tag)
+            [[ $# -ge 2 ]] || usage
+            BUNDLED_CROSSMOUSE_TAG="$2"
+            shift 2
+            ;;
+        --bundled-crossmouse-manifest-url)
+            [[ $# -ge 2 ]] || usage
+            BUNDLED_CROSSMOUSE_MANIFEST_URL="$2"
+            shift 2
+            ;;
+        --bundled-crossmouse-repo)
+            [[ $# -ge 2 ]] || usage
+            BUNDLED_CROSSMOUSE_REPO="$2"
+            shift 2
+            ;;
+        --bundled-crossmouse-metadata-out)
+            [[ $# -ge 2 ]] || usage
+            BUNDLED_CROSSMOUSE_METADATA_OUT="$2"
+            shift 2
+            ;;
         --strip)
             STRIP_BINARIES="yes"
             shift
@@ -271,6 +308,53 @@ if [[ "${ARCH}" == "native" ]]; then
     OUTPUT_ARCH="${HOST_ARCH}"
 else
     OUTPUT_ARCH="${ARCH}"
+fi
+
+CROSSMOUSE_SOURCE_COUNT=0
+[[ -n "${BUNDLED_CROSSMOUSE_DIR}" ]] && CROSSMOUSE_SOURCE_COUNT=$((CROSSMOUSE_SOURCE_COUNT + 1))
+[[ -n "${BUNDLED_CROSSMOUSE_TAG}" ]] && CROSSMOUSE_SOURCE_COUNT=$((CROSSMOUSE_SOURCE_COUNT + 1))
+[[ -n "${BUNDLED_CROSSMOUSE_MANIFEST_URL}" ]] && CROSSMOUSE_SOURCE_COUNT=$((CROSSMOUSE_SOURCE_COUNT + 1))
+if (( CROSSMOUSE_SOURCE_COUNT > 1 )); then
+    echo "error: specify at most one of --bundled-crossmouse-dir, --bundled-crossmouse-tag, or --bundled-crossmouse-manifest-url" >&2
+    exit 1
+fi
+
+TEMP_DIRS=()
+cleanup_build_temps() {
+    local d
+    for d in "${TEMP_DIRS[@]:-}"; do
+        [[ -n "${d}" && -d "${d}" ]] && rm -rf "${d}"
+    done
+}
+trap cleanup_build_temps EXIT
+
+# Fail-closed before compiling if optional CrossMouse injection is requested and invalid.
+CROSSMOUSE_STAGE=""
+if (( CROSSMOUSE_SOURCE_COUNT == 1 )); then
+    CROSSMOUSE_STAGE="$(mktemp -d)"
+    TEMP_DIRS+=("${CROSSMOUSE_STAGE}")
+    CM_ARGS=(
+        prepare
+        --platform macos
+        --arch "${OUTPUT_ARCH}"
+        --app-version "${APP_VERSION}"
+        --output-dir "${CROSSMOUSE_STAGE}"
+    )
+    if [[ -n "${BUNDLED_CROSSMOUSE_DIR}" ]]; then
+        CM_ARGS+=(--source-dir "${BUNDLED_CROSSMOUSE_DIR}")
+    elif [[ -n "${BUNDLED_CROSSMOUSE_TAG}" ]]; then
+        CM_ARGS+=(--release-tag "${BUNDLED_CROSSMOUSE_TAG}" --repo "${BUNDLED_CROSSMOUSE_REPO}")
+    else
+        CM_ARGS+=(--manifest-url "${BUNDLED_CROSSMOUSE_MANIFEST_URL}")
+    fi
+    if [[ "${NOTARIZE}" -eq 1 ]]; then
+        CM_ARGS+=(--require-signed --require-notarized)
+    fi
+    if [[ -n "${BUNDLED_CROSSMOUSE_METADATA_OUT}" ]]; then
+        CM_ARGS+=(--metadata-out "${BUNDLED_CROSSMOUSE_METADATA_OUT}")
+    fi
+    echo "==> Preparing verified bundled CrossMouse plugin (${OUTPUT_ARCH})..."
+    python3 "${REPO_ROOT}/tools/release/bundle_crossmouse.py" "${CM_ARGS[@]}"
 fi
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
@@ -413,6 +497,16 @@ build_app_icns \
     "${REPO_ROOT}/assets/icons/app/crosspaste_mac.png" \
     "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 
+if [[ -n "${CROSSMOUSE_STAGE}" ]]; then
+    echo "==> Injecting bundled CrossMouse plugin (Apple TN2206 layout)..."
+    mkdir -p "${APP_BUNDLE}/Contents/Helpers" "${APP_BUNDLE}/Contents/Resources/plugins/com.crosspaste.mouse"
+    ditto "${CROSSMOUSE_STAGE}/Helpers/CrossMouse.app" "${APP_BUNDLE}/Contents/Helpers/CrossMouse.app"
+    cp "${CROSSMOUSE_STAGE}/Resources/plugins/com.crosspaste.mouse/manifest.json" \
+        "${APP_BUNDLE}/Contents/Resources/plugins/com.crosspaste.mouse/manifest.json"
+    cp "${CROSSMOUSE_STAGE}/Resources/LICENSE-CrossMouse.txt" \
+        "${APP_BUNDLE}/Contents/Resources/LICENSE-CrossMouse.txt"
+fi
+
 SIGN_ARGS=()
 if [[ -n "${SIGN_IDENTITY}" ]]; then
     SIGN_ARGS+=(--identity "${SIGN_IDENTITY}")
@@ -470,7 +564,7 @@ if [[ "${FORMATS}" == "dmg" || "${FORMATS}" == "all" ]]; then
     DMG_PATH="${DIST_DIR}/CrossPaste-${APP_VERSION}-macos-${OUTPUT_ARCH}.dmg"
     rm -f "${DMG_PATH}"
     DMG_STAGE="$(mktemp -d)"
-    trap 'rm -rf "${DMG_STAGE}"' EXIT
+    TEMP_DIRS+=("${DMG_STAGE}")
     echo "==> Staging DMG contents for ${DMG_PATH}..."
     ditto "${APP_BUNDLE}" "${DMG_STAGE}/CrossPaste.app"
     ln -s /Applications "${DMG_STAGE}/Applications"

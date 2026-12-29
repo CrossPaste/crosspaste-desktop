@@ -70,6 +70,9 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 #endif
 LicenseFile={#MyRepoRoot}\LICENSE
+#ifdef MyBundledCrossMouse
+InfoBeforeFile={#MySourceDir}\LICENSE-CrossMouse.txt
+#endif
 SetupIconFile={#MyRepoRoot}\assets\icons\app\crosspaste.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
@@ -169,6 +172,12 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; never write HKCU autostart/PATH entries into the administrator account's profile.
 Name: "autostart"; Description: "{cm:AutoStartTask}"; GroupDescription: "{cm:AdditionalIcons}"; Check: not IsAdminInstallMode
 Name: "addtopath"; Description: "{cm:AddCliToPathTask}"; GroupDescription: "{cm:AdditionalIcons}"; Check: not IsAdminInstallMode
+
+[InstallDelete]
+; Clean read-only app-bundled CrossMouse binaries and license notice before overwrite upgrades so
+; removed DLLs or pure-AGPL switches never leave stale files behind. User data lives outside {app}.
+Type: filesandordirs; Name: "{app}\plugins\com.crosspaste.mouse"
+Type: files; Name: "{app}\LICENSE-CrossMouse.txt"
 
 [Files]
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb"

@@ -13,40 +13,79 @@ BUILD_APPIMAGE=0
 SKIP_BUILD=0
 EXPLICIT_FORMAT=0
 STRIP_MODE="auto"
+BUNDLED_CROSSMOUSE_DIR="${CROSSPASTE_BUNDLED_CROSSMOUSE_DIR:-}"
+BUNDLED_CROSSMOUSE_TAG="${CROSSPASTE_BUNDLED_CROSSMOUSE_TAG:-}"
+BUNDLED_CROSSMOUSE_MANIFEST_URL="${CROSSPASTE_BUNDLED_CROSSMOUSE_MANIFEST_URL:-}"
+BUNDLED_CROSSMOUSE_REPO="${CROSSPASTE_BUNDLED_CROSSMOUSE_REPO:-CrossPaste/crossmouse}"
+BUNDLED_CROSSMOUSE_METADATA_OUT="${CROSSPASTE_BUNDLED_CROSSMOUSE_METADATA_OUT:-}"
 
-for arg in "$@"; do
+while [[ $# -gt 0 ]]; do
+    arg="$1"
     case "${arg}" in
         debug|release)
             PROFILE="${arg}"
+            shift
             ;;
         --tarball)
             BUILD_TARBALL=1
             EXPLICIT_FORMAT=1
+            shift
             ;;
         --deb)
             BUILD_DEB=1
             EXPLICIT_FORMAT=1
+            shift
             ;;
         --rpm)
             BUILD_RPM=1
             EXPLICIT_FORMAT=1
+            shift
             ;;
         --appimage)
             BUILD_APPIMAGE=1
             EXPLICIT_FORMAT=1
+            shift
             ;;
         --skip-build)
             SKIP_BUILD=1
+            shift
             ;;
         --strip)
             STRIP_MODE="yes"
+            shift
             ;;
         --no-strip)
             STRIP_MODE="no"
+            shift
+            ;;
+        --bundled-crossmouse-dir)
+            [[ $# -ge 2 ]] || { echo "error: --bundled-crossmouse-dir requires a directory path" >&2; exit 1; }
+            BUNDLED_CROSSMOUSE_DIR="$2"
+            shift 2
+            ;;
+        --bundled-crossmouse-tag)
+            [[ $# -ge 2 ]] || { echo "error: --bundled-crossmouse-tag requires a release tag" >&2; exit 1; }
+            BUNDLED_CROSSMOUSE_TAG="$2"
+            shift 2
+            ;;
+        --bundled-crossmouse-manifest-url)
+            [[ $# -ge 2 ]] || { echo "error: --bundled-crossmouse-manifest-url requires an HTTPS URL" >&2; exit 1; }
+            BUNDLED_CROSSMOUSE_MANIFEST_URL="$2"
+            shift 2
+            ;;
+        --bundled-crossmouse-repo)
+            [[ $# -ge 2 ]] || { echo "error: --bundled-crossmouse-repo requires owner/repo" >&2; exit 1; }
+            BUNDLED_CROSSMOUSE_REPO="$2"
+            shift 2
+            ;;
+        --bundled-crossmouse-metadata-out)
+            [[ $# -ge 2 ]] || { echo "error: --bundled-crossmouse-metadata-out requires a file path" >&2; exit 1; }
+            BUNDLED_CROSSMOUSE_METADATA_OUT="$2"
+            shift 2
             ;;
         -h|--help)
             cat <<'EOF'
-Usage: apps/linux/scripts/build.sh [debug|release] [--tarball] [--deb] [--rpm] [--appimage] [--skip-build] [--strip|--no-strip]
+Usage: apps/linux/scripts/build.sh [debug|release] [--tarball] [--deb] [--rpm] [--appimage] [--skip-build] [--strip|--no-strip] [--bundled-crossmouse-dir <dir> | --bundled-crossmouse-tag <tag> | --bundled-crossmouse-manifest-url <url>]
 
 Builds the native Linux GTK4 GUI (`crosspaste-linux`) and CLI (`crosspaste`)
 binaries and stages distributable packages under `apps/linux/dist/`:
@@ -57,6 +96,16 @@ binaries and stages distributable packages under `apps/linux/dist/`:
   - `--skip-build`: reuse already-compiled binaries in `target/<profile>/`
   - `--strip`:      strip debug/unneeded symbols from staged binaries (default for `release`)
   - `--no-strip`:   keep unstripped binaries in staged packages
+  - `--bundled-crossmouse-dir <dir>`:
+                    optional local CrossMouse release dir (default: omitted -> 100% pure AGPL-3.0)
+  - `--bundled-crossmouse-tag <tag>`:
+                    optional CrossMouse GitHub Release tag (e.g. `v0.1.0`)
+  - `--bundled-crossmouse-manifest-url <url>`:
+                    optional HTTPS URL to CrossMouse `release-manifest.json`
+  - `--bundled-crossmouse-repo <owner/repo>`:
+                    GitHub repo for `--bundled-crossmouse-tag` (default: `CrossPaste/crossmouse`)
+  - `--bundled-crossmouse-metadata-out <path>`:
+                    optional output path for bundled-plugins metadata JSON
 
 Environment variables:
   - `CROSSPASTE_APP_VERSION`:        optional SemVer override (default: Cargo.toml workspace version)
@@ -231,6 +280,47 @@ cleanup_build() {
 }
 trap cleanup_build EXIT
 
+CROSSMOUSE_SOURCE_COUNT=0
+[[ -n "${BUNDLED_CROSSMOUSE_DIR}" ]] && CROSSMOUSE_SOURCE_COUNT=$((CROSSMOUSE_SOURCE_COUNT + 1))
+[[ -n "${BUNDLED_CROSSMOUSE_TAG}" ]] && CROSSMOUSE_SOURCE_COUNT=$((CROSSMOUSE_SOURCE_COUNT + 1))
+[[ -n "${BUNDLED_CROSSMOUSE_MANIFEST_URL}" ]] && CROSSMOUSE_SOURCE_COUNT=$((CROSSMOUSE_SOURCE_COUNT + 1))
+if (( CROSSMOUSE_SOURCE_COUNT > 1 )); then
+    echo "error: specify at most one of --bundled-crossmouse-dir, --bundled-crossmouse-tag, or --bundled-crossmouse-manifest-url" >&2
+    exit 1
+fi
+
+HAS_BUNDLED_CROSSMOUSE=0
+CROSSMOUSE_STAGE=""
+CROSSMOUSE_VERSION=""
+if (( CROSSMOUSE_SOURCE_COUNT == 1 )); then
+    HAS_BUNDLED_CROSSMOUSE=1
+    CROSSMOUSE_STAGE="${WORK_DIR}/crossmouse-stage"
+    CM_ARGS=(
+        prepare
+        --platform linux
+        --arch "${ARCH_LABEL}"
+        --app-version "${VERSION}"
+        --output-dir "${CROSSMOUSE_STAGE}"
+    )
+    if [[ -n "${BUNDLED_CROSSMOUSE_DIR}" ]]; then
+        CM_ARGS+=(--source-dir "${BUNDLED_CROSSMOUSE_DIR}")
+    elif [[ -n "${BUNDLED_CROSSMOUSE_TAG}" ]]; then
+        CM_ARGS+=(--release-tag "${BUNDLED_CROSSMOUSE_TAG}" --repo "${BUNDLED_CROSSMOUSE_REPO}")
+    else
+        CM_ARGS+=(--manifest-url "${BUNDLED_CROSSMOUSE_MANIFEST_URL}")
+    fi
+    if [[ -n "${BUNDLED_CROSSMOUSE_METADATA_OUT}" ]]; then
+        CM_ARGS+=(--metadata-out "${BUNDLED_CROSSMOUSE_METADATA_OUT}")
+    fi
+    echo "==> Preparing verified bundled CrossMouse plugin (linux/${ARCH_LABEL})..."
+    python3 "${REPO_ROOT}/tools/release/bundle_crossmouse.py" "${CM_ARGS[@]}"
+    CROSSMOUSE_VERSION="$(python3 -c '
+import json, sys
+from pathlib import Path
+print(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["version"])
+' "${CROSSMOUSE_STAGE}/plugins/com.crosspaste.mouse/manifest.json")"
+fi
+
 # Prepare staged binary copies (stripping copies rather than mutating target/).
 STAGED_BIN_DIR="${WORK_DIR}/staged-bins"
 mkdir -p "${STAGED_BIN_DIR}"
@@ -274,6 +364,15 @@ stage_portable_bundle() {
         "${stage}/LICENSE-material-symbols.txt"
     install -m 644 "${LINUX_DIR}/vendor/gtk4-layer-shell/THIRD_PARTY_NOTICES.txt" \
         "${stage}/LICENSE-gtk4-layer-shell.txt"
+    if [[ "${HAS_BUNDLED_CROSSMOUSE}" -eq 1 ]]; then
+        mkdir -p "${stage}/plugins/com.crosspaste.mouse"
+        install -m 755 "${CROSSMOUSE_STAGE}/plugins/com.crosspaste.mouse/crossmouse" \
+            "${stage}/plugins/com.crosspaste.mouse/crossmouse"
+        install -m 644 "${CROSSMOUSE_STAGE}/plugins/com.crosspaste.mouse/manifest.json" \
+            "${stage}/plugins/com.crosspaste.mouse/manifest.json"
+        install -m 644 "${CROSSMOUSE_STAGE}/LICENSE-CrossMouse.txt" \
+            "${stage}/LICENSE-CrossMouse.txt"
+    fi
 
     cat > "${stage}/install-user.sh" <<'EOF'
 #!/bin/sh
@@ -396,6 +495,18 @@ if [[ "${BUILD_DEB}" -eq 1 ]]; then
         "${DEB_ROOT}/usr/share/doc/crosspaste/LICENSE-material-symbols.txt"
     install -m 644 "${LINUX_DIR}/vendor/gtk4-layer-shell/THIRD_PARTY_NOTICES.txt" \
         "${DEB_ROOT}/usr/share/doc/crosspaste/LICENSE-gtk4-layer-shell.txt"
+    if [[ "${HAS_BUNDLED_CROSSMOUSE}" -eq 1 ]]; then
+        mkdir -p "${DEB_ROOT}/usr/lib/crosspaste/plugins/com.crosspaste.mouse"
+        install -m 755 "${CROSSMOUSE_STAGE}/plugins/com.crosspaste.mouse/crossmouse" \
+            "${DEB_ROOT}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse"
+        install -m 644 "${CROSSMOUSE_STAGE}/plugins/com.crosspaste.mouse/manifest.json" \
+            "${DEB_ROOT}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/manifest.json"
+        install -m 644 "${CROSSMOUSE_STAGE}/LICENSE-CrossMouse.txt" \
+            "${DEB_ROOT}/usr/share/doc/crosspaste/LICENSE-CrossMouse.txt"
+        python3 "${REPO_ROOT}/tools/release/bundle_crossmouse.py" render-deb-copyright \
+            --version "${CROSSMOUSE_VERSION}" \
+            --append-to "${DEB_ROOT}/usr/share/doc/crosspaste/copyright"
+    fi
 
     if [[ -n "${APT_SIGNING_KEY:-}" ]]; then
         echo "==> Embedding signed APT repository subscription into .deb..."
@@ -549,6 +660,9 @@ if [[ "${BUILD_RPM}" -eq 1 ]]; then
     cp "${TARBALL_PATH}" "${RPM_TOP}/SOURCES/${ARCHIVE_NAME}"
     RPM_VERSION="${VERSION//-/\~}"
     RPM_EXTRA_DEFINES=()
+    if [[ "${HAS_BUNDLED_CROSSMOUSE}" -eq 1 ]]; then
+        RPM_EXTRA_DEFINES+=(--define "with_bundled_crossmouse 1")
+    fi
     RPM_SIGNED=0
 
     if [[ -n "${RPM_SIGNING_KEY:-}" ]]; then
@@ -812,6 +926,15 @@ if [[ "${BUILD_APPIMAGE}" -eq 1 ]]; then
         "${APPDIR}/usr/share/licenses/crosspaste/LICENSE-material-symbols.txt"
     install -m 644 "${LINUX_DIR}/vendor/gtk4-layer-shell/THIRD_PARTY_NOTICES.txt" \
         "${APPDIR}/usr/share/licenses/crosspaste/LICENSE-gtk4-layer-shell.txt"
+    if [[ "${HAS_BUNDLED_CROSSMOUSE}" -eq 1 ]]; then
+        mkdir -p "${APPDIR}/usr/lib/crosspaste/plugins/com.crosspaste.mouse"
+        install -m 755 "${CROSSMOUSE_STAGE}/plugins/com.crosspaste.mouse/crossmouse" \
+            "${APPDIR}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse"
+        install -m 644 "${CROSSMOUSE_STAGE}/plugins/com.crosspaste.mouse/manifest.json" \
+            "${APPDIR}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/manifest.json"
+        install -m 644 "${CROSSMOUSE_STAGE}/LICENSE-CrossMouse.txt" \
+            "${APPDIR}/usr/share/licenses/crosspaste/LICENSE-CrossMouse.txt"
+    fi
 
     echo "==> Bundling GTK4 runtime libraries, GDK-Pixbuf loaders, and GLib schemas into AppDir..."
     bundle_appimage_runtime "${APPDIR}"

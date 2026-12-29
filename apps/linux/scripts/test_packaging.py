@@ -595,16 +595,31 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         self.assertIn("%config(noreplace) /etc/yum.repos.d/crosspaste.repo", spec)
         self.assertIn("/etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste", spec)
         self.assertIn("__provides_exclude_from", spec)
+        self.assertIn("__requires_exclude_from ^/usr/lib/crosspaste/plugins/.*$", spec)
+        self.assertIn("%if 0%{?with_bundled_crossmouse}", spec)
+        self.assertIn("License:        AGPL-3.0-only AND LicenseRef-CrossMouse-Proprietary", spec)
+        self.assertIn("LICENSE-CrossMouse.txt", spec)
+        self.assertNotRegex(spec, r"(?i)(/dev/uinput|\busermod\b|\bgpasswd\b|udev/rules\.d)")
 
         build_sh = (SCRIPTS_DIR / "build.sh").read_text(encoding="utf-8")
         self.assertRegex(build_sh, r"(?m)^Depends:.*\bca-certificates\b")
         self.assertIn("DEBIAN/preinst", build_sh)
         self.assertIn("crosspaste-conveyor-sources.bak", build_sh)
         self.assertIn('abort-upgrade', build_sh)
+        self.assertIn("--bundled-crossmouse-dir", build_sh)
+        self.assertIn("--bundled-crossmouse-tag", build_sh)
+        self.assertIn("--bundled-crossmouse-manifest-url", build_sh)
+        self.assertIn("render-deb-copyright", build_sh)
+        self.assertIn("with_bundled_crossmouse 1", build_sh)
+        self.assertNotRegex(build_sh, r"(?i)(/dev/uinput|\busermod\b|\bgpasswd\b|udev/rules\.d)")
 
         verify_sh = (SCRIPTS_DIR / "verify-package.sh").read_text(encoding="utf-8")
         self.assertIn("Depends is missing ca-certificates", verify_sh)
         self.assertIn("Requires is missing ca-certificates", verify_sh)
+        self.assertIn("--expect-bundled-crossmouse", verify_sh)
+        self.assertIn("--expect-pure-agpl", verify_sh)
+        self.assertIn("assert_no_uinput_or_group_mutation", verify_sh)
+        self.assertIn("LicenseRef-CrossMouse-Proprietary", verify_sh)
 
         metainfo = ET.parse(LINUX_DIR / "data/com.crosspaste.desktop.metainfo.xml")
         root = metainfo.getroot()
@@ -630,12 +645,106 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         self.assertNotIn("/download/continuous/", wf)
         self.assertIn("/download/1.9.1/appimagetool-", wf)
         self.assertIn("sha256sum -c -", wf)
-        # Ensure RPM_SIGNING_KEY is never passed into the build/AppImage container step.
+        # Ensure RPM_SIGNING_KEY and CROSSMOUSE_GITHUB_TOKEN are never passed into the build/AppImage container step.
         appimage_step_start = wf.index("Build, test, and package EL9 tarball and AppImage")
         rpm_step_start = wf.index("Package and sign EL9 RPM")
         appimage_step = wf[appimage_step_start:rpm_step_start]
         self.assertNotIn("secrets.RPM_SIGNING_KEY", appimage_step)
         self.assertNotIn("-e RPM_SIGNING_KEY", appimage_step)
+        self.assertNotIn("secrets.CROSSMOUSE_RELEASE_TOKEN", appimage_step)
+        self.assertNotIn("secrets.RELEASE_TOKEN", appimage_step)
+        self.assertNotIn("-e CROSSMOUSE_GITHUB_TOKEN", appimage_step)
+        self.assertIn("crossmouse_release_tag:", wf)
+        self.assertIn("crossmouse_manifest_url:", wf)
+        self.assertIn("bundled-plugins.json", wf)
+        self.assertIn("--expect-bundled-crossmouse", wf)
+        self.assertIn("--expect-pure-agpl", wf)
+
+    def test_dual_mode_tarball_pure_agpl_and_bundled_crossmouse(self) -> None:
+        """Exercise build.sh --tarball --skip-build in both pure AGPL and bundled CrossMouse modes."""
+        sys.path.insert(0, str(REPO_ROOT / "tools" / "release"))
+        import bundle_crossmouse as bc  # noqa: E402
+        import test_bundle_crossmouse as tbc  # noqa: E402
+
+        ws_ver = generate_release_metadata.read_workspace_version(REPO_ROOT / "Cargo.toml")
+        uname_m = os.uname().machine
+        expected_arch = "aarch64" if uname_m in ("aarch64", "arm64") else "x86_64"
+        arch_label = "arm64" if expected_arch == "aarch64" else "x86_64"
+
+        with tempfile.TemporaryDirectory(prefix="cp-linux-dual-") as tmp_str:
+            tmp = Path(tmp_str)
+            target_dir = tmp / "target"
+            rel_dir = target_dir / "release"
+            rel_dir.mkdir(parents=True)
+            for bin_name in ("crosspaste-linux", "crosspaste"):
+                p = rel_dir / bin_name
+                p.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+                p.chmod(0o755)
+
+            # 1. Pure AGPL build (no CrossMouse flags): zero plugins/ and zero LICENSE-CrossMouse.txt.
+            pure_dist = tmp / "dist-pure"
+            env_base = {
+                **os.environ,
+                "CARGO_TARGET_DIR": str(target_dir),
+                "CROSSPASTE_APP_VERSION": ws_ver,
+                "CROSSPASTE_APP_REVISION": "1",
+            }
+            proc_pure = subprocess.run(
+                ["bash", str(SCRIPTS_DIR / "build.sh"), "release", "--tarball", "--skip-build", "--no-strip"],
+                env={**env_base, "CROSSPASTE_DIST_DIR": str(pure_dist)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_pure.returncode, 0, f"stderr={proc_pure.stderr}\nstdout={proc_pure.stdout}")
+            pure_tar = pure_dist / f"crosspaste-{ws_ver}-linux-{arch_label}.tar.gz"
+            self.assertTrue(pure_tar.is_file())
+            with tarfile.open(pure_tar, "r:gz") as tf:
+                names = tf.getnames()
+            self.assertFalse(any("com.crosspaste.mouse" in n for n in names))
+            self.assertFalse(any("LICENSE-CrossMouse.txt" in n for n in names))
+
+            # 2. Bundled CrossMouse build: verified ELF, manifest.json, executable bit, LICENSE-CrossMouse.txt.
+            cm_src = tbc.make_synthetic_crossmouse_release_dir(
+                tmp / "cm-rel", version="0.1.0", min_app_version=ws_ver
+            )
+            bundled_dist = tmp / "dist-bundled"
+            bundled_meta = bundled_dist / "bundled-plugins.json"
+            proc_bundled = subprocess.run(
+                [
+                    "bash",
+                    str(SCRIPTS_DIR / "build.sh"),
+                    "release",
+                    "--tarball",
+                    "--skip-build",
+                    "--no-strip",
+                    "--bundled-crossmouse-dir",
+                    str(cm_src),
+                    "--bundled-crossmouse-metadata-out",
+                    str(bundled_meta),
+                ],
+                env={**env_base, "CROSSPASTE_DIST_DIR": str(bundled_dist)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc_bundled.returncode, 0, f"stderr={proc_bundled.stderr}\nstdout={proc_bundled.stdout}"
+            )
+            self.assertTrue(bundled_meta.is_file())
+            bundled_tar = bundled_dist / f"crosspaste-{ws_ver}-linux-{arch_label}.tar.gz"
+            extract_dir = tmp / "extract-bundled"
+            with tarfile.open(bundled_tar, "r:gz") as tf:
+                tf.extractall(extract_dir)
+            bundle_root = extract_dir / f"crosspaste-{ws_ver}-linux-{arch_label}"
+            bc.verify_staged_crossmouse(
+                platform="linux",
+                arch=expected_arch,
+                plugin_dir=bundle_root / "plugins/com.crosspaste.mouse",
+                license_file=bundle_root / "LICENSE-CrossMouse.txt",
+                app_version=ws_ver,
+                expected_version="0.1.0",
+            )
 
     def test_shell_scripts_syntax_and_glibc_prefix_validation(self) -> None:
         for script in (

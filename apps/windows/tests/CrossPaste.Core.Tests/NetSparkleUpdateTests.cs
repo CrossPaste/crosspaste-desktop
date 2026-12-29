@@ -1922,4 +1922,86 @@ public sealed class NetSparkleUpdateTests
         Assert.False(sparkleStore.HasPortableZipUpdateAvailable);
         Assert.Null(sparkleStore.FormatPortableUpdateTrayLabel(localeStore));
     }
+
+    [Fact]
+    public void StoreChannelMarkerFile_ForcesStoreChannelAndDisablesRemoteSelfUpdate()
+    {
+        var (publicKey, _) = GenerateEd25519KeyPair();
+        var root = Path.Combine(Path.GetTempPath(), "CrossPaste StoreMarker " + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(root);
+            var cliDir = Path.Combine(root, "bin");
+            Directory.CreateDirectory(cliDir);
+            File.WriteAllText(Path.Combine(root, "NetSparkle_Ed25519.pub"), publicKey + "\n");
+
+            Assert.False(WindowsPackageIdentityDetector.HasStoreChannelMarker(root));
+            Assert.False(WindowsPackageIdentityDetector.HasStoreChannelMarker(cliDir));
+
+            File.WriteAllText(
+                Path.Combine(root, WindowsPackageIdentityDetector.PackagingChannelMarkerFileName),
+                "msstore\n");
+
+            Assert.True(WindowsPackageIdentityDetector.HasStoreChannelMarker(root));
+            Assert.True(WindowsPackageIdentityDetector.HasStoreChannelMarker(cliDir));
+
+            // Even if a key file were present, the MSIX packaging-channel marker forces Store channel
+            // and disables NetSparkle/PortableZip remote overwrite updates.
+            using var driver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: null,
+                baseDirectoryOverride: root,
+                allowEnvironmentOverrides: false);
+            Assert.Equal(WindowsUpdateChannel.Store, driver.Channel);
+            Assert.False(driver.IsSparkleActive);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void PortableZipWithBundledCrossMouse_ExtractsInsideBinAndKeepsUserDataOutsideManagedSubtrees()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "CrossPaste Portable Bundled " + Guid.NewGuid().ToString("N"));
+        var zipPath = Path.Combine(root, "crosspaste-3.0.1-1-windows-amd64.zip");
+        var stagingDir = Path.Combine(root, "staging");
+        try
+        {
+            Directory.CreateDirectory(root);
+            var zipBytes = CreateZipBytes(new Dictionary<string, byte[]>
+            {
+                ["bin/CrossPaste.exe"] = Encoding.UTF8.GetBytes("gui"),
+                ["bin/crosspaste_ffi.dll"] = Encoding.UTF8.GetBytes("ffi"),
+                ["bin/LICENSE"] = Encoding.UTF8.GetBytes("AGPL-3.0"),
+                ["bin/LICENSE-CrossMouse.txt"] = Encoding.UTF8.GetBytes("CrossMouse License Notice"),
+                ["bin/plugins/com.crosspaste.mouse/manifest.json"] = Encoding.UTF8.GetBytes("{\"id\":\"com.crosspaste.mouse\"}"),
+                ["bin/plugins/com.crosspaste.mouse/crossmouse.exe"] = Encoding.UTF8.GetBytes("cm-exe"),
+                ["bin/plugins/com.crosspaste.mouse/crossmouse_ffi.dll"] = Encoding.UTF8.GetBytes("cm-ffi"),
+                ["app/bin/crosspaste-cli.exe"] = Encoding.UTF8.GetBytes("cli"),
+                ["LICENSE"] = Encoding.UTF8.GetBytes("AGPL-3.0"),
+            });
+            File.WriteAllBytes(zipPath, zipBytes);
+
+            Assert.True(WindowsPortableZipUpdater.ExtractAndValidatePortableZip(zipPath, stagingDir, out var err), err);
+            Assert.True(File.Exists(Path.Combine(stagingDir, "bin", "LICENSE-CrossMouse.txt")));
+            Assert.True(File.Exists(Path.Combine(stagingDir, "bin", "plugins", "com.crosspaste.mouse", "crossmouse.exe")));
+            Assert.True(File.Exists(Path.Combine(stagingDir, "bin", "plugins", "com.crosspaste.mouse", "manifest.json")));
+
+            // User data alongside portable root stays outside managed subtrees and is never mirrored/deleted.
+            var installRoot = Path.Combine(root, "portable-install");
+            Assert.False(WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(Path.Combine(installRoot, "data"), installRoot));
+            Assert.True(WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(Path.Combine(installRoot, "bin", "plugins"), installRoot));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
 }

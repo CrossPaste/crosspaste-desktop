@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 APP_BUNDLE=""
 ZIP_PATH=""
@@ -21,6 +22,8 @@ EXPECTED_ARCH=""
 EXPECT_SPARKLE_KEY=0
 EXPECT_HARDENED_RUNTIME=0
 EXPECT_NOTARIZED=0
+EXPECT_BUNDLED_CROSSMOUSE=0
+EXPECT_PURE_AGPL=0
 RUN_SMOKE=0
 ALLOW_HTTP=0
 
@@ -47,6 +50,8 @@ Options:
   --expect-sparkle-public-key       Require non-empty 32-byte Base64 SUPublicEDKey in Info.plist.
   --expect-hardened-runtime         Require Hardened Runtime flag on codesign signature.
   --expect-notarized                Require Apple notarization ticket (stapler) & Gatekeeper pass.
+  --expect-bundled-crossmouse       Require Apple TN2206 bundled CrossMouse.app, manifest, and LICENSE-CrossMouse.txt.
+  --expect-pure-agpl                Require zero bundled CrossMouse files (pure AGPL-3.0 package).
   --run-smoke                       Run bundled crosspaste-cli version/--help smoke checks.
   --allow-http                      Allow http:// URLs in appcast verification (local testing only).
   -h, --help                        Show this help.
@@ -74,6 +79,8 @@ while [[ $# -gt 0 ]]; do
         --expect-sparkle-public-key) EXPECT_SPARKLE_KEY=1; shift ;;
         --expect-hardened-runtime) EXPECT_HARDENED_RUNTIME=1; shift ;;
         --expect-notarized) EXPECT_NOTARIZED=1; EXPECT_HARDENED_RUNTIME=1; shift ;;
+        --expect-bundled-crossmouse) EXPECT_BUNDLED_CROSSMOUSE=1; shift ;;
+        --expect-pure-agpl) EXPECT_PURE_AGPL=1; shift ;;
         --run-smoke) RUN_SMOKE=1; shift ;;
         --allow-http) ALLOW_HTTP=1; shift ;;
         -h|--help) usage ;;
@@ -84,6 +91,11 @@ done
 if [[ -z "${APP_BUNDLE}" && -z "${ZIP_PATH}" && -z "${DMG_PATH}" && -z "${APPCAST_PATH}" ]]; then
     echo "error: provide at least one of --app, --zip, --dmg, or --appcast" >&2
     usage
+fi
+
+if [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 && "${EXPECT_PURE_AGPL}" -eq 1 ]]; then
+    echo "error: --expect-bundled-crossmouse and --expect-pure-agpl are mutually exclusive" >&2
+    exit 1
 fi
 
 RESOLVED_PUBLIC_KEY=""
@@ -268,6 +280,66 @@ PY
     if [[ "${EXPECT_NOTARIZED}" -eq 1 ]]; then
         xcrun stapler validate -v "${app}"
         spctl --assess --type execute --verbose=2 "${app}"
+    fi
+
+    # Verify pure AGPL-3.0 vs bundled CrossMouse (Apple TN2206) invariants.
+    local cm_helper="${app}/Contents/Helpers/CrossMouse.app"
+    local cm_plugin_dir="${app}/Contents/Resources/plugins/com.crosspaste.mouse"
+    local cm_license="${app}/Contents/Resources/LICENSE-CrossMouse.txt"
+    local has_any_cm=0
+    if [[ -e "${cm_helper}" || -e "${cm_plugin_dir}" || -e "${cm_license}" ]]; then
+        has_any_cm=1
+    fi
+
+    if [[ "${EXPECT_PURE_AGPL}" -eq 1 && "${has_any_cm}" -eq 1 ]]; then
+        echo "error: --expect-pure-agpl set, but bundled CrossMouse artifacts were found in ${app}" >&2
+        exit 1
+    fi
+
+    if [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 || "${has_any_cm}" -eq 1 ]]; then
+        local cm_verify_arch="${EXPECTED_ARCH}"
+        if [[ -z "${cm_verify_arch}" ]]; then
+            local main_archs
+            main_archs="$(lipo -archs "${main_bin}")"
+            if [[ "${main_archs}" == *"arm64"* && "${main_archs}" == *"x86_64"* ]]; then
+                cm_verify_arch="universal"
+            elif [[ "${main_archs}" == *"arm64"* ]]; then
+                cm_verify_arch="arm64"
+            else
+                cm_verify_arch="x86_64"
+            fi
+        fi
+
+        local cm_ver_args=(
+            verify-staged
+            --platform macos
+            --arch "${cm_verify_arch}"
+            --plugin-dir "${cm_plugin_dir}"
+            --helper-app "${cm_helper}"
+            --license-file "${cm_license}"
+        )
+        if [[ -n "${EXPECTED_VERSION}" ]]; then
+            cm_ver_args+=(--app-version "${EXPECTED_VERSION}")
+        fi
+        python3 "${REPO_ROOT}/tools/release/bundle_crossmouse.py" "${cm_ver_args[@]}"
+
+        local cm_helper_bin="${cm_helper}/Contents/MacOS/crossmouse"
+        check_lipo_arch "${cm_helper_bin}" "${cm_verify_arch}"
+        check_no_local_dylibs "${cm_helper_bin}"
+
+        codesign --verify --deep --strict --verbose=2 "${cm_helper}"
+        if [[ "${EXPECT_HARDENED_RUNTIME}" -eq 1 ]]; then
+            local cm_cs_info
+            cm_cs_info="$(codesign -dvv "${cm_helper}" 2>&1)"
+            if [[ "${cm_cs_info}" != *"(runtime)"* ]]; then
+                echo "error: ${cm_helper} does not have Hardened Runtime enabled" >&2
+                printf '%s\n' "${cm_cs_info}" >&2
+                exit 1
+            fi
+        fi
+        if [[ "${EXPECT_NOTARIZED}" -eq 1 ]]; then
+            spctl --assess --type execute --verbose=2 "${cm_helper}"
+        fi
     fi
 
     if [[ "${RUN_SMOKE}" -eq 1 ]]; then

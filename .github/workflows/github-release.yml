@@ -263,6 +263,19 @@ jobs:
           RELEASE_URL="$(gh "${GH_ARGS[@]}")"
           echo "Created GitHub Release: ${RELEASE_URL}"
 
+          BUNDLED_SUMMARY="$(python3 - staged-manifest.json <<'PY'
+          import json, sys
+          from pathlib import Path
+          manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          plugins = manifest.get("bundled_plugins") or []
+          if not plugins:
+              print("Pure AGPL-3.0 (no bundled proprietary plugins)")
+          else:
+              parts = [f"{p.get('name', p.get('id'))} {p.get('version')} ({p.get('license')})" for p in plugins]
+              print("AGPL-3.0 + Mere Aggregation: " + ", ".join(parts))
+          PY
+          )"
+
           {
             echo "## GitHub Release Created"
             echo ""
@@ -270,6 +283,7 @@ jobs:
             echo "- **Tag**: \`${TAG}\`"
             echo "- **Build**: \`${FULL_VER}\` (\`${CHANNEL}\`)"
             echo "- **Draft**: \`${DRAFT}\` | **Pre-release**: \`${PRERELEASE}\`"
+            echo "- **Licensing**: ${BUNDLED_SUMMARY}"
             echo "- **OSS Source**: \`oss://${BUCKET}/${RELEASE_PREFIX}/\`"
             echo "- **Verified Assets**: ${#ASSET_PATHS[@]} file(s)"
           } >> "${GITHUB_STEP_SUMMARY}"

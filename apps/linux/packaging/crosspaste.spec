@@ -3,12 +3,17 @@
 %global _build_id_links none
 %global _binary_payload w6.gzdio
 %global __provides_exclude_from ^/usr/lib/crosspaste/.*$
+%global __requires_exclude_from ^/usr/lib/crosspaste/plugins/.*$
 
 Name:           crosspaste
 Version:        %{app_version}
 Release:        %{app_revision}
 Summary:        Universal clipboard history and cross-device sync
+%if 0%{?with_bundled_crossmouse}
+License:        AGPL-3.0-only AND LicenseRef-CrossMouse-Proprietary
+%else
 License:        AGPL-3.0-only
+%endif
 URL:            https://crosspaste.com
 Source0:        %{archive_name}
 %if 0%{?with_repo_config}
@@ -60,6 +65,14 @@ install -m 0644 share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png \
 install -m 0644 share/icons/hicolor/scalable/actions/*.svg \
     %{buildroot}/usr/share/icons/hicolor/scalable/actions/
 
+%if 0%{?with_bundled_crossmouse}
+mkdir -p %{buildroot}/usr/lib/crosspaste/plugins/com.crosspaste.mouse
+install -m 0755 plugins/com.crosspaste.mouse/crossmouse \
+    %{buildroot}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse
+install -m 0644 plugins/com.crosspaste.mouse/manifest.json \
+    %{buildroot}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/manifest.json
+%endif
+
 %if 0%{?with_repo_config}
 # Subscribe installed systems to the signed dnf repository so `dnf upgrade` picks up new releases.
 install -D -m 0644 %{SOURCE1} %{buildroot}/etc/yum.repos.d/crosspaste.repo
@@ -79,6 +92,14 @@ test -f %{buildroot}/usr/share/icons/hicolor/512x512/apps/com.crosspaste.desktop
 test -f %{buildroot}/etc/yum.repos.d/crosspaste.repo
 test -f %{buildroot}/etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste
 %endif
+%if 0%{?with_bundled_crossmouse}
+test -x %{buildroot}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse
+test -f %{buildroot}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/manifest.json
+test -f LICENSE-CrossMouse.txt
+%else
+test ! -e %{buildroot}/usr/lib/crosspaste/plugins
+test ! -e LICENSE-CrossMouse.txt
+%endif
 
 # Verify ELF machine architecture matches the RPM target without executing foreign binaries.
 case '%{_target_cpu}' in
@@ -90,6 +111,9 @@ if [ -n "$expected_machine" ] && command -v readelf >/dev/null 2>&1; then
     for bin in crosspaste-linux crosspaste; do
         LC_ALL=C readelf -h "%{buildroot}/usr/lib/crosspaste/bin/$bin" | grep -F "$expected_machine"
     done
+%if 0%{?with_bundled_crossmouse}
+    LC_ALL=C readelf -h "%{buildroot}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse" | grep -F "$expected_machine"
+%endif
 fi
 
 %post
@@ -113,7 +137,11 @@ elif command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 %files
+%if 0%{?with_bundled_crossmouse}
+%license LICENSE LICENSE-material-symbols.txt LICENSE-gtk4-layer-shell.txt LICENSE-CrossMouse.txt
+%else
 %license LICENSE LICENSE-material-symbols.txt LICENSE-gtk4-layer-shell.txt
+%endif
 %if 0%{?with_repo_config}
 %config(noreplace) /etc/yum.repos.d/crosspaste.repo
 /etc/pki/rpm-gpg/RPM-GPG-KEY-CrossPaste
