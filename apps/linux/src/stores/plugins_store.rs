@@ -645,10 +645,12 @@ mod tests {
         *host.initial_promo.lock().unwrap() = CrossMousePromoSnapshot {
             revision: 2,
             crossmouse_installed: false,
-            crossmouse_bundled: false,
+            crossmouse_bundled: true,
             has_crossmouse_entitlement: false,
             online_desktop_count: 2,
-            show_contextual_modal: true,
+            show_extensions_badge: true,
+            show_main_window_notice: true,
+            notice_kind: CrossMousePromoKind::TrialDiscovery,
             devices_banner_kind: CrossMousePromoKind::TrialDiscovery,
             plugins_card_kind: CrossMousePromoKind::TrialDiscovery,
             install_url: "https://crosspaste.com/crossmouse".to_owned(),
@@ -662,7 +664,12 @@ mod tests {
                 w.fetch_add(1, Ordering::SeqCst);
             })
             .unwrap();
-        assert!(store.crossmouse_promo().show_contextual_modal);
+        assert!(store.crossmouse_promo().show_extensions_badge);
+        assert!(store.crossmouse_promo().show_main_window_notice);
+        assert_eq!(
+            store.crossmouse_promo().notice_kind,
+            CrossMousePromoKind::TrialDiscovery
+        );
         assert_eq!(
             store.crossmouse_promo().devices_banner_kind,
             CrossMousePromoKind::TrialDiscovery
@@ -671,23 +678,27 @@ mod tests {
         // Stale revision 1 is dropped.
         host.emit_promo(CrossMousePromoSnapshot {
             revision: 1,
-            show_contextual_modal: false,
+            show_main_window_notice: false,
+            notice_kind: CrossMousePromoKind::None,
             ..CrossMousePromoSnapshot::default()
         });
         assert!(!store.drain_promo_mailbox());
-        assert!(store.crossmouse_promo().show_contextual_modal);
+        assert!(store.crossmouse_promo().show_main_window_notice);
 
         // Newer revision 3 applies cleanly.
         host.emit_promo(CrossMousePromoSnapshot {
             revision: 3,
             has_crossmouse_entitlement: true,
-            show_contextual_modal: false,
+            show_extensions_badge: false,
+            show_main_window_notice: false,
+            notice_kind: CrossMousePromoKind::None,
             devices_banner_kind: CrossMousePromoKind::OwnedInstall,
             plugins_card_kind: CrossMousePromoKind::OwnedInstall,
             ..CrossMousePromoSnapshot::default()
         });
         assert!(store.drain_promo_mailbox());
-        assert!(!store.crossmouse_promo().show_contextual_modal);
+        assert!(!store.crossmouse_promo().show_extensions_badge);
+        assert!(!store.crossmouse_promo().show_main_window_notice);
         assert_eq!(
             store.crossmouse_promo().devices_banner_kind,
             CrossMousePromoKind::OwnedInstall

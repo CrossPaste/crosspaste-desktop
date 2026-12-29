@@ -138,8 +138,9 @@ public interface ICrossPasteHost : IDisposable
     PluginListSnapshot RestartServicePlugin(string directoryPath);
     CrossMousePromoSnapshot CurrentCrossmousePromo();
     ICrossMousePromoSubscriptionHandle SubscribeCrossmousePromo(CrossMousePromoListener listener);
-    CrossMousePromoSnapshot MarkCrossmousePromoShown();
-    CrossMousePromoSnapshot DismissCrossmousePromo(bool dontShowAgain);
+    CrossMousePromoSnapshot MarkCrossmousePluginsPageViewed();
+    CrossMousePromoSnapshot DismissCrossmouseNotice();
+    CrossMousePromoSnapshot CompleteCrossmouseNoticeAction();
     CrossMousePromoSnapshot DismissCrossmouseOwnedPrompt();
     OfficialPluginsSnapshot CurrentOfficialPlugins();
     IOfficialPluginsSubscriptionHandle SubscribeOfficialPlugins(OfficialPluginsListener listener);
@@ -385,10 +386,12 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.CurrentCrossmousePromo();
     public ICrossMousePromoSubscriptionHandle SubscribeCrossmousePromo(CrossMousePromoListener listener)
         => _inner.SubscribeCrossmousePromo(listener);
-    public CrossMousePromoSnapshot MarkCrossmousePromoShown()
-        => _inner.MarkCrossmousePromoShown();
-    public CrossMousePromoSnapshot DismissCrossmousePromo(bool dontShowAgain)
-        => _inner.DismissCrossmousePromo(dontShowAgain);
+    public CrossMousePromoSnapshot MarkCrossmousePluginsPageViewed()
+        => _inner.MarkCrossmousePluginsPageViewed();
+    public CrossMousePromoSnapshot DismissCrossmouseNotice()
+        => _inner.DismissCrossmouseNotice();
+    public CrossMousePromoSnapshot CompleteCrossmouseNoticeAction()
+        => _inner.CompleteCrossmouseNoticeAction();
     public CrossMousePromoSnapshot DismissCrossmouseOwnedPrompt()
         => _inner.DismissCrossmouseOwnedPrompt();
     public OfficialPluginsSnapshot CurrentOfficialPlugins()

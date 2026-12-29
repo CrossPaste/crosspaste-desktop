@@ -713,16 +713,16 @@ impl AppShellCoordinator {
             .map(|_| ())
     }
 
-    pub fn mark_crossmouse_promo_shown(&self) -> Result<CrossMousePromoSnapshot, UiError> {
-        self.require_host()?.mark_crossmouse_promo_shown()
+    pub fn mark_crossmouse_plugins_page_viewed(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        self.require_host()?.mark_crossmouse_plugins_page_viewed()
     }
 
-    pub fn dismiss_crossmouse_promo(
-        &self,
-        dont_show_again: bool,
-    ) -> Result<CrossMousePromoSnapshot, UiError> {
-        self.require_host()?
-            .dismiss_crossmouse_promo(dont_show_again)
+    pub fn dismiss_crossmouse_notice(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        self.require_host()?.dismiss_crossmouse_notice()
+    }
+
+    pub fn complete_crossmouse_notice_action(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        self.require_host()?.complete_crossmouse_notice_action()
     }
 
     pub fn dismiss_crossmouse_owned_prompt(&self) -> Result<CrossMousePromoSnapshot, UiError> {

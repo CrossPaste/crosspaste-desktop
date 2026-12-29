@@ -64,6 +64,8 @@ internal sealed partial class TokenPopupOverlay : Grid
         Refresh();
     }
 
+    public bool HasVisibleCards => Visibility == Visibility.Visible;
+
     public void UpdateAppearance(ThemePalette palette, string? fontUri)
     {
         if (_detached)

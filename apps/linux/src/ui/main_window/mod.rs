@@ -254,6 +254,14 @@ fn drain_storage_progress_on_main_thread() {
     });
 }
 
+fn refresh_crossmouse_notice_on_main_thread() {
+    ACTIVE_MAIN_WINDOW.with(|slot| {
+        if let Some(ctrl) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+            ctrl.render_crossmouse_notice();
+        }
+    });
+}
+
 /// Owns the GTK4 Main Window, its navigation router, view overlays, and shared L2 [`AppStores`] reference.
 pub struct MainWindowController {
     pub window: gtk4::Window,
@@ -263,6 +271,7 @@ pub struct MainWindowController {
     content_container: gtk4::Box,
     content_bottom_bar_host: gtk4::Box,
     content_fab_host: gtk4::Box,
+    crossmouse_notice_host: gtk4::Box,
     toast_stack: gtk4::Box,
     persistent_toast_count: Rc<Cell<usize>>,
     drop_overlay: gtk4::Box,
@@ -284,6 +293,7 @@ pub struct MainWindowController {
     active_storage_counters: RefCell<Option<settings_pages::ActiveStorageCounters>>,
     active_network_counters: RefCell<Option<settings_pages::ActiveNetworkCounters>>,
     active_mcp_page: RefCell<Option<secondary_pages::ActiveMcpPageHandle>>,
+    pub(crate) extension_plugins_badge: RefCell<Option<gtk4::Box>>,
     active_notification_center: RefCell<Option<secondary_pages::ActiveNotificationCenterHandle>>,
     active_set_shortcut_modal: RefCell<Option<secondary_pages::ActiveSetShortcutModal>>,
     active_account_sign_in_modal: RefCell<Option<Rc<secondary_pages::ActiveAccountSignInModal>>>,
@@ -307,7 +317,6 @@ pub struct MainWindowController {
     active_app_modal: RefCell<Option<ActiveAppModal>>,
     app_modal_seq: Cell<u64>,
     rendered_app_modal_seq: Cell<Option<u64>>,
-    rendered_crossmouse_promo_modal: Cell<bool>,
     app_modal_cleanup: RefCell<Option<Rc<dyn Fn()>>>,
     active_add_device_modal: RefCell<Option<devices_pages::ActiveAddDeviceModal>>,
     add_device_dialog_seq: Cell<u64>,

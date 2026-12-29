@@ -115,6 +115,20 @@ public struct MainWindowView: View {
                     .background(activeTheme.contentBackground)
             }
 
+            CrossMouseTopNoticeOverlay(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                shortcutsStore: shortcutsStore,
+                devicesStore: devicesStore,
+                accountStore: accountStore,
+                storageStore: storageStore,
+                updateStore: updateStore,
+                notificationStore: notificationStore,
+                pluginsStore: pluginsStore,
+                router: router,
+                isWindowVisible: isWindowVisible && !isWindowMiniaturized
+            )
+
             DevicesModalOverlay(
                 localeStore: localeStore,
                 devicesStore: devicesStore
@@ -165,19 +179,6 @@ public struct MainWindowView: View {
                 storageStore: storageStore,
                 updateStore: updateStore,
                 notificationStore: notificationStore
-            )
-
-            CrossMousePromoModalOverlay(
-                localeStore: localeStore,
-                settingsStore: settingsStore,
-                shortcutsStore: shortcutsStore,
-                devicesStore: devicesStore,
-                accountStore: accountStore,
-                storageStore: storageStore,
-                updateStore: updateStore,
-                pluginsStore: pluginsStore,
-                router: router,
-                isWindowVisible: isWindowVisible && !isWindowMiniaturized
             )
 
             NotificationToastOverlay(notificationStore: notificationStore)
@@ -248,7 +249,12 @@ public struct MainWindowView: View {
                         sidebarButton(route: .devices, icon: .devices, compact: false)
                         sidebarButton(route: .pairingCode, icon: .vpnKey, compact: false)
                         sidebarButton(route: .settings, icon: .settings, compact: false)
-                        sidebarButton(route: .extension, icon: .extension, compact: false)
+                        sidebarButton(
+                            route: .extension,
+                            icon: .extension,
+                            compact: false,
+                            showBadge: pluginsStore.crossMousePromo.showExtensionsBadge
+                        )
                     }
                     .padding(.horizontal, 8)
 
@@ -564,6 +570,7 @@ public struct MainWindowView: View {
                 localeStore: localeStore,
                 settingsStore: settingsStore,
                 notificationStore: notificationStore,
+                pluginsStore: pluginsStore,
                 router: router
             )
         case .ocrSettings:

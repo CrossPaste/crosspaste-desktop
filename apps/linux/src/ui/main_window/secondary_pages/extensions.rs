@@ -288,6 +288,18 @@ pub fn build_extension_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::W
     let c_ocr = ctrl.clone();
     let c_cli = ctrl.clone();
     let c_plg = ctrl.clone();
+    let show_plugins_badge = ctrl
+        .stores
+        .plugins
+        .borrow()
+        .crossmouse_promo()
+        .show_extensions_badge;
+    let plugins_badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    plugins_badge.add_css_class("cp-badge-dot");
+    plugins_badge.set_valign(gtk4::Align::Center);
+    plugins_badge.set_visible(show_plugins_badge);
+    *ctrl.extension_plugins_badge.borrow_mut() = Some(plugins_badge.clone());
+    let plugins_trailing: Option<gtk4::Widget> = Some(plugins_badge.upcast());
     let ext_rows = vec![
         setting_list_item(
             Some((CrossPasteIcon::Code, palette.icon_colors.indigo)),
@@ -323,7 +335,7 @@ pub fn build_extension_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::W
             Some((CrossPasteIcon::Extension, palette.icon_colors.purple)),
             &ctrl.translate("plugins"),
             Some(&ctrl.translate("plugins_desc")),
-            None,
+            plugins_trailing,
             true,
             Some(Box::new(move || {
                 c_plg.navigate(MainWindowRoute::Plugins, None)

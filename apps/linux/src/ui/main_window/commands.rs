@@ -887,27 +887,40 @@ impl MainWindowController {
         });
     }
 
-    pub fn spawn_mark_crossmouse_promo_shown(&self) {
+    pub fn spawn_mark_crossmouse_plugins_page_viewed(&self) {
         if !self.shell.is_host_running() {
             return;
         }
         let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Ok(snapshot) = shell.mark_crossmouse_promo_shown() {
+            if let Ok(snapshot) = shell.mark_crossmouse_plugins_page_viewed() {
                 events.post(MainEvent::CrossMousePromoUpdated(snapshot));
             }
         });
     }
 
-    pub fn spawn_dismiss_crossmouse_promo(&self, dont_show_again: bool) {
+    pub fn spawn_dismiss_crossmouse_notice(&self) {
         if !self.shell.is_host_running() {
             return;
         }
         let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Ok(snapshot) = shell.dismiss_crossmouse_promo(dont_show_again) {
+            if let Ok(snapshot) = shell.dismiss_crossmouse_notice() {
+                events.post(MainEvent::CrossMousePromoUpdated(snapshot));
+            }
+        });
+    }
+
+    pub fn spawn_complete_crossmouse_notice_action(&self) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if let Ok(snapshot) = shell.complete_crossmouse_notice_action() {
                 events.post(MainEvent::CrossMousePromoUpdated(snapshot));
             }
         });

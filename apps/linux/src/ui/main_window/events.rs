@@ -86,12 +86,25 @@ impl MainWindowController {
         if self.should_skip_background_render() {
             return;
         }
-        self.render_devices_modal();
-        if matches!(
-            self.router.borrow().current_route(),
-            MainWindowRoute::Devices | MainWindowRoute::Plugins
-        ) {
-            self.render_content();
+        self.render_sidebar();
+        self.render_crossmouse_notice();
+        match self.router.borrow().current_route() {
+            MainWindowRoute::Extension => {
+                // Update the Plugins row badge in-place so unsaved proxy form edits are preserved.
+                let show_badge = self
+                    .stores
+                    .plugins
+                    .borrow()
+                    .crossmouse_promo()
+                    .show_extensions_badge;
+                if let Some(dot) = self.extension_plugins_badge.borrow().as_ref() {
+                    dot.set_visible(show_badge);
+                }
+            }
+            MainWindowRoute::Devices | MainWindowRoute::Plugins => {
+                self.render_content();
+            }
+            _ => {}
         }
     }
 
@@ -431,6 +444,7 @@ impl MainWindowController {
         }
 
         self.toast_stack.append(&card);
+        self.crossmouse_notice_host.set_visible(false);
 
         let stack_weak = self.toast_stack.downgrade();
         let card_weak = card.downgrade();
@@ -440,6 +454,7 @@ impl MainWindowController {
                 if let (Some(stack), Some(c)) = (stack_weak.upgrade(), card_weak.upgrade()) {
                     stack.remove(&c);
                 }
+                refresh_crossmouse_notice_on_main_thread();
             });
         } else {
             // Persistent notification (`duration_ms == None`): enable pointer targeting on the
@@ -463,6 +478,7 @@ impl MainWindowController {
                         stack.set_can_target(false);
                     }
                 }
+                refresh_crossmouse_notice_on_main_thread();
             });
             card.add_controller(click);
         }
@@ -611,12 +627,12 @@ impl MainWindowController {
                     }
                 }
                 MainEvent::CrossMousePromoUpdated(snapshot) => {
-                    let changed = self
+                    if self
                         .stores
                         .plugins
                         .borrow_mut()
-                        .apply_promo_snapshot(snapshot);
-                    if changed || self.rendered_crossmouse_promo_modal.get() {
+                        .apply_promo_snapshot(snapshot)
+                    {
                         self.on_crossmouse_promo_updated();
                     }
                 }

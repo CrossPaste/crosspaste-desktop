@@ -303,44 +303,61 @@ public sealed class OcrAndPluginsParityTests
     }
 
     [Fact]
-    public async Task PluginsStore_CrossMousePromoSubscribesDismissesAndOpensInstallUrl()
+    public async Task PluginsStore_CrossMousePromoSubscribesBadgeNoticeDismissAndOwnedPrompt()
     {
         var host = new FakeHost();
         var initial = new CrossMousePromoSnapshot(
             Revision: 2,
             CrossmouseInstalled: false,
-            CrossmouseBundled: false,
+            CrossmouseBundled: true,
             HasCrossmouseEntitlement: false,
             OnlineDesktopCount: 2,
-            ShowContextualModal: true,
+            ShowExtensionsBadge: true,
+            ShowMainWindowNotice: true,
+            NoticeKind: CrossMousePromoKind.TrialDiscovery,
             DevicesBannerKind: CrossMousePromoKind.TrialDiscovery,
             PluginsCardKind: CrossMousePromoKind.TrialDiscovery,
             InstallUrl: "https://crosspaste.com/crossmouse");
-        var dismissed = initial with
+        var viewed = initial with
         {
             Revision = 3,
-            ShowContextualModal = false,
-            DevicesBannerKind = CrossMousePromoKind.None,
+            ShowExtensionsBadge = false,
         };
-        var ownedDismissed = initial with
+        var completedAction = viewed with
         {
             Revision = 4,
+            ShowMainWindowNotice = false,
+            NoticeKind = CrossMousePromoKind.None,
+        };
+        var dismissed = completedAction with
+        {
+            Revision = 5,
+            DevicesBannerKind = CrossMousePromoKind.None,
+        };
+        var ownedDismissed = dismissed with
+        {
+            Revision = 6,
             HasCrossmouseEntitlement = true,
-            ShowContextualModal = false,
             DevicesBannerKind = CrossMousePromoKind.None,
             PluginsCardKind = CrossMousePromoKind.OwnedInstall,
         };
         host.OnCurrentCrossmousePromo = () => initial;
-        var markShownTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.OnMarkCrossmousePromoShown = () =>
+        var markViewedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnMarkCrossmousePluginsPageViewed = () =>
         {
-            markShownTcs.TrySetResult(true);
-            return initial;
+            markViewedTcs.TrySetResult(true);
+            return viewed;
         };
-        var dismissArgTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.OnDismissCrossmousePromo = dontShow =>
+        var completeActionTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnCompleteCrossmouseNoticeAction = () =>
         {
-            dismissArgTcs.TrySetResult(dontShow);
+            completeActionTcs.TrySetResult(true);
+            return completedAction;
+        };
+        var dismissTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnDismissCrossmouseNotice = () =>
+        {
+            dismissTcs.TrySetResult(true);
             return dismissed;
         };
         var ownedDismissTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -355,6 +372,8 @@ public sealed class OcrAndPluginsParityTests
         var promoChangeCount = 0;
         var rev3Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var rev4Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rev5Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rev6Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         store.CrossMousePromoChanged += () =>
         {
             Interlocked.Increment(ref promoChangeCount);
@@ -366,41 +385,57 @@ public sealed class OcrAndPluginsParityTests
             {
                 rev4Tcs.TrySetResult(true);
             }
+            else if (store.CrossMousePromo.Revision == 5)
+            {
+                rev5Tcs.TrySetResult(true);
+            }
+            else if (store.CrossMousePromo.Revision == 6)
+            {
+                rev6Tcs.TrySetResult(true);
+            }
         };
         store.Attach(host);
         Assert.Equal(1, Volatile.Read(ref promoChangeCount));
 
-        Assert.True(store.CrossMousePromo.ShowContextualModal);
+        Assert.True(store.CrossMousePromo.ShowExtensionsBadge);
+        Assert.True(store.CrossMousePromo.ShowMainWindowNotice);
+        Assert.Equal(CrossMousePromoKind.TrialDiscovery, store.CrossMousePromo.NoticeKind);
         Assert.Equal(CrossMousePromoKind.TrialDiscovery, store.CrossMousePromo.DevicesBannerKind);
         Assert.Equal(CrossMousePromoKind.TrialDiscovery, store.CrossMousePromo.PluginsCardKind);
 
         store.OpenCrossMouseInstallUrl();
         Assert.Equal(["https://crosspaste.com/crossmouse"], openedUrls);
 
-        // Redelivering an identical same-revision snapshot (or returning one from MarkCrossMousePromoShown)
-        // must not re-fire CrossMousePromoChanged and trigger a modal refresh loop.
+        // Redelivering an identical same-revision snapshot must not re-fire CrossMousePromoChanged.
         host.LastCrossMousePromoListener!.OnCrossmousePromoChanged(initial with { });
         Assert.Equal(1, Volatile.Read(ref promoChangeCount));
 
-        store.MarkCrossMousePromoShown();
-        Assert.True(await markShownTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.True(store.CrossMousePromo.ShowContextualModal);
-
         // Stale revision is ignored.
-        host.LastCrossMousePromoListener!.OnCrossmousePromoChanged(initial with { Revision = 1, ShowContextualModal = false });
-        Assert.True(store.CrossMousePromo.ShowContextualModal);
+        host.LastCrossMousePromoListener!.OnCrossmousePromoChanged(initial with { Revision = 1, ShowMainWindowNotice = false });
+        Assert.True(store.CrossMousePromo.ShowMainWindowNotice);
         Assert.Equal(1, Volatile.Read(ref promoChangeCount));
 
-        store.DismissCrossMousePromo(dontShowAgain: true);
-        Assert.True(await dismissArgTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        store.MarkCrossMousePluginsPageViewed();
+        Assert.True(await markViewedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.True(await rev3Tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.False(store.CrossMousePromo.ShowContextualModal);
+        Assert.False(store.CrossMousePromo.ShowExtensionsBadge);
+        Assert.True(store.CrossMousePromo.ShowMainWindowNotice);
+
+        store.CompleteCrossMouseNoticeAction();
+        Assert.True(await completeActionTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await rev4Tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(store.CrossMousePromo.ShowMainWindowNotice);
+        Assert.Equal(CrossMousePromoKind.None, store.CrossMousePromo.NoticeKind);
+
+        store.DismissCrossMouseNotice();
+        Assert.True(await dismissTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await rev5Tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(store.CrossMousePromo.ShowMainWindowNotice);
         Assert.Equal(CrossMousePromoKind.None, store.CrossMousePromo.DevicesBannerKind);
-        Assert.Equal(2, Volatile.Read(ref promoChangeCount));
 
         store.DismissCrossMouseOwnedPrompt();
         Assert.True(await ownedDismissTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.True(await rev4Tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await rev6Tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(CrossMousePromoKind.OwnedInstall, store.CrossMousePromo.PluginsCardKind);
 
         var sub = host.LastCrossMousePromoSubscription;

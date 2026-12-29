@@ -308,6 +308,9 @@
             Visibility="Collapsed"
             IsHitTestVisible="False" />
 
+        <!-- Main-Window-Only Manual-Close Lightweight CrossMouse Notice Overlay -->
+        <Grid x:Name="CrossMouseNoticeOverlayHost" />
+
         <!-- Devices & Pairing Modal Dialogs Overlay (scrim + centered 380 epx modal card) -->
         <Grid x:Name="DevicesModalOverlayHost" />
 

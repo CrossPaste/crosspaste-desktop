@@ -48,6 +48,7 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private readonly nint _hwnd;
     private readonly NotificationToastOverlay _toastOverlay;
+    private readonly CrossMouseTopNoticeOverlay _crossMouseNoticeOverlay;
     private readonly DevicesModalOverlay _devicesModalOverlay;
     private readonly ShortcutsModalOverlay _shortcutsModalOverlay;
     private readonly StorageModalOverlay _storageModalOverlay;
@@ -197,17 +198,7 @@ public sealed partial class CrossPasteMainWindow : Window
             _localeStore,
             _pluginsStore,
             _palette,
-            initialFontUri,
-            isCrossMouseModalBlocked: () =>
-                !_isVisible
-                || _isMinimized
-                || _devicesModalOverlay.IsModalOpen
-                || _shortcutsModalOverlay.IsModalOpen
-                || _storageModalOverlay.IsModalOpen
-                || _networkWarningModalOverlay.IsModalOpen
-                || _updateAndNotificationModalOverlay.IsModalOpen
-                || _accountModalOverlay?.IsModalOpen == true,
-            onNavigateToPlugins: () => _router.Navigate(MainWindowRoute.Plugins));
+            initialFontUri);
         _pluginsModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         PluginsModalOverlayHost.Children.Add(_pluginsModalOverlay);
 
@@ -226,6 +217,21 @@ public sealed partial class CrossPasteMainWindow : Window
 
         _tokenPopupOverlay = new TokenPopupOverlay(_localeStore, _devicesStore, _palette, initialFontUri);
         TokenPopupOverlayHost.Children.Add(_tokenPopupOverlay);
+
+        _crossMouseNoticeOverlay = new CrossMouseTopNoticeOverlay(
+            _localeStore,
+            _pluginsStore,
+            _palette,
+            initialFontUri,
+            isDeferred: () =>
+                !_isVisible
+                || _isMinimized
+                || HasActiveModal
+                || _tokenPopupOverlay.HasVisibleCards
+                || _notificationStore.ActiveToasts.Count > 0,
+            onNavigateToPlugins: () => _router.Navigate(MainWindowRoute.Plugins),
+            topPadding: 68.0);
+        CrossMouseNoticeOverlayHost.Children.Add(_crossMouseNoticeOverlay);
 
         _router.RouteChanged += OnRouteChanged;
         _settingsStore.SettingsChanged += OnSettingsChanged;
@@ -320,6 +326,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _pluginsModalOverlay.Refresh();
         _accountStore.CheckSessionIfDue();
         _tokenPopupOverlay.Refresh();
+        _crossMouseNoticeOverlay.Refresh();
         SyncPairingLifecycle();
         SyncAttentionState();
 
@@ -341,7 +348,6 @@ public sealed partial class CrossPasteMainWindow : Window
             _lastPixelRect = rect;
         }
 
-        var wasShowingCrossMouseModal = _pluginsModalOverlay.IsShowingCrossMouseModal;
         _isVisible = false;
         _isMinimized = false;
         _allowLocalPairingAcceptance = false;
@@ -349,10 +355,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.EndEditing();
         _pluginsModalOverlay.Dismiss();
         _pluginsModalOverlay.Refresh();
-        if (wasShowingCrossMouseModal)
-        {
-            _pluginsStore.DismissCrossMousePromo(dontShowAgain: false);
-        }
+        _crossMouseNoticeOverlay.Refresh();
         _accountModalOverlay.DismissLocalConfirms();
         SyncPairingLifecycle();
         SyncAttentionState();
@@ -410,6 +413,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _networkWarningModalOverlay.Detach();
         _updateAndNotificationModalOverlay.Detach();
         _pluginsModalOverlay.Detach();
+        _crossMouseNoticeOverlay.Detach();
         _accountModalOverlay.Detach();
         _tokenPopupOverlay.Detach();
         _toastOverlay.Detach();
@@ -482,6 +486,7 @@ public sealed partial class CrossPasteMainWindow : Window
                 {
                     _isMinimized = nextMinimized;
                     _pluginsModalOverlay.Refresh();
+                    _crossMouseNoticeOverlay.Refresh();
                     SyncPairingLifecycle();
                     SyncAttentionState();
                 }
@@ -596,6 +601,7 @@ public sealed partial class CrossPasteMainWindow : Window
     {
         _tokenPopupOverlay.Refresh();
         _devicesModalOverlay.Refresh();
+        _crossMouseNoticeOverlay.Refresh();
 
         if (!_isVisible)
         {
@@ -665,8 +671,6 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsModalOverlay.Refresh();
     }
 
-    private bool _refreshingCrossMouseModalGuard;
-
     private void OnCrossMousePromoChanged()
     {
         if (_allowClose)
@@ -674,7 +678,8 @@ public sealed partial class CrossPasteMainWindow : Window
             return;
         }
 
-        _pluginsModalOverlay.Refresh();
+        RebuildSidebar();
+        _crossMouseNoticeOverlay.Refresh();
         if (_isVisible && _router.CurrentRoute == MainWindowRoute.Devices)
         {
             RebuildRouteContent();
@@ -698,17 +703,9 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private void OnAnyModalOpenChanged(bool _)
     {
-        if (!_allowClose && !_refreshingCrossMouseModalGuard && !_pluginsModalOverlay.IsBlockingPluginModalOpen)
+        if (!_allowClose)
         {
-            _refreshingCrossMouseModalGuard = true;
-            try
-            {
-                _pluginsModalOverlay.Refresh();
-            }
-            finally
-            {
-                _refreshingCrossMouseModalGuard = false;
-            }
+            _crossMouseNoticeOverlay.Refresh();
         }
 
         SplitGrid.IsHitTestVisible = !HasActiveModal;

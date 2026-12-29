@@ -1622,8 +1622,67 @@ button.cp-account-action-row:disabled {{
 }}
 
 /* ============================================================================
- * CrossMouse Discovery & Owned-Install Banner Card
+ * CrossMouse Top Manual-Close Lightweight Notice & Discovery Banner Card
  * ============================================================================ */
+
+.cp-crossmouse-notice {{
+    padding: 14px;
+    border-radius: 12px;
+    background-color: {card_bg};
+    border: 1px solid {outline_variant};
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+}}
+
+.cp-crossmouse-notice.cp-owned {{
+    border-color: alpha({primary}, 0.32);
+}}
+
+.cp-crossmouse-notice-title {{
+    color: {on_surface};
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+.cp-crossmouse-notice-desc {{
+    color: {on_surface_variant};
+    font-size: 12px;
+    font-weight: 400;
+}}
+
+button.cp-crossmouse-notice-close {{
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 999px;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    color: {on_surface_variant};
+}}
+
+button.cp-crossmouse-notice-close:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.08);
+    color: {on_surface};
+}}
+
+button.cp-crossmouse-notice-cta {{
+    min-height: 26px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary};
+    color: {on_primary};
+    border: none;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+button.cp-crossmouse-notice-cta:hover {{
+    opacity: 0.92;
+}}
 
 .cp-crossmouse-banner {{
     padding: 16px;

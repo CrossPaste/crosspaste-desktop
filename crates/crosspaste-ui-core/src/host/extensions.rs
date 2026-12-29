@@ -231,7 +231,18 @@ impl AppHost {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .ok_or(UiError::HostStopped)?;
-        plugins.set_enabled(&directory_path, enabled, approval.as_ref())
+        let snapshot = plugins.set_enabled(&directory_path, enabled, approval.as_ref())?;
+        if enabled && crate::crossmouse_promo::is_crossmouse_enabled(&snapshot) {
+            let promo = self
+                .crossmouse_promo
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(promo) = promo {
+                promo.record_crossmouse_enabled();
+            }
+        }
+        Ok(snapshot)
     }
 
     /// Subscribes `listener` to plugin list and localization updates.
@@ -314,35 +325,44 @@ impl AppHost {
         Ok(promo.subscribe(listener))
     }
 
-    /// Records that the contextual CrossMouse discovery modal actually became visible on screen
-    /// for the current major release.
-    pub fn mark_crossmouse_promo_shown(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+    /// Marks the Plugins page as viewed once, permanently clearing the Extensions / Plugins
+    /// navigation red-dot badge, and returns the refreshed snapshot.
+    pub fn mark_crossmouse_plugins_page_viewed(&self) -> Result<CrossMousePromoSnapshot, UiError> {
         let promo = self
             .crossmouse_promo
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .ok_or(UiError::HostStopped)?;
-        promo.mark_promo_shown()
+        promo.mark_plugins_page_viewed()
     }
 
-    /// Dismisses the contextual CrossMouse discovery modal (for this major release, or permanently
-    /// when `dont_show_again` is true) and returns the refreshed snapshot.
-    pub fn dismiss_crossmouse_promo(
-        &self,
-        dont_show_again: bool,
-    ) -> Result<CrossMousePromoSnapshot, UiError> {
+    /// Permanently dismisses the once-in-a-lifetime Main Window top notice and simultaneously
+    /// hides the Devices banner (leaving only the silent Plugins page card).
+    pub fn dismiss_crossmouse_notice(&self) -> Result<CrossMousePromoSnapshot, UiError> {
         let promo = self
             .crossmouse_promo
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .ok_or(UiError::HostStopped)?;
-        promo.dismiss_promo(dont_show_again)
+        promo.dismiss_notice()
     }
 
-    /// Dismisses the "You already own CrossMouse" utility banner in Devices view and returns the
-    /// refreshed snapshot.
+    /// Marks the once-in-a-lifetime Main Window top notice as completed after the user clicks its
+    /// primary CTA button (and clears the Plugins red dot as it navigates to Plugins).
+    pub fn complete_crossmouse_notice_action(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        let promo = self
+            .crossmouse_promo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        promo.complete_notice_action()
+    }
+
+    /// Dismisses the "You already own CrossMouse" utility prompt in Devices / top notice and
+    /// returns the refreshed snapshot.
     pub fn dismiss_crossmouse_owned_prompt(&self) -> Result<CrossMousePromoSnapshot, UiError> {
         let promo = self
             .crossmouse_promo

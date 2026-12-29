@@ -88,6 +88,7 @@ public final class NotificationStore: ObservableObject {
     @Published public private(set) var isClearingSavedNotifications: Bool = false
     @Published public private(set) var notificationCenterClearFailed: Bool = false
     @Published public var hasSavedNotifications: Bool = false
+    @Published public var showClearConfirmDialog: Bool = false
 
     /// Whether sound effects are currently enabled (wired to `SettingsStore.snapshot.enableSoundEffect`).
     public var isSoundEnabled: () -> Bool = { false }
@@ -153,6 +154,7 @@ public final class NotificationStore: ObservableObject {
             task.cancel()
         }
         expiryTasks.removeAll()
+        showClearConfirmDialog = false
     }
 
     public func loadSavedNotifications() {

@@ -164,8 +164,10 @@ impl MainWindowController {
             self.spawn_probe_ocr();
         }
 
-        // Entering Plugins refreshes installed plugins off-thread (matches macOS/Windows parity).
+        // Entering Plugins permanently clears the Extensions/Plugins red-dot badge and refreshes
+        // installed plugins off-thread (matches macOS/Windows parity).
         if next == MainWindowRoute::Plugins {
+            self.spawn_mark_crossmouse_plugins_page_viewed();
             self.spawn_reload_plugins();
         }
 
@@ -261,16 +263,6 @@ impl MainWindowController {
                 self.main_row.set_can_target(true);
             }
         }
-        if self.rendered_crossmouse_promo_modal.replace(false)
-            && self.active_pairing_modal.borrow().is_none()
-            && self.active_devices_dialog.borrow().is_none()
-        {
-            clear_box(&self.devices_modal_host);
-            self.devices_modal_open.set(false);
-            self.devices_modal_host.set_visible(false);
-            self.main_row.set_can_focus(true);
-            self.main_row.set_can_target(true);
-        }
     }
 
     /// Returns true when the Main Window is hidden and has no mounted page UI, so background
@@ -288,6 +280,8 @@ impl MainWindowController {
         self.active_token_popup.borrow_mut().take();
         clear_box(&self.token_overlay_host);
         self.token_overlay_host.set_visible(false);
+        clear_box(&self.crossmouse_notice_host);
+        self.crossmouse_notice_host.set_visible(false);
         self.active_storage_stats_table.borrow_mut().take();
         self.active_storage_counters.borrow_mut().take();
         self.active_network_counters.borrow_mut().take();
@@ -307,11 +301,7 @@ impl MainWindowController {
     }
 
     pub fn hide_window(&self) {
-        let was_showing_promo = self.rendered_crossmouse_promo_modal.get();
         self.on_window_hidden();
-        if was_showing_promo {
-            self.spawn_dismiss_crossmouse_promo(false);
-        }
         self.teardown_hidden_ui();
         self.window.set_visible(false);
         (self.callbacks.on_hidden)();

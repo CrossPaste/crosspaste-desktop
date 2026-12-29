@@ -746,15 +746,20 @@ impl AppHost {
         }))
     }
 
-    pub fn mark_crossmouse_promo_shown(&self) -> Result<CrossMousePromoSnapshot, CrossPasteError> {
-        Ok(self.inner.mark_crossmouse_promo_shown()?.into())
+    pub fn mark_crossmouse_plugins_page_viewed(
+        &self,
+    ) -> Result<CrossMousePromoSnapshot, CrossPasteError> {
+        Ok(self.inner.mark_crossmouse_plugins_page_viewed()?.into())
     }
 
-    pub fn dismiss_crossmouse_promo(
+    pub fn dismiss_crossmouse_notice(&self) -> Result<CrossMousePromoSnapshot, CrossPasteError> {
+        Ok(self.inner.dismiss_crossmouse_notice()?.into())
+    }
+
+    pub fn complete_crossmouse_notice_action(
         &self,
-        dont_show_again: bool,
     ) -> Result<CrossMousePromoSnapshot, CrossPasteError> {
-        Ok(self.inner.dismiss_crossmouse_promo(dont_show_again)?.into())
+        Ok(self.inner.complete_crossmouse_notice_action()?.into())
     }
 
     pub fn dismiss_crossmouse_owned_prompt(

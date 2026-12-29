@@ -29,6 +29,7 @@ public final class AccountStore: ObservableObject {
     @Published public private(set) var resendRemainingSeconds: Int = 0
 
     // Account page mutation state
+    @Published public var hasActiveConfirmationDialog: Bool = false
     @Published public private(set) var removingDeviceId: String? = nil
     @Published public var removeDeviceError: String? = nil
     @Published public private(set) var deletingAccount: Bool = false
@@ -119,6 +120,7 @@ public final class AccountStore: ObservableObject {
         subscription.detach()
         host = nil
         isAttached = false
+        hasActiveConfirmationDialog = false
     }
 
     // MARK: - Sign-in Modal Flow

@@ -45,7 +45,7 @@ pub struct AppState {
         deserialize_with = "deserialize_lenient_optional_i64"
     )]
     pub first_seen_at_ms: Option<i64>,
-    /// Dismissal and per-major-release frequency-cap state for CrossMouse prompts.
+    /// Dismissal, badge, and one-time notice state for CrossMouse discovery prompts.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -61,16 +61,32 @@ pub struct AppState {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CrossMousePromoState {
-    /// User chose "Don't show again" on the contextual CrossMouse discovery prompt.
+    /// User dismissed CrossMouse promotion (closed top notice or Devices banner), permanently
+    /// silencing proactive notices, the Devices banner, and the Extensions/Plugins red dot while
+    /// keeping the silent Plugins page entry card.
     #[serde(default)]
     pub permanently_dismissed: bool,
-    /// Highest CrossPaste Desktop major version (e.g. `3` for `3.x`) for which the contextual
-    /// CrossMouse modal was already shown/dismissed (`0` if never shown).
-    #[serde(default)]
-    pub last_shown_major_version: u64,
-    /// User dismissed the "You already own CrossMouse" utility banner in the Devices view.
+    /// User dismissed the "You already own CrossMouse" utility prompt (closed owned top notice or
+    /// Devices banner).
     #[serde(default)]
     pub owned_prompt_dismissed: bool,
+    /// User has visited the Plugins page at least once, permanently clearing the Extensions /
+    /// Plugins sidebar red-dot badge.
+    #[serde(default)]
+    pub plugins_page_viewed: bool,
+    /// User has enabled CrossMouse (`com.crosspaste.mouse`) at least once; manually disabling it
+    /// afterwards keeps the sidebar badge, Devices banner, and top notice silent.
+    #[serde(default)]
+    pub ever_enabled: bool,
+    /// Multi-desktop connection triggered the Main Window top notice; persisted so if the Main
+    /// Window was hidden/minimized or busy in pairing, it presents on the next open without
+    /// stealing focus.
+    #[serde(default)]
+    pub main_window_notice_pending: bool,
+    /// Once-in-a-lifetime Main Window top notice has been completed (closed via `×` or primary
+    /// CTA clicked) and must never appear again.
+    #[serde(default)]
+    pub main_window_notice_completed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -598,8 +614,11 @@ mod tests {
                 s.first_seen_at_ms = Some(1_700_000_000_000);
                 s.crossmouse_promo = Some(CrossMousePromoState {
                     permanently_dismissed: true,
-                    last_shown_major_version: 3,
                     owned_prompt_dismissed: true,
+                    plugins_page_viewed: true,
+                    ever_enabled: true,
+                    main_window_notice_pending: false,
+                    main_window_notice_completed: true,
                 });
                 Ok(())
             })
@@ -611,8 +630,37 @@ mod tests {
             loaded.crossmouse_promo,
             Some(CrossMousePromoState {
                 permanently_dismissed: true,
-                last_shown_major_version: 3,
                 owned_prompt_dismissed: true,
+                plugins_page_viewed: true,
+                ever_enabled: true,
+                main_window_notice_pending: false,
+                main_window_notice_completed: true,
+            })
+        );
+
+        // Legacy state.json carrying obsolete `lastShownMajorVersion` deserializes cleanly.
+        std::fs::write(
+            store.path(),
+            r#"{
+                "schemaVersion": 1,
+                "crossmousePromo": {
+                    "permanentlyDismissed": true,
+                    "lastShownMajorVersion": 3,
+                    "ownedPromptDismissed": false
+                }
+            }"#,
+        )
+        .unwrap();
+        let legacy = store.load().unwrap();
+        assert_eq!(
+            legacy.crossmouse_promo,
+            Some(CrossMousePromoState {
+                permanently_dismissed: true,
+                owned_prompt_dismissed: false,
+                plugins_page_viewed: false,
+                ever_enabled: false,
+                main_window_notice_pending: false,
+                main_window_notice_completed: false,
             })
         );
 

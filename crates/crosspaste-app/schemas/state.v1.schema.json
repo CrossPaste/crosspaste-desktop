@@ -34,12 +34,23 @@
           "type": "boolean",
           "default": false
         },
-        "lastShownMajorVersion": {
-          "type": "integer",
-          "minimum": 0,
-          "default": 0
-        },
         "ownedPromptDismissed": {
+          "type": "boolean",
+          "default": false
+        },
+        "pluginsPageViewed": {
+          "type": "boolean",
+          "default": false
+        },
+        "everEnabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "mainWindowNoticePending": {
+          "type": "boolean",
+          "default": false
+        },
+        "mainWindowNoticeCompleted": {
           "type": "boolean",
           "default": false
         }

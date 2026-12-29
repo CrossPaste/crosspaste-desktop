@@ -70,7 +70,7 @@ pub use notifications::{
     ActiveNotificationCenterHandle, build_clear_notifications_modal, build_notification_center_page,
 };
 pub use plugins::{
-    build_crossmouse_devices_banner, build_crossmouse_promo_modal,
+    build_crossmouse_devices_banner, build_crossmouse_top_notice,
     build_enable_plugin_consent_modal, build_plugins_page, build_uninstall_official_plugin_modal,
 };
 pub use shortcuts::{

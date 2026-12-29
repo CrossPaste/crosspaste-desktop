@@ -1,25 +1,33 @@
-//! Non-intrusive CrossMouse discovery and owned-install utility prompt evaluation & service.
+//! Restrained CrossMouse discovery and owned-install utility prompt evaluation & service.
 //!
 //! Implements the AGPL-3.0 host-side UX contract:
-//! - Contextual, dismissible discovery modal only when CrossMouse (`com.crosspaste.mouse`) is not
-//!   installed, at least 2 paired desktop devices (`macos`/`windows`/`linux`) are concurrently
-//!   online, install age is at least 24 hours, the user has not chosen "Don't show again", and the
-//!   modal has not yet been shown for the current major CrossPaste Desktop release.
-//! - Entitlement-aware messaging: signed-in accounts carrying a CrossMouse entitlement
-//!   (`com.crosspaste.mouse.v1`) never see trial/purchase promotions; instead they receive a
-//!   lightweight "You already own CrossMouse — Install now" utility prompt in the Devices and
-//!   Plugins screens immediately (including on brand-new machines).
+//! - Single-PC topology (`online_desktop_count < 2`): zero proactive popups and no marketing
+//!   banner on the Devices screen; surfaces only a lightweight red-dot badge on Extensions /
+//!   Plugins navigation items (permanently cleared upon visiting Plugins, enabling CrossMouse,
+//!   ever having enabled CrossMouse, or dismissing) plus the silent Plugins page entry card.
+//! - Multi-PC topology (`online_desktop_count >= 2`, counting paired macOS/Windows/Linux
+//!   desktops, with zero install-age cooldown): latches a once-in-a-lifetime, manual-close
+//!   lightweight notice anchored at the top of the Main Window (`duration_ms: None`), persisted as
+//!   pending when the Main Window is hidden/minimized or busy with a pairing modal so it presents
+//!   on next open without stealing focus.
+//! - Lifetime-once & anti-fatigue convergence: closing the notice (`×`) permanently silences the
+//!   top notice, Devices banner, and sidebar badge (preserving only the Plugins page card);
+//!   clicking its primary CTA completes the notice permanently; enabling CrossMouse persists
+//!   `ever_enabled` so manually disabling it later keeps all proactive surfaces silent.
+//! - Entitlement-aware & Store-managed discipline: signed-in accounts carrying a CrossMouse
+//!   entitlement (`com.crosspaste.mouse.v1`) never see marketing/trial copy and receive only
+//!   dismissible utility prompts ("CrossMouse is included with your account"); signed-in accounts
+//!   whose entitlements have not hydrated (`entitlements_known == false`) stay suppressed;
+//!   Microsoft Store (MSIX) builds without a locally bundled CrossMouse artifact stay completely
+//!   silent.
 //! - Strictly contains zero trial countdowns, zero Ed25519 signature verification, zero checkout,
 //!   and zero license gating.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, UNIX_EPOCH};
 
 use crosspaste_app::account::{CloudSession, CloudSessionSnapshot, CloudSessionState};
 use crosspaste_app::state::{AppState, StateManager};
-use crosspaste_core::time::now_epoch_millis;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -36,14 +44,10 @@ pub const CROSSMOUSE_PLUGIN_ID: &str = "com.crosspaste.mouse";
 /// CrossMouse v1 entitlement identifier returned by `GET /v1/account`.
 pub const CROSSMOUSE_ENTITLEMENT_V1: &str = "com.crosspaste.mouse.v1";
 const CROSSMOUSE_ENTITLEMENT_VERSION_PREFIX: &str = "com.crosspaste.mouse.v";
-/// Minimum installation age before showing non-buyer CrossMouse discovery prompts (24 hours).
-pub const CROSSMOUSE_PROMO_MIN_INSTALL_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
 /// Minimum concurrently online paired desktop devices (local desktop + connected paired desktops).
 pub const CROSSMOUSE_PROMO_MIN_ONLINE_DESKTOPS: u32 = 2;
 
-const METADATA_FILE_NAME: &str = ".metadata";
-
-/// Variant of CrossMouse entry/banner to render in Devices or Plugins screens.
+/// Variant of CrossMouse notice, Devices banner, or Plugins entry card.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum CrossMousePromoKind {
     #[default]
@@ -61,29 +65,37 @@ pub struct CrossMousePromoInput {
     /// True when `com.crosspaste.mouse` is discovered from the read-only app-bundled directory,
     /// compatible (`toggleable`), and still disabled — eligible for zero-download activation prompts.
     pub crossmouse_bundled_disabled: bool,
+    /// True when CrossMouse has ever been enabled on this installation (including currently enabled).
+    pub crossmouse_ever_enabled: bool,
     /// True in Microsoft Store (MSIX) builds where remote executable downloads are disabled.
     pub store_managed: bool,
     pub has_crossmouse_entitlement: bool,
     /// True when entitlements are confirmed (always true when signed out; when signed in, true
     /// once `GET /v1/account` has hydrated or a non-empty entitlement list was loaded from disk).
-    /// While false, trial/purchase promotions are suppressed so buyers never see trial prompts.
+    /// While false, all discovery/promo surfaces and badges stay suppressed so buyers never see
+    /// trial copy.
     pub entitlements_known: bool,
     pub online_desktop_count: u32,
-    pub first_seen_at_ms: Option<i64>,
-    pub now_ms: i64,
-    pub current_major_version: u64,
+    /// True once the user has opened the Plugins page at least once.
+    pub plugins_page_viewed: bool,
+    /// True when a multi-desktop connection latched the once-in-a-lifetime top notice (persisted
+    /// while the Main Window was hidden/minimized or blocked by a pairing dialog) and it has not
+    /// yet been completed.
+    pub main_window_notice_pending: bool,
+    /// True once the user closed (`×`) or clicked the primary CTA on the Main Window top notice.
+    pub main_window_notice_completed: bool,
+    /// True once the user dismissed the trial top notice or Devices banner ("close silences all").
     pub permanently_dismissed: bool,
-    pub last_shown_major_version: u64,
-    /// True while the currently visible modal was already recorded shown in this session, keeping
-    /// it mounted until dismissed or another eligibility condition stops holding.
-    pub modal_actively_showing: bool,
+    /// True once the user dismissed the owned top notice or Devices utility banner.
     pub owned_prompt_dismissed: bool,
 }
 
 /// Pure evaluation output returned by [`evaluate_crossmouse_promo`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CrossMousePromoDecision {
-    pub show_contextual_modal: bool,
+    pub show_extensions_badge: bool,
+    pub show_main_window_notice: bool,
+    pub notice_kind: CrossMousePromoKind,
     pub devices_banner_kind: CrossMousePromoKind,
     pub plugins_card_kind: CrossMousePromoKind,
 }
@@ -98,7 +110,15 @@ pub struct CrossMousePromoSnapshot {
     pub crossmouse_bundled: bool,
     pub has_crossmouse_entitlement: bool,
     pub online_desktop_count: u32,
-    pub show_contextual_modal: bool,
+    /// True when the Main Window sidebar "Extensions" item and the "Plugins" navigation item
+    /// under Extensions should render the lightweight red-dot discovery badge.
+    pub show_extensions_badge: bool,
+    /// True when the Main Window should present the once-in-a-lifetime manual-close top notice
+    /// card (deferred by the shell while the Main Window is hidden/minimized or blocked by a
+    /// pairing/modal dialog).
+    pub show_main_window_notice: bool,
+    /// Semantic variant (`OwnedInstall` vs `TrialDiscovery`) of the Main Window top notice card.
+    pub notice_kind: CrossMousePromoKind,
     pub devices_banner_kind: CrossMousePromoKind,
     pub plugins_card_kind: CrossMousePromoKind,
     pub install_url: String,
@@ -112,7 +132,9 @@ impl Default for CrossMousePromoSnapshot {
             crossmouse_bundled: false,
             has_crossmouse_entitlement: false,
             online_desktop_count: 1,
-            show_contextual_modal: false,
+            show_extensions_badge: false,
+            show_main_window_notice: false,
+            notice_kind: CrossMousePromoKind::None,
             devices_banner_kind: CrossMousePromoKind::None,
             plugins_card_kind: CrossMousePromoKind::None,
             install_url: crosspaste_crossmouse_url(DEFAULT_LOCALE),
@@ -166,14 +188,6 @@ pub fn crosspaste_crossmouse_url(locale_code: &str) -> String {
     crosspaste_web_url(locale_code, "crossmouse")
 }
 
-/// Extracts the leading major version integer from a semver-like string (e.g. `"3.1.0-beta.1"` -> `3`).
-/// Returns `0` when no positive major version can be parsed.
-pub fn parse_app_major_version(version: &str) -> u64 {
-    let trimmed = version.trim().trim_start_matches(['v', 'V']);
-    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().unwrap_or(0)
-}
-
 /// Returns true when `entitlements` grants a CrossMouse entitlement (e.g. `"com.crosspaste.mouse.v1"`).
 pub fn has_crossmouse_entitlement(entitlements: &[String]) -> bool {
     entitlements.iter().any(|raw| {
@@ -220,6 +234,14 @@ pub fn is_crossmouse_installed(plugins: &PluginListSnapshot) -> bool {
         .any(|plugin| plugin.id.as_deref() == Some(CROSSMOUSE_PLUGIN_ID))
 }
 
+/// Returns true when the CrossMouse plugin (`com.crosspaste.mouse`) is currently enabled.
+pub fn is_crossmouse_enabled(plugins: &PluginListSnapshot) -> bool {
+    plugins
+        .plugins
+        .iter()
+        .any(|plugin| plugin.id.as_deref() == Some(CROSSMOUSE_PLUGIN_ID) && plugin.enabled)
+}
+
 /// Returns true when `com.crosspaste.mouse` is bundled inside the read-only app installation,
 /// compatible (`toggleable`), and still disabled — ready for zero-download one-click activation.
 pub fn is_crossmouse_bundled_disabled(plugins: &PluginListSnapshot) -> bool {
@@ -231,148 +253,106 @@ pub fn is_crossmouse_bundled_disabled(plugins: &PluginListSnapshot) -> bool {
     })
 }
 
-/// Evaluates whether CrossMouse discovery or owned-install utility surfaces should be shown.
+/// Evaluates CrossMouse sidebar badge, Main Window top notice, Devices banner, and Plugins card.
 pub fn evaluate_crossmouse_promo(input: &CrossMousePromoInput) -> CrossMousePromoDecision {
+    let silent = CrossMousePromoDecision {
+        show_extensions_badge: false,
+        show_main_window_notice: false,
+        notice_kind: CrossMousePromoKind::None,
+        devices_banner_kind: CrossMousePromoKind::None,
+        plugins_card_kind: CrossMousePromoKind::None,
+    };
+
+    // Already installed (enabled or user-installed): hide all promo/discovery surfaces.
     if input.crossmouse_installed && !input.crossmouse_bundled_disabled {
-        return CrossMousePromoDecision {
-            show_contextual_modal: false,
-            devices_banner_kind: CrossMousePromoKind::None,
-            plugins_card_kind: CrossMousePromoKind::None,
-        };
+        return silent;
     }
 
-    // Store-managed builds forbid remote executable downloads; suppress install prompts unless
-    // CrossMouse is locally bundled and ready for zero-download activation.
+    // Store-managed builds (MSIX) forbid remote executable downloads; stay completely silent
+    // unless CrossMouse is locally bundled and ready for zero-download activation.
     if input.store_managed && !input.crossmouse_bundled_disabled {
+        return silent;
+    }
+
+    // Signed-in accounts whose cloud entitlements have not hydrated yet stay suppressed so buyers
+    // never see trial/marketing copy.
+    if !input.has_crossmouse_entitlement && !input.entitlements_known {
+        return silent;
+    }
+
+    let kind = if input.has_crossmouse_entitlement {
+        CrossMousePromoKind::OwnedInstall
+    } else {
+        CrossMousePromoKind::TrialDiscovery
+    };
+
+    // User has enabled CrossMouse before (and later manually disabled/uninstalled it): suppress
+    // sidebar red dot, Devices banner, and top notice while keeping the silent Plugins entry card.
+    if input.crossmouse_ever_enabled {
         return CrossMousePromoDecision {
-            show_contextual_modal: false,
+            show_extensions_badge: false,
+            show_main_window_notice: false,
+            notice_kind: CrossMousePromoKind::None,
             devices_banner_kind: CrossMousePromoKind::None,
-            plugins_card_kind: CrossMousePromoKind::None,
+            plugins_card_kind: kind,
         };
     }
 
-    if input.has_crossmouse_entitlement {
-        return CrossMousePromoDecision {
-            show_contextual_modal: false,
-            devices_banner_kind: if input.owned_prompt_dismissed {
-                CrossMousePromoKind::None
-            } else {
-                CrossMousePromoKind::OwnedInstall
-            },
-            plugins_card_kind: CrossMousePromoKind::OwnedInstall,
-        };
-    }
-
-    if !input.entitlements_known {
-        return CrossMousePromoDecision {
-            show_contextual_modal: false,
-            devices_banner_kind: CrossMousePromoKind::None,
-            plugins_card_kind: CrossMousePromoKind::None,
-        };
-    }
-
-    let install_age_satisfied = input.first_seen_at_ms.is_some_and(|first_seen| {
-        first_seen > 0
-            && input.now_ms >= first_seen
-            && input.now_ms.saturating_sub(first_seen) >= CROSSMOUSE_PROMO_MIN_INSTALL_AGE_MS
-    });
     let multi_desktop_online = input.online_desktop_count >= CROSSMOUSE_PROMO_MIN_ONLINE_DESKTOPS;
-    let major_release_eligible = input.current_major_version > 0
-        && (input.last_shown_major_version < input.current_major_version
-            || input.modal_actively_showing);
+    let dismissed_for_kind = if input.has_crossmouse_entitlement {
+        input.owned_prompt_dismissed
+    } else {
+        input.permanently_dismissed
+    };
 
-    let show_contextual_modal = multi_desktop_online
-        && install_age_satisfied
+    let show_extensions_badge = !input.plugins_page_viewed
+        && !input.main_window_notice_completed
         && !input.permanently_dismissed
-        && major_release_eligible;
+        && !input.owned_prompt_dismissed;
 
-    let devices_banner_kind =
-        if multi_desktop_online && install_age_satisfied && !input.permanently_dismissed {
-            CrossMousePromoKind::TrialDiscovery
-        } else {
-            CrossMousePromoKind::None
-        };
+    let show_main_window_notice = (multi_desktop_online || input.main_window_notice_pending)
+        && !input.main_window_notice_completed
+        && !dismissed_for_kind;
+
+    let notice_kind = if show_main_window_notice {
+        kind
+    } else {
+        CrossMousePromoKind::None
+    };
+
+    let devices_banner_kind = if dismissed_for_kind {
+        CrossMousePromoKind::None
+    } else if input.has_crossmouse_entitlement {
+        CrossMousePromoKind::OwnedInstall
+    } else if multi_desktop_online {
+        CrossMousePromoKind::TrialDiscovery
+    } else {
+        CrossMousePromoKind::None
+    };
 
     CrossMousePromoDecision {
-        show_contextual_modal,
+        show_extensions_badge,
+        show_main_window_notice,
+        notice_kind,
         devices_banner_kind,
-        plugins_card_kind: CrossMousePromoKind::TrialDiscovery,
+        plugins_card_kind: kind,
     }
-}
-
-fn remaining_install_age_delay(first_seen_at_ms: Option<i64>, now_ms: i64) -> Option<Duration> {
-    let first_seen = first_seen_at_ms.filter(|&ts| ts > 0)?;
-    if now_ms < first_seen {
-        // Clock rolled backwards: re-check after a bounded interval instead of sleeping for years.
-        return Some(Duration::from_millis(
-            CROSSMOUSE_PROMO_MIN_INSTALL_AGE_MS as u64,
-        ));
-    }
-    let elapsed = now_ms.saturating_sub(first_seen);
-    if elapsed >= CROSSMOUSE_PROMO_MIN_INSTALL_AGE_MS {
-        return None;
-    }
-    let remaining_ms = (CROSSMOUSE_PROMO_MIN_INSTALL_AGE_MS - elapsed).max(1) as u64;
-    Some(Duration::from_millis(remaining_ms))
-}
-
-fn probe_existing_install_timestamp_ms(user_dir: &Path, now_ms: i64) -> i64 {
-    let metadata_path = user_dir.join(METADATA_FILE_NAME);
-    let Ok(meta) = std::fs::metadata(&metadata_path) else {
-        return now_ms;
-    };
-    let candidates = [meta.created().ok(), meta.modified().ok()];
-    candidates
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t.duration_since(UNIX_EPOCH).ok())
-        .filter_map(|d| i64::try_from(d.as_millis()).ok())
-        .filter(|&ts| ts > 0 && ts <= now_ms)
-        .min()
-        .unwrap_or(now_ms)
-}
-
-fn ensure_first_seen_at_ms(
-    state_manager: &StateManager,
-    user_dir: &Path,
-    first_launch: bool,
-    now_ms: i64,
-) -> i64 {
-    if let Some(existing) = state_manager
-        .current()
-        .first_seen_at_ms
-        .filter(|&ts| ts > 0)
-    {
-        return existing;
-    }
-    let seeded = if first_launch {
-        now_ms
-    } else {
-        probe_existing_install_timestamp_ms(user_dir, now_ms)
-    };
-    if let Ok(updated) = state_manager.update(|state| {
-        if state.first_seen_at_ms.is_none_or(|ts| ts <= 0) {
-            state.first_seen_at_ms = Some(seeded);
-        }
-    }) {
-        return updated.first_seen_at_ms.unwrap_or(seeded);
-    }
-    seeded
 }
 
 // MARK: - Reactive CrossMousePromoService
 
 #[derive(Default, Clone, Copy)]
 struct PromoRuntimeState {
-    dismissed_major_version: u64,
     permanently_dismissed: bool,
     owned_prompt_dismissed: bool,
-    shown_major_version: u64,
-    modal_actively_showing: bool,
+    plugins_page_viewed: bool,
+    ever_enabled: bool,
+    main_window_notice_pending: bool,
+    main_window_notice_completed: bool,
 }
 
 /// Presentation coordinator aggregating devices, plugins, cloud account entitlements, runtime
-/// state, locale, and install-age readiness into [`CrossMousePromoSnapshot`].
+/// state, and locale into [`CrossMousePromoSnapshot`].
 pub struct CrossMousePromoService {
     devices: Arc<DevicesService>,
     plugins: Arc<PluginsService>,
@@ -380,8 +360,6 @@ pub struct CrossMousePromoService {
     state_manager: Arc<StateManager>,
     localization: Arc<LocalizationService>,
     store_managed: bool,
-    app_major_version: u64,
-    fallback_first_seen_at_ms: i64,
     runtime: Handle,
     revision: AtomicU64,
     runtime_state: Mutex<PromoRuntimeState>,
@@ -392,11 +370,7 @@ pub struct CrossMousePromoService {
 }
 
 impl CrossMousePromoService {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        user_dir: &Path,
-        first_launch: bool,
-        app_version: &str,
         store_managed: bool,
         devices: Arc<DevicesService>,
         plugins: Arc<PluginsService>,
@@ -405,28 +379,30 @@ impl CrossMousePromoService {
         localization: Arc<LocalizationService>,
         runtime: Handle,
     ) -> Arc<Self> {
-        let now_ms = now_epoch_millis();
-        let fallback_first_seen_at_ms =
-            ensure_first_seen_at_ms(&state_manager, user_dir, first_launch, now_ms);
-        let app_major_version = parse_app_major_version(app_version);
-
         let initial_devices = devices.current_snapshot();
         let initial_plugins = plugins.current_snapshot();
         let initial_session = cloud_session.current_snapshot();
-        let initial_state = state_manager.current();
         let initial_locale = localization.current_locale().locale;
+
+        let mut initial_rt = PromoRuntimeState::default();
+        let initial_state = reconcile_persisted_triggers(
+            &state_manager,
+            &initial_devices,
+            &initial_plugins,
+            &initial_session,
+            store_managed,
+            &mut initial_rt,
+        );
+
         let initial_snapshot = build_snapshot(
             1,
             &initial_devices,
             &initial_plugins,
             &initial_session,
             &initial_state,
-            PromoRuntimeState::default(),
-            fallback_first_seen_at_ms,
-            app_major_version,
+            initial_rt,
             store_managed,
             &initial_locale,
-            now_ms,
         );
 
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
@@ -439,11 +415,9 @@ impl CrossMousePromoService {
             state_manager,
             localization,
             store_managed,
-            app_major_version,
-            fallback_first_seen_at_ms,
             runtime: runtime.clone(),
             revision: AtomicU64::new(1),
-            runtime_state: Mutex::new(PromoRuntimeState::default()),
+            runtime_state: Mutex::new(initial_rt),
             snapshot_tx,
             host_cancel_tx,
             lifecycle_gate: RwLock::new(true),
@@ -465,17 +439,6 @@ impl CrossMousePromoService {
 
         let task = self.runtime.spawn(async move {
             loop {
-                let sleep_delay = weak
-                    .upgrade()
-                    .and_then(|svc| svc.next_install_age_delay(now_epoch_millis()));
-
-                let age_sleep = async {
-                    match sleep_delay {
-                        Some(delay) => tokio::time::sleep(delay).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-
                 tokio::select! {
                     biased;
                     _ = wait_cancelled(&mut cancel_rx) => break,
@@ -509,13 +472,12 @@ impl CrossMousePromoService {
                         }
                         let _ = locale_rx.borrow_and_update();
                     }
-                    () = age_sleep => {}
                 }
 
                 let Some(svc) = weak.upgrade() else {
                     break;
                 };
-                svc.recompute_and_publish(now_epoch_millis());
+                svc.recompute_and_publish();
             }
         });
 
@@ -614,13 +576,9 @@ impl CrossMousePromoService {
         }
     }
 
-    /// Records that the contextual CrossMouse discovery modal actually became visible on screen
-    /// (with no higher-priority modal obscuring it) for the current major release.
-    ///
-    /// Persists `lastShownMajorVersion` immediately so quitting/restarting or transient peer
-    /// disconnects cannot re-show the modal in the same major release, while keeping the currently
-    /// open modal mounted until dismissed or another eligibility criterion stops holding.
-    pub fn mark_promo_shown(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+    /// Permanently marks the Plugins page as viewed, immediately clearing the Extensions /
+    /// Plugins navigation red-dot badge.
+    pub fn mark_plugins_page_viewed(&self) -> Result<CrossMousePromoSnapshot, UiError> {
         let active = self
             .lifecycle_gate
             .read()
@@ -628,49 +586,41 @@ impl CrossMousePromoService {
         if !*active {
             return Err(UiError::HostStopped);
         }
-        let major = self.app_major_version;
-        if major == 0 || !self.snapshot_tx.borrow().show_contextual_modal {
-            return Ok(self.current_snapshot());
-        }
+        let already_persisted = self
+            .state_manager
+            .current()
+            .crossmouse_promo
+            .as_ref()
+            .is_some_and(|p| p.plugins_page_viewed);
         let should_persist = {
             let mut rt = self
                 .runtime_state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if rt.dismissed_major_version >= major || rt.permanently_dismissed {
-                return Ok(self.current_snapshot());
-            }
-            if rt.modal_actively_showing && rt.shown_major_version >= major {
-                false
-            } else {
-                rt.shown_major_version = rt.shown_major_version.max(major);
-                rt.modal_actively_showing = true;
-                true
-            }
+            let changed = !rt.plugins_page_viewed;
+            rt.plugins_page_viewed = true;
+            changed || !already_persisted
         };
-        if !should_persist {
-            return Ok(self.current_snapshot());
-        }
-        if let Err(err) = self.state_manager.update(|state| {
-            let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
-            if major > promo.last_shown_major_version {
-                promo.last_shown_major_version = major;
-            }
-        }) {
+        if should_persist
+            && let Err(err) = self.state_manager.update(|state| {
+                let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
+                promo.plugins_page_viewed = true;
+            })
+        {
             tracing::warn!(
                 %err,
-                "Failed to persist CrossMouse promo shown version; enforcing cap in memory for this session"
+                "Failed to persist CrossMouse plugins_page_viewed; clearing badge in memory for this session"
             );
         }
-        Ok(self.recompute_and_publish(now_epoch_millis()))
+        Ok(self.recompute_and_publish())
     }
 
-    /// Dismisses the contextual CrossMouse discovery modal for the current major release (and
-    /// permanently across future releases + Devices banner when `dont_show_again` is true).
+    /// Permanently dismisses the once-in-a-lifetime Main Window top notice and simultaneously
+    /// hides the Devices page banner (and red dot), preserving only the silent Plugins entry card.
     ///
-    /// Always applies the dismissal in memory first so storage write failures can never trap the
-    /// modal open over the Main Window, then persists to `state.json` on a best-effort basis.
-    pub fn dismiss_promo(&self, dont_show_again: bool) -> Result<CrossMousePromoSnapshot, UiError> {
+    /// Always applies the dismissal in memory first so storage write failures can never prevent
+    /// closing the notice.
+    pub fn dismiss_notice(&self) -> Result<CrossMousePromoSnapshot, UiError> {
         let active = self
             .lifecycle_gate
             .read()
@@ -678,38 +628,74 @@ impl CrossMousePromoService {
         if !*active {
             return Err(UiError::HostStopped);
         }
-        let major = self.app_major_version;
+        let session = self.cloud_session.current_snapshot();
+        let is_owned = matches!(session.state, CloudSessionState::SignedIn { .. })
+            && has_crossmouse_entitlement(&session.entitlement.entitlements);
         {
             let mut rt = self
                 .runtime_state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            rt.modal_actively_showing = false;
-            rt.dismissed_major_version = rt.dismissed_major_version.max(major);
-            rt.shown_major_version = rt.shown_major_version.max(major);
-            if dont_show_again {
-                rt.permanently_dismissed = true;
+            rt.main_window_notice_completed = true;
+            rt.main_window_notice_pending = false;
+            rt.permanently_dismissed = true;
+            if is_owned {
+                rt.owned_prompt_dismissed = true;
             }
         }
         if let Err(err) = self.state_manager.update(|state| {
             let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
-            if major > promo.last_shown_major_version {
-                promo.last_shown_major_version = major;
-            }
-            if dont_show_again {
-                promo.permanently_dismissed = true;
+            promo.main_window_notice_completed = true;
+            promo.main_window_notice_pending = false;
+            promo.permanently_dismissed = true;
+            if is_owned {
+                promo.owned_prompt_dismissed = true;
             }
         }) {
             tracing::warn!(
                 %err,
-                "Failed to persist CrossMouse promo dismissal; suppressing in memory for this session"
+                "Failed to persist CrossMouse notice dismissal; suppressing in memory for this session"
             );
         }
-        Ok(self.recompute_and_publish(now_epoch_millis()))
+        Ok(self.recompute_and_publish())
     }
 
-    /// Dismisses the lightweight "You already own CrossMouse" utility banner in the Devices view
-    /// while preserving the Official Plugins entry in the Plugins view.
+    /// Permanently completes the once-in-a-lifetime Main Window top notice after the user clicks
+    /// its primary CTA button (and marks the Plugins page viewed since the CTA jumps straight to
+    /// Plugins).
+    pub fn complete_notice_action(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return Err(UiError::HostStopped);
+        }
+        {
+            let mut rt = self
+                .runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.main_window_notice_completed = true;
+            rt.main_window_notice_pending = false;
+            rt.plugins_page_viewed = true;
+        }
+        if let Err(err) = self.state_manager.update(|state| {
+            let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
+            promo.main_window_notice_completed = true;
+            promo.main_window_notice_pending = false;
+            promo.plugins_page_viewed = true;
+        }) {
+            tracing::warn!(
+                %err,
+                "Failed to persist CrossMouse notice action completion; enforcing cap in memory for this session"
+            );
+        }
+        Ok(self.recompute_and_publish())
+    }
+
+    /// Dismisses the lightweight "You already own CrossMouse" utility prompt in Devices / top
+    /// notice while preserving the Official Plugins entry in the Plugins view.
     ///
     /// Always applies the dismissal in memory first so storage write failures never prevent
     /// closing the banner.
@@ -727,38 +713,96 @@ impl CrossMousePromoService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             rt.owned_prompt_dismissed = true;
+            rt.main_window_notice_completed = true;
+            rt.main_window_notice_pending = false;
         }
         if let Err(err) = self.state_manager.update(|state| {
             let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
             promo.owned_prompt_dismissed = true;
+            promo.main_window_notice_completed = true;
+            promo.main_window_notice_pending = false;
         }) {
             tracing::warn!(
                 %err,
                 "Failed to persist CrossMouse owned prompt dismissal; suppressing in memory for this session"
             );
         }
-        Ok(self.recompute_and_publish(now_epoch_millis()))
+        Ok(self.recompute_and_publish())
     }
 
-    fn next_install_age_delay(&self, now_ms: i64) -> Option<Duration> {
-        let state = self.state_manager.current();
-        let first_seen = state
-            .first_seen_at_ms
-            .filter(|&ts| ts > 0)
-            .or(Some(self.fallback_first_seen_at_ms));
-        remaining_install_age_delay(first_seen, now_ms)
+    /// Synchronously persists `ever_enabled = true` when CrossMouse is enabled so manually
+    /// disabling it afterwards never re-surfaces badges, Devices banners, or the top notice.
+    pub fn record_crossmouse_enabled(&self) {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return;
+        }
+        let already_persisted = self
+            .state_manager
+            .current()
+            .crossmouse_promo
+            .as_ref()
+            .is_some_and(|p| p.ever_enabled && p.main_window_notice_completed);
+        {
+            let mut rt = self
+                .runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.ever_enabled = true;
+            rt.main_window_notice_completed = true;
+            rt.main_window_notice_pending = false;
+        }
+        if !already_persisted
+            && let Err(err) = self.state_manager.update(|state| {
+                let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
+                promo.ever_enabled = true;
+                promo.main_window_notice_completed = true;
+                promo.main_window_notice_pending = false;
+            })
+        {
+            tracing::warn!(
+                %err,
+                "Failed to persist CrossMouse ever_enabled; suppressing prompts in memory for this session"
+            );
+        }
+        let _ = self.recompute_and_publish();
     }
 
-    fn recompute_and_publish(&self, now_ms: i64) -> CrossMousePromoSnapshot {
+    fn recompute_and_publish(&self) -> CrossMousePromoSnapshot {
         let devices = self.devices.current_snapshot();
         let plugins = self.plugins.current_snapshot();
         let session = self.cloud_session.current_snapshot();
-        let state = self.state_manager.current();
         let locale = self.localization.current_locale().locale;
-        let runtime_state = *self
+
+        let mut rt_snapshot = *self
             .runtime_state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = reconcile_persisted_triggers(
+            &self.state_manager,
+            &devices,
+            &plugins,
+            &session,
+            self.store_managed,
+            &mut rt_snapshot,
+        );
+        {
+            let mut rt = self
+                .runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.ever_enabled |= rt_snapshot.ever_enabled;
+            rt.main_window_notice_completed |= rt_snapshot.main_window_notice_completed;
+            if rt.main_window_notice_completed || rt.ever_enabled {
+                rt.main_window_notice_pending = false;
+            } else {
+                rt.main_window_notice_pending |= rt_snapshot.main_window_notice_pending;
+            }
+            rt_snapshot = *rt;
+        }
 
         let candidate = build_snapshot(
             0,
@@ -766,28 +810,19 @@ impl CrossMousePromoService {
             &plugins,
             &session,
             &state,
-            runtime_state,
-            self.fallback_first_seen_at_ms,
-            self.app_major_version,
+            rt_snapshot,
             self.store_managed,
             &locale,
-            now_ms,
         );
-
-        if !candidate.show_contextual_modal && runtime_state.modal_actively_showing {
-            let mut rt = self
-                .runtime_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            rt.modal_actively_showing = false;
-        }
 
         self.snapshot_tx.send_if_modified(|current| {
             let changed = current.crossmouse_installed != candidate.crossmouse_installed
                 || current.crossmouse_bundled != candidate.crossmouse_bundled
                 || current.has_crossmouse_entitlement != candidate.has_crossmouse_entitlement
                 || current.online_desktop_count != candidate.online_desktop_count
-                || current.show_contextual_modal != candidate.show_contextual_modal
+                || current.show_extensions_badge != candidate.show_extensions_badge
+                || current.show_main_window_notice != candidate.show_main_window_notice
+                || current.notice_kind != candidate.notice_kind
                 || current.devices_banner_kind != candidate.devices_banner_kind
                 || current.plugins_card_kind != candidate.plugins_card_kind
                 || current.install_url != candidate.install_url;
@@ -806,6 +841,110 @@ impl CrossMousePromoService {
     }
 }
 
+/// Automatically persists two state transitions observed from live services:
+/// 1. `ever_enabled = true` whenever `com.crosspaste.mouse` is currently enabled.
+/// 2. `main_window_notice_pending = true` whenever `online_desktop_count >= 2` while the
+///    once-in-a-lifetime top notice is still eligible, so connecting a second PC while the Main
+///    Window is hidden/minimized persists the pending notice until the user next opens it.
+fn reconcile_persisted_triggers(
+    state_manager: &StateManager,
+    devices: &DevicesSnapshot,
+    plugins: &PluginListSnapshot,
+    session: &CloudSessionSnapshot,
+    store_managed: bool,
+    runtime_state: &mut PromoRuntimeState,
+) -> AppState {
+    let mut state = state_manager.current();
+    let promo_state = state.crossmouse_promo.as_ref();
+
+    let crossmouse_installed = is_crossmouse_installed(plugins);
+    let crossmouse_bundled_disabled = is_crossmouse_bundled_disabled(plugins);
+    let crossmouse_enabled_now = is_crossmouse_enabled(plugins);
+
+    let effective_ever_enabled = promo_state.is_some_and(|p| p.ever_enabled)
+        || runtime_state.ever_enabled
+        || crossmouse_enabled_now;
+
+    if crossmouse_enabled_now {
+        let disk_already_recorded = promo_state.is_some_and(|p| {
+            p.ever_enabled && p.main_window_notice_completed && !p.main_window_notice_pending
+        });
+        runtime_state.ever_enabled = true;
+        runtime_state.main_window_notice_completed = true;
+        runtime_state.main_window_notice_pending = false;
+        if !disk_already_recorded {
+            match state_manager.update(|s| {
+                let promo = s.crossmouse_promo.get_or_insert_with(Default::default);
+                promo.ever_enabled = true;
+                promo.main_window_notice_completed = true;
+                promo.main_window_notice_pending = false;
+            }) {
+                Ok(updated) => state = updated,
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "Failed to persist CrossMouse ever_enabled from active plugin state"
+                    );
+                }
+            }
+        }
+        return state;
+    }
+
+    let signed_in = matches!(session.state, CloudSessionState::SignedIn { .. });
+    let has_entitlement =
+        signed_in && has_crossmouse_entitlement(&session.entitlement.entitlements);
+    let entitlements_known =
+        !signed_in || session.entitlement.entitlements_known || has_entitlement;
+    let online_desktop_count = online_desktop_device_count(devices);
+
+    let promo_state = state.crossmouse_promo.as_ref();
+    let effective_permanently_dismissed =
+        promo_state.is_some_and(|p| p.permanently_dismissed) || runtime_state.permanently_dismissed;
+    let effective_owned_dismissed = promo_state.is_some_and(|p| p.owned_prompt_dismissed)
+        || runtime_state.owned_prompt_dismissed;
+    let effective_notice_completed = promo_state.is_some_and(|p| p.main_window_notice_completed)
+        || runtime_state.main_window_notice_completed;
+    let effective_notice_pending = !effective_notice_completed
+        && !effective_ever_enabled
+        && (promo_state.is_some_and(|p| p.main_window_notice_pending)
+            || runtime_state.main_window_notice_pending);
+
+    let should_latch_pending = online_desktop_count >= CROSSMOUSE_PROMO_MIN_ONLINE_DESKTOPS
+        && !effective_notice_pending
+        && !effective_notice_completed
+        && !effective_ever_enabled
+        && (!crossmouse_installed || crossmouse_bundled_disabled)
+        && !(store_managed && !crossmouse_bundled_disabled)
+        && !(effective_permanently_dismissed && effective_owned_dismissed)
+        && (!entitlements_known
+            || if has_entitlement {
+                !effective_owned_dismissed
+            } else {
+                !effective_permanently_dismissed
+            });
+
+    if should_latch_pending {
+        runtime_state.main_window_notice_pending = true;
+        match state_manager.update(|s| {
+            let promo = s.crossmouse_promo.get_or_insert_with(Default::default);
+            if !promo.main_window_notice_completed && !promo.ever_enabled {
+                promo.main_window_notice_pending = true;
+            }
+        }) {
+            Ok(updated) => state = updated,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "Failed to persist CrossMouse pending Main Window notice; tracking in memory for this session"
+                );
+            }
+        }
+    }
+
+    state
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_snapshot(
     revision: u64,
@@ -814,14 +953,12 @@ fn build_snapshot(
     session: &CloudSessionSnapshot,
     state: &AppState,
     runtime_state: PromoRuntimeState,
-    fallback_first_seen_at_ms: i64,
-    current_major_version: u64,
     store_managed: bool,
     locale: &str,
-    now_ms: i64,
 ) -> CrossMousePromoSnapshot {
     let crossmouse_installed = is_crossmouse_installed(plugins);
     let crossmouse_bundled_disabled = is_crossmouse_bundled_disabled(plugins);
+    let crossmouse_enabled_now = is_crossmouse_enabled(plugins);
     let signed_in = matches!(session.state, CloudSessionState::SignedIn { .. });
     let has_entitlement =
         signed_in && has_crossmouse_entitlement(&session.entitlement.entitlements);
@@ -829,34 +966,35 @@ fn build_snapshot(
         !signed_in || session.entitlement.entitlements_known || has_entitlement;
     let online_desktop_count = online_desktop_device_count(devices);
     let promo_state = state.crossmouse_promo.as_ref();
-    let first_seen_at_ms = state
-        .first_seen_at_ms
-        .filter(|&ts| ts > 0)
-        .or(Some(fallback_first_seen_at_ms));
+
     let effective_permanently_dismissed =
         promo_state.is_some_and(|p| p.permanently_dismissed) || runtime_state.permanently_dismissed;
-    let effective_last_shown_major = promo_state
-        .map_or(0, |p| p.last_shown_major_version)
-        .max(runtime_state.shown_major_version)
-        .max(runtime_state.dismissed_major_version);
     let effective_owned_dismissed = promo_state.is_some_and(|p| p.owned_prompt_dismissed)
         || runtime_state.owned_prompt_dismissed;
-    let modal_actively_showing = runtime_state.modal_actively_showing
-        && runtime_state.dismissed_major_version < current_major_version;
+    let effective_plugins_page_viewed =
+        promo_state.is_some_and(|p| p.plugins_page_viewed) || runtime_state.plugins_page_viewed;
+    let effective_ever_enabled = promo_state.is_some_and(|p| p.ever_enabled)
+        || runtime_state.ever_enabled
+        || crossmouse_enabled_now;
+    let effective_notice_completed = promo_state.is_some_and(|p| p.main_window_notice_completed)
+        || runtime_state.main_window_notice_completed
+        || effective_ever_enabled;
+    let effective_notice_pending = !effective_notice_completed
+        && (promo_state.is_some_and(|p| p.main_window_notice_pending)
+            || runtime_state.main_window_notice_pending);
 
     let decision = evaluate_crossmouse_promo(&CrossMousePromoInput {
         crossmouse_installed,
         crossmouse_bundled_disabled,
+        crossmouse_ever_enabled: effective_ever_enabled,
         store_managed,
         has_crossmouse_entitlement: has_entitlement,
         entitlements_known,
         online_desktop_count,
-        first_seen_at_ms,
-        now_ms,
-        current_major_version,
+        plugins_page_viewed: effective_plugins_page_viewed,
+        main_window_notice_pending: effective_notice_pending,
+        main_window_notice_completed: effective_notice_completed,
         permanently_dismissed: effective_permanently_dismissed,
-        last_shown_major_version: effective_last_shown_major,
-        modal_actively_showing,
         owned_prompt_dismissed: effective_owned_dismissed,
     });
 
@@ -866,7 +1004,9 @@ fn build_snapshot(
         crossmouse_bundled: crossmouse_bundled_disabled,
         has_crossmouse_entitlement: has_entitlement,
         online_desktop_count,
-        show_contextual_modal: decision.show_contextual_modal,
+        show_extensions_badge: decision.show_extensions_badge,
+        show_main_window_notice: decision.show_main_window_notice,
+        notice_kind: decision.notice_kind,
         devices_banner_kind: decision.devices_banner_kind,
         plugins_card_kind: decision.plugins_card_kind,
         install_url: crosspaste_crossmouse_url(locale),
@@ -879,217 +1019,287 @@ mod tests {
     use crate::devices::{DeviceVersionRelation, LocalDeviceViewModel, PairedDeviceViewModel};
     use crate::plugins::PluginItemViewModel;
 
-    const T0: i64 = 1_750_000_000_000;
-    const T_24H: i64 = T0 + CROSSMOUSE_PROMO_MIN_INSTALL_AGE_MS;
-
-    fn base_eligible_input() -> CrossMousePromoInput {
+    fn base_single_pc_input() -> CrossMousePromoInput {
         CrossMousePromoInput {
             crossmouse_installed: false,
             crossmouse_bundled_disabled: false,
+            crossmouse_ever_enabled: false,
             store_managed: false,
             has_crossmouse_entitlement: false,
             entitlements_known: true,
-            online_desktop_count: 2,
-            first_seen_at_ms: Some(T0),
-            now_ms: T_24H,
-            current_major_version: 3,
+            online_desktop_count: 1,
+            plugins_page_viewed: false,
+            main_window_notice_pending: false,
+            main_window_notice_completed: false,
             permanently_dismissed: false,
-            last_shown_major_version: 0,
-            modal_actively_showing: false,
             owned_prompt_dismissed: false,
         }
     }
 
+    fn base_multi_pc_input() -> CrossMousePromoInput {
+        CrossMousePromoInput {
+            online_desktop_count: 2,
+            ..base_single_pc_input()
+        }
+    }
+
     #[test]
-    fn evaluates_all_four_contextual_modal_criteria_and_major_release_cap() {
-        // All 4 criteria satisfied -> show contextual modal + Devices trial banner + Plugins card.
-        let eligible = evaluate_crossmouse_promo(&base_eligible_input());
+    fn single_pc_shows_only_sidebar_badge_and_plugins_card_then_clears_badge_forever_on_view() {
+        // Fresh single PC: red dot on Extensions/Plugins + silent Plugins card; zero notice & zero Devices banner.
+        let single_pc = evaluate_crossmouse_promo(&base_single_pc_input());
         assert_eq!(
-            eligible,
+            single_pc,
             CrossMousePromoDecision {
-                show_contextual_modal: true,
+                show_extensions_badge: true,
+                show_main_window_notice: false,
+                notice_kind: CrossMousePromoKind::None,
+                devices_banner_kind: CrossMousePromoKind::None,
+                plugins_card_kind: CrossMousePromoKind::TrialDiscovery,
+            }
+        );
+
+        // Visiting Plugins page permanently clears the badge while keeping the silent Plugins card.
+        let viewed = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            plugins_page_viewed: true,
+            ..base_single_pc_input()
+        });
+        assert_eq!(
+            viewed,
+            CrossMousePromoDecision {
+                show_extensions_badge: false,
+                show_main_window_notice: false,
+                notice_kind: CrossMousePromoKind::None,
+                devices_banner_kind: CrossMousePromoKind::None,
+                plugins_card_kind: CrossMousePromoKind::TrialDiscovery,
+            }
+        );
+    }
+
+    #[test]
+    fn multi_pc_triggers_top_notice_immediately_and_persists_pending_when_hidden() {
+        // Connecting a 2nd desktop immediately triggers the top notice (no 24h cooldown) and Devices banner.
+        let multi_pc = evaluate_crossmouse_promo(&base_multi_pc_input());
+        assert_eq!(
+            multi_pc,
+            CrossMousePromoDecision {
+                show_extensions_badge: true,
+                show_main_window_notice: true,
+                notice_kind: CrossMousePromoKind::TrialDiscovery,
                 devices_banner_kind: CrossMousePromoKind::TrialDiscovery,
                 plugins_card_kind: CrossMousePromoKind::TrialDiscovery,
             }
         );
 
-        // Criterion 1: CrossMouse already installed -> hide everything.
-        let installed = evaluate_crossmouse_promo(&CrossMousePromoInput {
-            crossmouse_installed: true,
-            ..base_eligible_input()
-        });
-        assert_eq!(
-            installed,
-            CrossMousePromoDecision {
-                show_contextual_modal: false,
-                devices_banner_kind: CrossMousePromoKind::None,
-                plugins_card_kind: CrossMousePromoKind::None,
-            }
-        );
-
-        // Criterion 2: fewer than 2 online desktop devices -> no modal or Devices banner.
-        let single_desktop = evaluate_crossmouse_promo(&CrossMousePromoInput {
+        // Pending notice latched while Main Window was hidden still displays on next open even if
+        // the 2nd desktop went offline in the meantime.
+        let pending_reopen = evaluate_crossmouse_promo(&CrossMousePromoInput {
             online_desktop_count: 1,
-            ..base_eligible_input()
+            main_window_notice_pending: true,
+            ..base_single_pc_input()
         });
-        assert!(!single_desktop.show_contextual_modal);
+        assert!(pending_reopen.show_main_window_notice);
         assert_eq!(
-            single_desktop.devices_banner_kind,
-            CrossMousePromoKind::None
-        );
-        assert_eq!(
-            single_desktop.plugins_card_kind,
+            pending_reopen.notice_kind,
             CrossMousePromoKind::TrialDiscovery
         );
-
-        // Criterion 3: install age < 24 hours (and clock rollback) -> no modal or Devices banner.
-        let too_young = evaluate_crossmouse_promo(&CrossMousePromoInput {
-            now_ms: T_24H - 1,
-            ..base_eligible_input()
-        });
-        assert!(!too_young.show_contextual_modal);
-        assert_eq!(too_young.devices_banner_kind, CrossMousePromoKind::None);
-
-        let clock_rollback = evaluate_crossmouse_promo(&CrossMousePromoInput {
-            now_ms: T0 - 60_000,
-            ..base_eligible_input()
-        });
-        assert!(!clock_rollback.show_contextual_modal);
         assert_eq!(
-            clock_rollback.devices_banner_kind,
+            pending_reopen.devices_banner_kind,
             CrossMousePromoKind::None
         );
 
-        // Criterion 4a: already shown in current major release (3.x) -> modal suppressed,
-        // re-eligible on next major release (4.0) unless permanently dismissed.
-        let shown_in_v3 = evaluate_crossmouse_promo(&CrossMousePromoInput {
-            last_shown_major_version: 3,
-            current_major_version: 3,
-            ..base_eligible_input()
+        // Clicking primary CTA completes the notice permanently (never pops up again) and clears badge.
+        let cta_completed = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            main_window_notice_completed: true,
+            plugins_page_viewed: true,
+            ..base_multi_pc_input()
         });
-        assert!(!shown_in_v3.show_contextual_modal);
+        assert!(!cta_completed.show_extensions_badge);
+        assert!(!cta_completed.show_main_window_notice);
+        assert_eq!(cta_completed.notice_kind, CrossMousePromoKind::None);
         assert_eq!(
-            shown_in_v3.devices_banner_kind,
+            cta_completed.devices_banner_kind,
+            CrossMousePromoKind::TrialDiscovery
+        );
+        assert_eq!(
+            cta_completed.plugins_card_kind,
             CrossMousePromoKind::TrialDiscovery
         );
 
-        let next_major_v4 = evaluate_crossmouse_promo(&CrossMousePromoInput {
-            last_shown_major_version: 3,
-            current_major_version: 4,
-            ..base_eligible_input()
-        });
-        assert!(next_major_v4.show_contextual_modal);
-
-        // Criterion 4b: "Don't show again" permanently suppresses modal + Devices banner even on v4.
-        let permanent = evaluate_crossmouse_promo(&CrossMousePromoInput {
+        // Clicking `×` on top notice permanently silences notice, Devices banner, and sidebar badge
+        // while keeping only the silent Plugins card.
+        let dismissed = evaluate_crossmouse_promo(&CrossMousePromoInput {
             permanently_dismissed: true,
-            last_shown_major_version: 3,
-            current_major_version: 4,
-            ..base_eligible_input()
+            main_window_notice_completed: true,
+            ..base_multi_pc_input()
         });
-        assert!(!permanent.show_contextual_modal);
-        assert_eq!(permanent.devices_banner_kind, CrossMousePromoKind::None);
         assert_eq!(
-            permanent.plugins_card_kind,
-            CrossMousePromoKind::TrialDiscovery
+            dismissed,
+            CrossMousePromoDecision {
+                show_extensions_badge: false,
+                show_main_window_notice: false,
+                notice_kind: CrossMousePromoKind::None,
+                devices_banner_kind: CrossMousePromoKind::None,
+                plugins_card_kind: CrossMousePromoKind::TrialDiscovery,
+            }
         );
     }
 
     #[test]
-    fn owned_entitlement_suppresses_trial_modal_and_surfaces_utility_prompt_immediately() {
-        // Brand-new machine (< 24h, single desktop) signed in with CrossMouse entitlement:
-        // never shows trial modal, immediately shows OwnedInstall in Devices and Plugins.
-        let owned_new_machine = evaluate_crossmouse_promo(&CrossMousePromoInput {
-            crossmouse_installed: false,
-            crossmouse_bundled_disabled: false,
-            store_managed: false,
-            has_crossmouse_entitlement: true,
-            entitlements_known: true,
-            online_desktop_count: 1,
-            first_seen_at_ms: Some(T0),
-            now_ms: T0 + 1_000,
-            current_major_version: 3,
-            permanently_dismissed: true,
-            last_shown_major_version: 3,
-            modal_actively_showing: false,
-            owned_prompt_dismissed: false,
+    fn ever_enabled_and_manually_disabled_silences_all_proactive_surfaces() {
+        // Bundled CrossMouse enabled once and then turned off manually -> silent except Plugins card.
+        let disabled_after_use = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            crossmouse_installed: true,
+            crossmouse_bundled_disabled: true,
+            crossmouse_ever_enabled: true,
+            online_desktop_count: 2,
+            main_window_notice_pending: true,
+            ..base_multi_pc_input()
         });
         assert_eq!(
-            owned_new_machine,
+            disabled_after_use,
             CrossMousePromoDecision {
-                show_contextual_modal: false,
+                show_extensions_badge: false,
+                show_main_window_notice: false,
+                notice_kind: CrossMousePromoKind::None,
+                devices_banner_kind: CrossMousePromoKind::None,
+                plugins_card_kind: CrossMousePromoKind::TrialDiscovery,
+            }
+        );
+
+        // Currently installed (and not bundled-disabled) hides everything.
+        let active = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            crossmouse_installed: true,
+            crossmouse_bundled_disabled: false,
+            ..base_multi_pc_input()
+        });
+        assert_eq!(
+            active,
+            CrossMousePromoDecision {
+                show_extensions_badge: false,
+                show_main_window_notice: false,
+                notice_kind: CrossMousePromoKind::None,
+                devices_banner_kind: CrossMousePromoKind::None,
+                plugins_card_kind: CrossMousePromoKind::None,
+            }
+        );
+    }
+
+    #[test]
+    fn owned_entitlement_shows_utility_prompts_and_unhydrated_stays_suppressed() {
+        // Signed-in buyer on single PC who previously dismissed trial promo: zero popup and
+        // permanently cleared discovery badge, while dismissible OwnedInstall utility prompt on
+        // Devices + Plugins card remains independent and never shows TrialDiscovery.
+        let owned_single = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            has_crossmouse_entitlement: true,
+            permanently_dismissed: true,
+            ..base_single_pc_input()
+        });
+        assert_eq!(
+            owned_single,
+            CrossMousePromoDecision {
+                show_extensions_badge: false,
+                show_main_window_notice: false,
+                notice_kind: CrossMousePromoKind::None,
                 devices_banner_kind: CrossMousePromoKind::OwnedInstall,
                 plugins_card_kind: CrossMousePromoKind::OwnedInstall,
             }
         );
 
-        // Dismissing Devices owned banner hides Devices banner only; Plugins card stays available.
-        let dismissed_banner = evaluate_crossmouse_promo(&CrossMousePromoInput {
-            owned_prompt_dismissed: true,
-            ..CrossMousePromoInput {
-                has_crossmouse_entitlement: true,
-                ..base_eligible_input()
-            }
-        });
-        assert!(!dismissed_banner.show_contextual_modal);
-        assert_eq!(
-            dismissed_banner.devices_banner_kind,
-            CrossMousePromoKind::None
-        );
-        assert_eq!(
-            dismissed_banner.plugins_card_kind,
-            CrossMousePromoKind::OwnedInstall
-        );
-
-        // Once CrossMouse is installed, owned utility prompts also disappear.
-        let owned_installed = evaluate_crossmouse_promo(&CrossMousePromoInput {
-            crossmouse_installed: true,
+        // Signed-in buyer on multi-PC: top notice uses OwnedInstall utility copy (never trial).
+        let owned_multi = evaluate_crossmouse_promo(&CrossMousePromoInput {
             has_crossmouse_entitlement: true,
-            ..base_eligible_input()
+            ..base_multi_pc_input()
         });
         assert_eq!(
-            owned_installed,
+            owned_multi,
             CrossMousePromoDecision {
-                show_contextual_modal: false,
-                devices_banner_kind: CrossMousePromoKind::None,
-                plugins_card_kind: CrossMousePromoKind::None,
+                show_extensions_badge: true,
+                show_main_window_notice: true,
+                notice_kind: CrossMousePromoKind::OwnedInstall,
+                devices_banner_kind: CrossMousePromoKind::OwnedInstall,
+                plugins_card_kind: CrossMousePromoKind::OwnedInstall,
             }
         );
 
-        // Signed-in user whose entitlements have not been hydrated yet must NEVER see trial promos.
-        let pending_entitlements = evaluate_crossmouse_promo(&CrossMousePromoInput {
+        // Dismissing owned prompt hides top notice, Devices banner, and sidebar badge; Plugins card remains.
+        let owned_dismissed = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            has_crossmouse_entitlement: true,
+            owned_prompt_dismissed: true,
+            main_window_notice_completed: true,
+            ..base_multi_pc_input()
+        });
+        assert_eq!(
+            owned_dismissed,
+            CrossMousePromoDecision {
+                show_extensions_badge: false,
+                show_main_window_notice: false,
+                notice_kind: CrossMousePromoKind::None,
+                devices_banner_kind: CrossMousePromoKind::None,
+                plugins_card_kind: CrossMousePromoKind::OwnedInstall,
+            }
+        );
+
+        // Signed-in user whose entitlements have not hydrated (`entitlements_known == false`)
+        // stays completely suppressed (zero badge, zero notice, zero banner, zero Plugins trial card).
+        let unhydrated = evaluate_crossmouse_promo(&CrossMousePromoInput {
             entitlements_known: false,
-            ..base_eligible_input()
+            ..base_multi_pc_input()
         });
         assert_eq!(
-            pending_entitlements,
+            unhydrated,
             CrossMousePromoDecision {
-                show_contextual_modal: false,
+                show_extensions_badge: false,
+                show_main_window_notice: false,
+                notice_kind: CrossMousePromoKind::None,
                 devices_banner_kind: CrossMousePromoKind::None,
                 plugins_card_kind: CrossMousePromoKind::None,
             }
         );
-
-        // Once recorded shown in v3, the currently mounted modal remains open while
-        // `modal_actively_showing` is true, and never reappears once cleared (e.g. peer offline
-        // or app restart).
-        let actively_showing = evaluate_crossmouse_promo(&CrossMousePromoInput {
-            last_shown_major_version: 3,
-            modal_actively_showing: true,
-            ..base_eligible_input()
-        });
-        assert!(actively_showing.show_contextual_modal);
-
-        let after_offline_and_reconnect = evaluate_crossmouse_promo(&CrossMousePromoInput {
-            last_shown_major_version: 3,
-            modal_actively_showing: false,
-            ..base_eligible_input()
-        });
-        assert!(!after_offline_and_reconnect.show_contextual_modal);
     }
 
     #[test]
-    fn entitlement_version_and_url_helpers_handle_edge_cases() {
+    fn store_managed_without_bundled_artifact_is_completely_silent() {
+        let store_no_bundle = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            store_managed: true,
+            crossmouse_bundled_disabled: false,
+            ..base_multi_pc_input()
+        });
+        assert_eq!(
+            store_no_bundle,
+            CrossMousePromoDecision {
+                show_extensions_badge: false,
+                show_main_window_notice: false,
+                notice_kind: CrossMousePromoKind::None,
+                devices_banner_kind: CrossMousePromoKind::None,
+                plugins_card_kind: CrossMousePromoKind::None,
+            }
+        );
+
+        // Store-managed WITH a bundled disabled artifact still enables zero-download discovery.
+        let store_with_bundle = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            store_managed: true,
+            crossmouse_installed: true,
+            crossmouse_bundled_disabled: true,
+            ..base_multi_pc_input()
+        });
+        assert!(store_with_bundle.show_extensions_badge);
+        assert!(store_with_bundle.show_main_window_notice);
+        assert_eq!(
+            store_with_bundle.notice_kind,
+            CrossMousePromoKind::TrialDiscovery
+        );
+        assert_eq!(
+            store_with_bundle.devices_banner_kind,
+            CrossMousePromoKind::TrialDiscovery
+        );
+        assert_eq!(
+            store_with_bundle.plugins_card_kind,
+            CrossMousePromoKind::TrialDiscovery
+        );
+    }
+
+    #[test]
+    fn entitlement_and_url_helpers_handle_edge_cases() {
         assert!(has_crossmouse_entitlement(&[
             "com.crosspaste.mouse.v1".to_owned()
         ]));
@@ -1104,10 +1314,6 @@ mod tests {
             "com.crosspaste.mouse.v".to_owned(),
             "com.crosspaste.mouse.v1-beta".to_owned(),
         ]));
-
-        assert_eq!(parse_app_major_version("3.0.0"), 3);
-        assert_eq!(parse_app_major_version("v4.2.1-beta.1"), 4);
-        assert_eq!(parse_app_major_version("dev"), 0);
 
         assert_eq!(
             crosspaste_crossmouse_url("zh"),
@@ -1227,7 +1433,7 @@ mod tests {
                 capability_labels: Vec::new(),
                 license_notice: None,
                 actions: Vec::new(),
-                enabled: false,
+                enabled: true,
                 toggleable: true,
                 runnable: false,
                 service_status: None,
@@ -1236,23 +1442,181 @@ mod tests {
             }],
         };
         assert!(is_crossmouse_installed(&plugins));
+        assert!(is_crossmouse_enabled(&plugins));
         assert!(!is_crossmouse_bundled_disabled(&plugins));
     }
 
     #[test]
-    fn ensure_first_seen_at_ms_respects_first_launch_and_existing_state() {
+    fn reconcile_persisted_triggers_latches_pending_notice_and_records_ever_enabled() {
+        use crosspaste_app::account::{CloudEntitlement, CloudSessionSnapshot};
+
         let dir = tempfile::tempdir().unwrap();
         let state_manager = StateManager::for_user_dir(dir.path(), AppState::default());
 
-        // Fresh install always seeds `now_ms`.
-        let seeded = ensure_first_seen_at_ms(&state_manager, dir.path(), true, T_24H);
-        assert_eq!(seeded, T_24H);
-        assert_eq!(state_manager.current().first_seen_at_ms, Some(T_24H));
+        let make_peer = |id: &str, state: DeviceConnectState| PairedDeviceViewModel {
+            app_instance_id: id.to_owned(),
+            device_id: id.to_owned(),
+            device_name: id.to_owned(),
+            note_name: None,
+            display_name: id.to_owned(),
+            user_name: "u".to_owned(),
+            app_version: "3.0.0".to_owned(),
+            platform_kind: DevicePlatformKind::Windows,
+            platform_display_name: "Windows".to_owned(),
+            platform_version: "11".to_owned(),
+            arch: "x86_64".to_owned(),
+            connect_host_address: None,
+            port: 13129,
+            connect_state: state,
+            allow_send: true,
+            allow_receive: true,
+            version_relation: DeviceVersionRelation::EqualTo,
+            is_legacy_transport: false,
+        };
+        let two_desktops = DevicesSnapshot {
+            revision: 1,
+            local_device: LocalDeviceViewModel {
+                app_instance_id: "local".to_owned(),
+                device_name: "Mac".to_owned(),
+                user_name: "u".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                device_id: "local".to_owned(),
+                platform_kind: DevicePlatformKind::Macos,
+                platform_display_name: "macOS".to_owned(),
+                platform_version: "15".to_owned(),
+                arch: "arm64".to_owned(),
+                port: 13129,
+            },
+            online_devices: vec![make_peer("win", DeviceConnectState::Connected)],
+            offline_devices: Vec::new(),
+            nearby_devices: Vec::new(),
+            blocked_devices: Vec::new(),
+            searching_nearby: false,
+            unverified_device: None,
+            pairing_sessions: Vec::new(),
+            acceptance_open_until: 0,
+            acceptance_locked: false,
+            show_pairing_code_seq: 0,
+            qr_code_payload: None,
+            qr_code_expires_at: 0,
+        };
+        let single_desktop = DevicesSnapshot {
+            online_devices: Vec::new(),
+            ..two_desktops.clone()
+        };
+        let no_plugins = PluginListSnapshot {
+            revision: 1,
+            plugins_directory: "/tmp/plugins".to_owned(),
+            plugins: Vec::new(),
+        };
+        let signed_out = CloudSessionSnapshot {
+            state: CloudSessionState::SignedOut,
+            entitlement: CloudEntitlement::default(),
+            removed_from_account: false,
+        };
 
-        // Subsequent calls preserve the already-persisted timestamp.
-        let preserved =
-            ensure_first_seen_at_ms(&state_manager, dir.path(), false, T_24H + 5_000_000);
-        assert_eq!(preserved, T_24H);
+        // Connecting a 2nd PC persists `main_window_notice_pending = true` so hidden Main Window
+        // will still surface the notice on next open even after the peer disconnects.
+        let mut rt = PromoRuntimeState::default();
+        let after_connect = reconcile_persisted_triggers(
+            &state_manager,
+            &two_desktops,
+            &no_plugins,
+            &signed_out,
+            false,
+            &mut rt,
+        );
+        assert!(
+            after_connect
+                .crossmouse_promo
+                .as_ref()
+                .is_some_and(|p| p.main_window_notice_pending)
+        );
+        let snap_after_disconnect = build_snapshot(
+            2,
+            &single_desktop,
+            &no_plugins,
+            &signed_out,
+            &after_connect,
+            PromoRuntimeState::default(),
+            false,
+            "en",
+        );
+        assert!(snap_after_disconnect.show_main_window_notice);
+        assert_eq!(
+            snap_after_disconnect.notice_kind,
+            CrossMousePromoKind::TrialDiscovery
+        );
+
+        // Enabling bundled CrossMouse persists `ever_enabled = true` and clears pending notice;
+        // manually disabling it afterwards keeps badge, banner, and notice permanently silent.
+        let bundled_enabled = PluginListSnapshot {
+            revision: 2,
+            plugins_directory: "/tmp/plugins".to_owned(),
+            plugins: vec![PluginItemViewModel {
+                directory_path:
+                    "/Applications/CrossPaste.app/Contents/Resources/plugins/com.crosspaste.mouse"
+                        .to_owned(),
+                directory_name: "com.crosspaste.mouse".to_owned(),
+                is_app_bundled: true,
+                id: Some(CROSSMOUSE_PLUGIN_ID.to_owned()),
+                version: Some("0.1.0".to_owned()),
+                runtime: "service".to_owned(),
+                is_service: true,
+                display_name: "CrossMouse".to_owned(),
+                status_text: String::new(),
+                has_error_status: false,
+                paste_types: Vec::new(),
+                supported_kinds: Vec::new(),
+                hosts: Vec::new(),
+                capabilities: Vec::new(),
+                capability_labels: Vec::new(),
+                license_notice: None,
+                actions: Vec::new(),
+                enabled: true,
+                toggleable: true,
+                runnable: false,
+                service_status: None,
+                has_settings_ui: false,
+                can_restart: false,
+            }],
+        };
+        let after_enable = reconcile_persisted_triggers(
+            &state_manager,
+            &two_desktops,
+            &bundled_enabled,
+            &signed_out,
+            false,
+            &mut rt,
+        );
+        let promo_persisted = after_enable.crossmouse_promo.as_ref().unwrap();
+        assert!(promo_persisted.ever_enabled);
+        assert!(promo_persisted.main_window_notice_completed);
+        assert!(!promo_persisted.main_window_notice_pending);
+
+        let mut bundled_disabled = bundled_enabled;
+        bundled_disabled.plugins[0].enabled = false;
+        let after_manual_disable = build_snapshot(
+            3,
+            &two_desktops,
+            &bundled_disabled,
+            &signed_out,
+            &after_enable,
+            PromoRuntimeState::default(),
+            false,
+            "en",
+        );
+        assert!(!after_manual_disable.show_extensions_badge);
+        assert!(!after_manual_disable.show_main_window_notice);
+        assert_eq!(after_manual_disable.notice_kind, CrossMousePromoKind::None);
+        assert_eq!(
+            after_manual_disable.devices_banner_kind,
+            CrossMousePromoKind::None
+        );
+        assert_eq!(
+            after_manual_disable.plugins_card_kind,
+            CrossMousePromoKind::TrialDiscovery
+        );
     }
 
     #[test]
@@ -1314,7 +1678,7 @@ mod tests {
         };
 
         // Signed-in session before `/v1/account` hydrates (`entitlements_known == false`)
-        // must suppress all trial discovery surfaces.
+        // must suppress all discovery surfaces and badges.
         let unhydrated_signed_in = CloudSessionSnapshot {
             state: CloudSessionState::SignedIn {
                 account_id: "acct-1".to_owned(),
@@ -1336,17 +1700,16 @@ mod tests {
             &unhydrated_signed_in,
             &AppState::default(),
             PromoRuntimeState::default(),
-            T0,
-            3,
             false,
             "en",
-            T_24H,
         );
-        assert!(!suppressed.show_contextual_modal);
+        assert!(!suppressed.show_extensions_badge);
+        assert!(!suppressed.show_main_window_notice);
+        assert_eq!(suppressed.notice_kind, CrossMousePromoKind::None);
         assert_eq!(suppressed.devices_banner_kind, CrossMousePromoKind::None);
         assert_eq!(suppressed.plugins_card_kind, CrossMousePromoKind::None);
 
-        // Once hydrated as confirmed non-buyer, contextual modal becomes eligible.
+        // Once hydrated as confirmed non-buyer, top notice and Devices banner become eligible immediately.
         let hydrated_non_buyer = CloudSessionSnapshot {
             entitlement: CloudEntitlement {
                 entitlements: Vec::new(),
@@ -1362,19 +1725,18 @@ mod tests {
             &hydrated_non_buyer,
             &AppState::default(),
             PromoRuntimeState::default(),
-            T0,
-            3,
             false,
             "en",
-            T_24H,
         );
-        assert!(eligible.show_contextual_modal);
+        assert!(eligible.show_extensions_badge);
+        assert!(eligible.show_main_window_notice);
+        assert_eq!(eligible.notice_kind, CrossMousePromoKind::TrialDiscovery);
         assert_eq!(
             eligible.devices_banner_kind,
             CrossMousePromoKind::TrialDiscovery
         );
 
-        // In-memory runtime dismissal suppresses modal/banner even if disk `AppState` failed to save.
+        // In-memory runtime dismissal suppresses notice, Devices banner, and badge even if disk write failed.
         let dismissed_in_memory = build_snapshot(
             3,
             &two_desktops,
@@ -1382,19 +1744,15 @@ mod tests {
             &hydrated_non_buyer,
             &AppState::default(),
             PromoRuntimeState {
-                dismissed_major_version: 3,
                 permanently_dismissed: true,
-                owned_prompt_dismissed: false,
-                shown_major_version: 3,
-                modal_actively_showing: false,
+                main_window_notice_completed: true,
+                ..Default::default()
             },
-            T0,
-            3,
             false,
             "en",
-            T_24H,
         );
-        assert!(!dismissed_in_memory.show_contextual_modal);
+        assert!(!dismissed_in_memory.show_extensions_badge);
+        assert!(!dismissed_in_memory.show_main_window_notice);
         assert_eq!(
             dismissed_in_memory.devices_banner_kind,
             CrossMousePromoKind::None
@@ -1417,15 +1775,14 @@ mod tests {
             &AppState::default(),
             PromoRuntimeState {
                 owned_prompt_dismissed: true,
+                main_window_notice_completed: true,
                 ..Default::default()
             },
-            T0,
-            3,
             false,
             "en",
-            T_24H,
         );
-        assert!(!owned_dismissed_in_memory.show_contextual_modal);
+        assert!(!owned_dismissed_in_memory.show_extensions_badge);
+        assert!(!owned_dismissed_in_memory.show_main_window_notice);
         assert_eq!(
             owned_dismissed_in_memory.devices_banner_kind,
             CrossMousePromoKind::None
@@ -1434,105 +1791,42 @@ mod tests {
             owned_dismissed_in_memory.plugins_card_kind,
             CrossMousePromoKind::OwnedInstall
         );
+    }
 
-        // App-bundled disabled CrossMouse remains eligible for zero-download activation prompts
-        // (including in Store mode), and suppresses all prompts once enabled.
-        let bundled_disabled = PluginListSnapshot {
-            revision: 2,
-            plugins_directory: "/tmp/plugins".to_owned(),
-            plugins: vec![PluginItemViewModel {
-                directory_path:
-                    "/Applications/CrossPaste.app/Contents/Resources/plugins/com.crosspaste.mouse"
-                        .to_owned(),
-                directory_name: "com.crosspaste.mouse".to_owned(),
-                is_app_bundled: true,
-                id: Some(CROSSMOUSE_PLUGIN_ID.to_owned()),
-                version: Some("0.1.0".to_owned()),
-                runtime: "service".to_owned(),
-                is_service: true,
-                display_name: "CrossMouse".to_owned(),
-                status_text: "0.1.0 · Background service".to_owned(),
-                has_error_status: false,
-                paste_types: Vec::new(),
-                supported_kinds: Vec::new(),
-                hosts: Vec::new(),
-                capabilities: vec!["devices.read".to_owned()],
-                capability_labels: vec!["Read paired devices".to_owned()],
-                license_notice: Some("Commercial plugin".to_owned()),
-                actions: Vec::new(),
-                enabled: false,
-                toggleable: true,
-                runnable: false,
-                service_status: None,
-                has_settings_ui: false,
-                can_restart: false,
-            }],
-        };
-        let bundled_store_snap = build_snapshot(
-            5,
-            &two_desktops,
-            &bundled_disabled,
-            &hydrated_non_buyer,
-            &AppState::default(),
-            PromoRuntimeState::default(),
-            T0,
-            3,
-            true,
-            "en",
-            T_24H,
-        );
-        assert!(bundled_store_snap.crossmouse_installed);
-        assert!(bundled_store_snap.crossmouse_bundled);
-        assert!(bundled_store_snap.show_contextual_modal);
+    #[test]
+    fn dismissed_or_completed_badge_never_reappears_when_switching_account_entitlements() {
+        // 1. User dismissed the trial top notice without ever visiting the Plugins page,
+        //    then signs into an account carrying CrossMouse entitlement.
+        //    Badge must remain permanently cleared, while the owned Devices utility banner
+        //    retains its independent owned_prompt_dismissed rule.
+        let mut after_trial_dismiss_then_owned = base_single_pc_input();
+        after_trial_dismiss_then_owned.permanently_dismissed = true;
+        after_trial_dismiss_then_owned.main_window_notice_completed = true;
+        after_trial_dismiss_then_owned.has_crossmouse_entitlement = true;
+        after_trial_dismiss_then_owned.owned_prompt_dismissed = false;
+        let decision = evaluate_crossmouse_promo(&after_trial_dismiss_then_owned);
+        assert!(!decision.show_extensions_badge);
+        assert!(!decision.show_main_window_notice);
         assert_eq!(
-            bundled_store_snap.devices_banner_kind,
-            CrossMousePromoKind::TrialDiscovery
+            decision.devices_banner_kind,
+            CrossMousePromoKind::OwnedInstall
         );
 
-        // Store-managed without bundled CrossMouse suppresses remote download prompts.
-        let missing_store_snap = build_snapshot(
-            6,
-            &two_desktops,
-            &no_plugins,
-            &hydrated_non_buyer,
-            &AppState::default(),
-            PromoRuntimeState::default(),
-            T0,
-            3,
-            true,
-            "en",
-            T_24H,
-        );
-        assert!(!missing_store_snap.show_contextual_modal);
-        assert_eq!(
-            missing_store_snap.devices_banner_kind,
-            CrossMousePromoKind::None
-        );
-        assert_eq!(
-            missing_store_snap.plugins_card_kind,
-            CrossMousePromoKind::None
-        );
+        // 2. Owned user dismissed their Devices banner (or owned notice) without visiting the
+        //    Plugins page, then signs out. Badge must still stay permanently cleared.
+        let mut after_owned_dismiss_then_signed_out = base_single_pc_input();
+        after_owned_dismiss_then_signed_out.has_crossmouse_entitlement = false;
+        after_owned_dismiss_then_signed_out.owned_prompt_dismissed = true;
+        after_owned_dismiss_then_signed_out.permanently_dismissed = false;
+        let decision = evaluate_crossmouse_promo(&after_owned_dismiss_then_signed_out);
+        assert!(!decision.show_extensions_badge);
 
-        // Enabling bundled CrossMouse clears bundled-disabled flag and hides all promo prompts.
-        let mut bundled_enabled = bundled_disabled;
-        bundled_enabled.plugins[0].enabled = true;
-        let active_snap = build_snapshot(
-            7,
-            &two_desktops,
-            &bundled_enabled,
-            &hydrated_non_buyer,
-            &AppState::default(),
-            PromoRuntimeState::default(),
-            T0,
-            3,
-            true,
-            "en",
-            T_24H,
-        );
-        assert!(active_snap.crossmouse_installed);
-        assert!(!active_snap.crossmouse_bundled);
-        assert!(!active_snap.show_contextual_modal);
-        assert_eq!(active_snap.devices_banner_kind, CrossMousePromoKind::None);
-        assert_eq!(active_snap.plugins_card_kind, CrossMousePromoKind::None);
+        // 3. User clicked CTA on top notice (main_window_notice_completed = true) without
+        //    recording plugins_page_viewed: badge stays cleared regardless of entitlement.
+        let mut after_notice_cta_only = base_single_pc_input();
+        after_notice_cta_only.main_window_notice_completed = true;
+        assert!(!evaluate_crossmouse_promo(&after_notice_cta_only).show_extensions_badge);
+        after_notice_cta_only.has_crossmouse_entitlement = true;
+        assert!(!evaluate_crossmouse_promo(&after_notice_cta_only).show_extensions_badge);
     }
 }

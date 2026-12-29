@@ -21,6 +21,7 @@ internal sealed partial class ExtensionHubPageView : Grid
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
     private readonly NotificationStore _notificationStore;
+    private readonly PluginsStore _pluginsStore;
     private readonly MainWindowRouter _router;
     private readonly ScrollViewer _scrollViewer;
 
@@ -31,18 +32,21 @@ internal sealed partial class ExtensionHubPageView : Grid
     private string _proxyHost;
     private string _proxyPort;
     private AnimatedSegmentedControl? _protocolSegmentedControl;
+    private Ellipse? _pluginsBadgeDot;
     private bool _detached;
 
     public ExtensionHubPageView(
         LocaleStore localeStore,
         SettingsStore settingsStore,
         NotificationStore notificationStore,
+        PluginsStore pluginsStore,
         MainWindowRouter router,
         ThemePalette palette)
     {
         _localeStore = localeStore;
         _settingsStore = settingsStore;
         _notificationStore = notificationStore;
+        _pluginsStore = pluginsStore;
         _router = router;
         _palette = palette;
 
@@ -62,6 +66,7 @@ internal sealed partial class ExtensionHubPageView : Grid
         Children.Add(_scrollViewer);
 
         _settingsStore.SettingsChanged += OnSettingsChanged;
+        _pluginsStore.CrossMousePromoChanged += OnCrossMousePromoChanged;
         RebuildLayout();
     }
 
@@ -86,7 +91,24 @@ internal sealed partial class ExtensionHubPageView : Grid
         _detached = true;
         _protocolSegmentedControl?.Detach();
         _protocolSegmentedControl = null;
+        _pluginsBadgeDot = null;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
+        _pluginsStore.CrossMousePromoChanged -= OnCrossMousePromoChanged;
+    }
+
+    private void OnCrossMousePromoChanged()
+    {
+        if (_detached)
+        {
+            return;
+        }
+
+        if (_pluginsBadgeDot is not null)
+        {
+            _pluginsBadgeDot.Visibility = _pluginsStore.CrossMousePromo.ShowExtensionsBadge
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
     }
 
     private void OnSettingsChanged(SettingsSnapshot snap)
@@ -110,6 +132,7 @@ internal sealed partial class ExtensionHubPageView : Grid
 
         _protocolSegmentedControl?.Detach();
         _protocolSegmentedControl = null;
+        _pluginsBadgeDot = null;
 
         var root = new StackPanel
         {
@@ -162,7 +185,9 @@ internal sealed partial class ExtensionHubPageView : Grid
                     subtitle: _localeStore.T("plugins_desc"),
                     icon: CrossPasteIcon.Extension,
                     iconColor: _palette.IconColors.Purple,
-                    onClick: () => _router.Navigate(MainWindowRoute.Plugins)),
+                    onClick: () => _router.Navigate(MainWindowRoute.Plugins),
+                    showBadge: _pluginsStore.CrossMousePromo.ShowExtensionsBadge,
+                    onBadgeCreated: dot => _pluginsBadgeDot = dot),
             ]);
         root.Children.Add(extCard);
 
