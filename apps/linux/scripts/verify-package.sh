@@ -599,9 +599,23 @@ EOF
 
             validate_desktop /usr/share/applications/com.crosspaste.desktop.desktop
             validate_xml /usr/share/metainfo/com.crosspaste.desktop.metainfo.xml
+            DEB_INSTALLED_CM_LICENSE="/usr/share/doc/crosspaste/LICENSE-CrossMouse.txt"
+            if [[ ! -f "${DEB_INSTALLED_CM_LICENSE}" ]] \
+                && [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 || "${HAS_DEB_CM}" -eq 1 ]] \
+                && grep -RqsE '^[[:space:]]*path-exclude([[:space:]]+|=)/usr/share/doc/\*' /etc/dpkg/dpkg.cfg /etc/dpkg/dpkg.cfg.d 2>/dev/null; then
+                # Minimal Debian container images (e.g. debian:bookworm-slim) configure dpkg
+                # `path-exclude=/usr/share/doc/*` (keeping only `/usr/share/doc/*/copyright`).
+                # The .deb entry itself was already verified via `dpkg-deb -c` above; extract it
+                # from the package archive so `verify-staged` still validates its full notice text.
+                DEB_INSTALLED_CM_LICENSE="${WORK_DIR}/deb-installed-license/LICENSE-CrossMouse.txt"
+                mkdir -p "$(dirname "${DEB_INSTALLED_CM_LICENSE}")"
+                dpkg-deb --fsys-tarfile "${PKG_PATH}" \
+                    | tar -xOf - ./usr/share/doc/crosspaste/LICENSE-CrossMouse.txt \
+                    > "${DEB_INSTALLED_CM_LICENSE}"
+            fi
             verify_linux_bundled_crossmouse \
                 /usr/lib/crosspaste/plugins/com.crosspaste.mouse \
-                /usr/share/doc/crosspaste/LICENSE-CrossMouse.txt \
+                "${DEB_INSTALLED_CM_LICENSE}" \
                 "deb-installed"
             if [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 || "${HAS_DEB_CM}" -eq 1 ]]; then
                 grep -Fq "LicenseRef-CrossMouse-Proprietary" /usr/share/doc/crosspaste/copyright || {
