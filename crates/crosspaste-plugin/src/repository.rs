@@ -686,16 +686,9 @@ impl PluginRepository {
             }
         }
 
-        let state = PluginState {
-            id: manifest.id.clone(),
-            version: manifest.version.clone(),
-            enabled,
-            source: match plugin.source {
-                PluginSource::AppBundled => PluginState::SOURCE_APP_BUNDLED.to_owned(),
-                PluginSource::UserInstalled => PluginState::SOURCE_LOCAL.to_owned(),
-            },
-            installed_at: now_epoch_millis(),
-        };
+        let plugin_source = plugin.source;
+        let plugin_id = manifest.id.clone();
+        let plugin_version = manifest.version.clone();
         let approval_record = if enabled {
             let approval = approval.expect("checked above");
             Some(PluginApprovalRecord {
@@ -712,6 +705,30 @@ impl PluginRepository {
         };
         let dao = self.plugin_state_dao.clone();
         let upsert_result = tokio::task::spawn_blocking(move || {
+            let resolved_source = match plugin_source {
+                PluginSource::AppBundled => PluginState::SOURCE_APP_BUNDLED.to_owned(),
+                PluginSource::UserInstalled => {
+                    // Preserve `official` origin when confirming or toggling the exact same
+                    // version installed by the official plugin installer so later app-bundled
+                    // host upgrades can still inherit approval seamlessly.
+                    match dao.get_by_id(&plugin_id)? {
+                        Some(existing)
+                            if existing.source == PluginState::SOURCE_OFFICIAL
+                                && existing.version == plugin_version =>
+                        {
+                            PluginState::SOURCE_OFFICIAL.to_owned()
+                        }
+                        _ => PluginState::SOURCE_LOCAL.to_owned(),
+                    }
+                }
+            };
+            let state = PluginState {
+                id: plugin_id,
+                version: plugin_version,
+                enabled,
+                source: resolved_source,
+                installed_at: now_epoch_millis(),
+            };
             dao.upsert_with_approval(&state, approval_record.as_ref())
         })
         .await;
@@ -2168,5 +2185,110 @@ mod tests {
         assert_eq!(after_explicit_handoff.len(), 1);
         assert!(after_explicit_handoff[0].is_user_installed());
         assert!(after_explicit_handoff[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn official_fresh_install_enabled_by_user_preserves_official_source_across_bundled_upgrades()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let user_plugins_dir = dir.path().join("plugins");
+        let bundled_dir = dir.path().join("bundled");
+
+        // 1. Fresh official install writes `source = "official", enabled = false`.
+        write_service_plugin(
+            &user_plugins_dir,
+            "com.crosspaste.mouse",
+            "com.crosspaste.mouse",
+            "0.1.0",
+            &["devices.read"],
+            &[],
+            &["/bin/sh", "official.sh"],
+        );
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+
+        let unbundled_repo = PluginRepository::with_requirement_checker(
+            desktop_mac_env(),
+            dao.clone(),
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        );
+        unbundled_repo
+            .persist_official_state("com.crosspaste.mouse", "0.1.0", false, None, Some(""))
+            .await
+            .unwrap();
+        let scanned = unbundled_repo.reload().await;
+        assert_eq!(scanned.len(), 1);
+        assert!(!scanned[0].enabled);
+
+        // 2. User confirms enable dialog (and toggles off/on) -> `official` source is preserved.
+        let approval = PluginEnableApproval::from_manifest(scanned[0].manifest.as_ref().unwrap());
+        unbundled_repo
+            .set_enabled(&scanned[0].directory, true, Some(&approval))
+            .await;
+        assert_eq!(
+            dao.get_by_id("com.crosspaste.mouse")
+                .unwrap()
+                .unwrap()
+                .source,
+            PluginState::SOURCE_OFFICIAL
+        );
+        unbundled_repo
+            .set_enabled(&scanned[0].directory, false, None)
+            .await;
+        unbundled_repo
+            .set_enabled(&scanned[0].directory, true, Some(&approval))
+            .await;
+        assert_eq!(
+            dao.get_by_id("com.crosspaste.mouse")
+                .unwrap()
+                .unwrap()
+                .source,
+            PluginState::SOURCE_OFFICIAL
+        );
+
+        // 3. Host upgrades to a build bundling the same version (0.1.0) -> stays enabled & runnable.
+        write_service_plugin(
+            &bundled_dir,
+            "com.crosspaste.mouse",
+            "com.crosspaste.mouse",
+            "0.1.0",
+            &["devices.read"],
+            &[],
+            &["/bin/sh", "bundled.sh"],
+        );
+        let bundled_repo = PluginRepository::with_requirement_checker(
+            desktop_mac_env(),
+            dao.clone(),
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        )
+        .with_app_bundled_plugins_dir(Some(bundled_dir.clone()));
+        let same_ver_bundled = bundled_repo.reload().await;
+        assert_eq!(same_ver_bundled.len(), 1);
+        assert!(same_ver_bundled[0].is_app_bundled());
+        assert!(same_ver_bundled[0].enabled);
+        assert!(same_ver_bundled[0].is_runnable());
+
+        // 4. Host upgrades to a build bundling a newer version (0.2.0, same permissions) -> auto-inherits.
+        write_service_plugin(
+            &bundled_dir,
+            "com.crosspaste.mouse",
+            "com.crosspaste.mouse",
+            "0.2.0",
+            &["devices.read"],
+            &[],
+            &["/bin/sh", "bundled-v2.sh"],
+        );
+        let upgraded_bundled = bundled_repo.reload().await;
+        assert_eq!(upgraded_bundled.len(), 1);
+        assert!(upgraded_bundled[0].is_app_bundled());
+        assert!(upgraded_bundled[0].enabled);
+        assert!(upgraded_bundled[0].is_runnable());
+        let persisted = dao.get_by_id("com.crosspaste.mouse").unwrap().unwrap();
+        assert_eq!(persisted.version, "0.2.0");
+        assert_eq!(persisted.source, PluginState::SOURCE_APP_BUNDLED);
     }
 }

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use rusqlite::{Result, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Result, TransactionBehavior, params};
 
 use crate::Database;
 
@@ -62,6 +62,24 @@ impl PluginStateDao {
                 })
             })?
             .collect()
+    }
+
+    pub fn get_by_id(&self, id: &str) -> Result<Option<PluginState>> {
+        let conn = self.database.read_connection()?;
+        conn.query_row(
+            "SELECT id, version, enabled, source, installedAt FROM PluginStateEntity WHERE id = ?",
+            params![id],
+            |row| {
+                Ok(PluginState {
+                    id: row.get(0)?,
+                    version: row.get(1)?,
+                    enabled: row.get(2)?,
+                    source: row.get(3)?,
+                    installed_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
     }
 
     pub fn get_all_approvals(&self) -> Result<Vec<PluginApprovalRecord>> {

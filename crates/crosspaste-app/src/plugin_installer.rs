@@ -4,7 +4,7 @@
 //! Honors manual HTTP/SOCKS proxy settings from [`ConfigManager`] and enforces HTTPS-only
 //! (except loopback HTTP for local development/tests) with no HTTPS-to-HTTP redirect downgrades.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{BufWriter, Write};
@@ -16,13 +16,14 @@ use std::time::{Duration, Instant};
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_plugin::{
     InstalledPluginOutcome, LocalPlugin, MAX_PLUGIN_CHECKSUMS_BYTES, MAX_PLUGIN_MANIFEST_BYTES,
-    MatchedReleaseArtifact, OFFICIAL_CROSSMOUSE_PLUGIN_ID, PackagingChannel, ParsedCatalogDocument,
-    PluginArchiveLimits, PluginInstallError, PluginProblem, PluginRepository, ReleaseManifest,
-    ServicePluginSupervisor, cleanup_stale_installer_dirs, create_staging_dir,
-    extract_archive_safely, install_staged_plugin_atomically, match_release_artifact,
-    parse_catalog_document, parse_sha256sums, resolve_official_catalog_url, resolve_safe_asset_url,
-    uninstall_plugin_by_id, validate_endpoint_url, validate_extracted_plugin,
-    validate_release_manifest, verify_manifest_against_sha256sums,
+    MatchedReleaseArtifact, OFFICIAL_CROSSMOUSE_MANIFEST_URL, OFFICIAL_CROSSMOUSE_PLUGIN_ID,
+    PackagingChannel, ParsedCatalogDocument, PluginArchiveLimits, PluginInstallError,
+    PluginProblem, PluginRepository, ReleaseManifest, ServicePluginSupervisor,
+    cleanup_stale_installer_dirs, create_staging_dir, extract_archive_safely,
+    install_staged_plugin_atomically, match_release_artifact, parse_catalog_document,
+    parse_sha256sums, resolve_official_catalog_url, resolve_safe_asset_url, uninstall_plugin_by_id,
+    validate_endpoint_url, validate_extracted_plugin, validate_release_manifest,
+    verify_manifest_against_sha256sums,
 };
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
@@ -507,6 +508,7 @@ pub struct OfficialPluginManager {
     archive_limits: PluginArchiveLimits,
     state: Mutex<OfficialPluginManagerSnapshot>,
     state_tx: watch::Sender<OfficialPluginManagerSnapshot>,
+    deferred_catalog_plugins: Mutex<HashSet<String>>,
     active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     stale_cleanup: tokio::sync::OnceCell<()>,
     shutdown_tx: watch::Sender<bool>,
@@ -551,6 +553,7 @@ impl OfficialPluginManager {
             archive_limits,
             state: Mutex::new(initial),
             state_tx,
+            deferred_catalog_plugins: Mutex::new(HashSet::new()),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             stale_cleanup: tokio::sync::OnceCell::new(),
             shutdown_tx,
@@ -630,33 +633,31 @@ impl OfficialPluginManager {
         });
     }
 
-    async fn should_defer_remote_catalog_for_disabled_bundled_crossmouse(&self) -> bool {
-        // Explicit multi-plugin catalog URLs may describe plugins other than CrossMouse; only
-        // defer automatic/reload fetches when targeting CrossMouse's release manifest.
-        if self
-            .catalog_url
-            .trim_end_matches('/')
-            .ends_with("/catalog.json")
-        {
-            return false;
+    fn is_single_crossmouse_manifest_url(catalog_url: &str) -> bool {
+        if catalog_url == OFFICIAL_CROSSMOUSE_MANIFEST_URL {
+            return true;
         }
+        reqwest::Url::parse(catalog_url).is_ok_and(|parsed| {
+            let path = parsed.path().trim_end_matches('/');
+            path.ends_with("/release-manifest.json") || path == "release-manifest.json"
+        })
+    }
+
+    async fn disabled_compatible_app_bundled_ids(&self) -> HashSet<String> {
         let mut plugins = self.repository.current_plugins();
         if plugins.is_empty() && self.repository.app_bundled_plugins_directory().is_some() {
             plugins = self.repository.reload().await;
         }
-        plugins.iter().any(|plugin| {
-            plugin.is_app_bundled()
-                && !plugin.enabled
-                && plugin.problem.is_none()
-                && plugin
-                    .manifest
-                    .as_ref()
-                    .is_some_and(|m| m.id == OFFICIAL_CROSSMOUSE_PLUGIN_ID)
-        })
+        plugins
+            .into_iter()
+            .filter(|plugin| plugin.is_app_bundled() && !plugin.enabled && plugin.problem.is_none())
+            .filter_map(|plugin| plugin.manifest.map(|m| m.id))
+            .collect()
     }
 
     /// Fetches and validates the official plugin catalog / `release-manifest.json`.
-    /// When `force` is `false`, returns the cached snapshot if refreshed within the last 15 min.
+    /// When `force` is `false`, returns the cached snapshot if refreshed within the last 15 min
+    /// and no previously deferred app-bundled plugin has since been enabled.
     pub async fn refresh_catalog(
         &self,
         force: bool,
@@ -664,16 +665,23 @@ impl OfficialPluginManager {
         if !self.packaging_channel.allows_remote_plugin_downloads() {
             return Ok(self.current_snapshot());
         }
-        if self
-            .should_defer_remote_catalog_for_disabled_bundled_crossmouse()
-            .await
+        let deferred_ids = self.disabled_compatible_app_bundled_ids().await;
+        if Self::is_single_crossmouse_manifest_url(&self.catalog_url)
+            && deferred_ids.contains(OFFICIAL_CROSSMOUSE_PLUGIN_ID)
         {
             return Ok(self.current_snapshot());
         }
         let now = now_epoch_millis();
         if !force {
+            let previously_deferred_now_active = self
+                .deferred_catalog_plugins
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|id| !deferred_ids.contains(id));
             let snap = self.current_snapshot();
-            if !snap.catalog.is_empty()
+            if !previously_deferred_now_active
+                && !snap.catalog.is_empty()
                 && snap
                     .last_checked_ms
                     .is_some_and(|ts| now.saturating_sub(ts) < CATALOG_CACHE_TTL_MS)
@@ -687,10 +695,16 @@ impl OfficialPluginManager {
         });
 
         let mut cancel_rx = self.shutdown_tx.subscribe();
-        let fetched = self.fetch_catalog_records(&mut cancel_rx).await;
+        let fetched = self
+            .fetch_catalog_records(&mut cancel_rx, &deferred_ids)
+            .await;
 
         match fetched {
-            Ok(records) => {
+            Ok((records, skipped_ids)) => {
+                *self
+                    .deferred_catalog_plugins
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = skipped_ids;
                 let updated = self.mutate_state(|s| {
                     s.checking_updates = false;
                     s.last_checked_ms = Some(now_epoch_millis());
@@ -843,7 +857,9 @@ impl OfficialPluginManager {
 
         // Always fetch fresh manifest metadata before downloading so installs/updates never use
         // stale URLs or stale checksums.
-        let records = self.fetch_catalog_records(cancel_rx).await?;
+        let (records, _) = self
+            .fetch_catalog_records(cancel_rx, &HashSet::new())
+            .await?;
         let mut target_record = None;
         self.mutate_state(|s| {
             s.last_checked_ms = Some(now_epoch_millis());
@@ -1009,7 +1025,8 @@ impl OfficialPluginManager {
     async fn fetch_catalog_records(
         &self,
         cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<Vec<OfficialPluginCatalogRecord>, PluginInstallError> {
+        skip_plugin_ids: &HashSet<String>,
+    ) -> Result<(Vec<OfficialPluginCatalogRecord>, HashSet<String>), PluginInstallError> {
         let raw_bytes = self
             .transport
             .fetch_bytes(&self.catalog_url, MAX_PLUGIN_MANIFEST_BYTES, cancel_rx)
@@ -1021,21 +1038,33 @@ impl OfficialPluginManager {
             .map_err(|e| PluginInstallError::ManifestInvalid(e.to_string()))?;
 
         let env = self.repository.environment();
+        let mut skipped_ids = HashSet::new();
         match parsed {
             ParsedCatalogDocument::SingleManifest(manifest) => {
                 let manifest = *manifest;
+                if skip_plugin_ids.contains(&manifest.plugin_id) {
+                    skipped_ids.insert(manifest.plugin_id);
+                    return Ok((Vec::new(), skipped_ids));
+                }
                 let matched_artifact = match_release_artifact(&manifest, &self.catalog_url, env);
-                Ok(vec![OfficialPluginCatalogRecord {
-                    plugin_id: manifest.plugin_id.clone(),
-                    manifest_url: self.catalog_url.clone(),
-                    manifest,
-                    raw_manifest_bytes: Some(raw_bytes),
-                    matched_artifact,
-                }])
+                Ok((
+                    vec![OfficialPluginCatalogRecord {
+                        plugin_id: manifest.plugin_id.clone(),
+                        manifest_url: self.catalog_url.clone(),
+                        manifest,
+                        raw_manifest_bytes: Some(raw_bytes),
+                        matched_artifact,
+                    }],
+                    skipped_ids,
+                ))
             }
             ParsedCatalogDocument::CatalogIndex(index) => {
                 let mut records = Vec::with_capacity(index.plugins.len());
                 for entry in index.plugins {
+                    if skip_plugin_ids.contains(&entry.plugin_id) {
+                        skipped_ids.insert(entry.plugin_id);
+                        continue;
+                    }
                     if let Some(rel_url) = entry.manifest_url.as_deref() {
                         // Always fetch the exact published manifest bytes when `manifestUrl` is
                         // provided (even if `latestManifest` is also inlined) so `SHA256SUMS.txt`
@@ -1083,7 +1112,7 @@ impl OfficialPluginManager {
                         });
                     }
                 }
-                Ok(records)
+                Ok((records, skipped_ids))
             }
         }
     }
@@ -2034,5 +2063,202 @@ mod tests {
         repo.reload().await;
         let _ = manager.refresh_catalog(false).await;
         assert_eq!(transport.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn multi_plugin_catalog_defers_only_disabled_bundled_plugins_regardless_of_query_string()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled_dir = tmp.path().join("bundled");
+        let mouse_dir = bundled_dir.join("com.crosspaste.mouse");
+        fs::create_dir_all(&mouse_dir).unwrap();
+        fs::write(
+            mouse_dir.join("manifest.json"),
+            r#"{
+                "id": "com.crosspaste.mouse",
+                "version": "0.1.0",
+                "minAppVersion": "3.0.1",
+                "name": { "en": "CrossMouse" },
+                "runtime": "service",
+                "capabilities": ["devices.read"],
+                "platforms": { "macos": { "command": ["./crossmouse"] } }
+            }"#,
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let dao = Arc::new(PluginStateDao::new(db));
+        let paths = Arc::new(UserDataPathProvider::new(tmp.path().to_path_buf()));
+        let env = PluginEnvironment::desktop_default(
+            Platform {
+                name: Platform::MACOS.to_owned(),
+                arch: "arm64".to_owned(),
+                bit_mode: 64,
+                version: "14".to_owned(),
+            },
+            "3.0.1",
+        );
+        let repo = Arc::new(
+            PluginRepository::with_requirement_checker(
+                env,
+                dao,
+                paths.clone(),
+                Arc::new(|_| Vec::new()),
+            )
+            .with_app_bundled_plugins_dir(Some(bundled_dir)),
+        );
+        let supervisor = Arc::new(ServicePluginSupervisor::new(
+            repo.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            paths,
+        ));
+
+        let catalog_body = serde_json::json!({
+            "schemaVersion": 1,
+            "plugins": [
+                {
+                    "pluginId": "com.crosspaste.mouse",
+                    "manifestUrl": "com.crosspaste.mouse/latest/release-manifest.json"
+                },
+                {
+                    "pluginId": "com.example.other",
+                    "manifestUrl": "com.example.other/latest/release-manifest.json"
+                }
+            ]
+        })
+        .to_string();
+        let make_release = |plugin_id: &str, version: &str| {
+            serde_json::json!({
+                "schemaVersion": 1,
+                "pluginId": plugin_id,
+                "version": version,
+                "minAppVersion": "3.0.1",
+                "name": { "en": plugin_id },
+                "description": { "en": "Test plugin" },
+                "runtime": "service",
+                "capabilities": ["devices.read"],
+                "artifacts": [
+                    {
+                        "os": "macos",
+                        "arch": ["arm64", "x64"],
+                        "filename": "pkg.zip",
+                        "archiveFormat": "zip",
+                        "sizeBytes": 128,
+                        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "command": ["./run"]
+                    }
+                ]
+            })
+            .to_string()
+        };
+
+        struct RecordingTransport {
+            urls: Mutex<Vec<String>>,
+            responses: HashMap<String, Vec<u8>>,
+        }
+        impl OfficialPluginTransport for RecordingTransport {
+            fn fetch_bytes<'a>(
+                &'a self,
+                url: &'a str,
+                _max_bytes: usize,
+                _cancel_rx: &'a mut watch::Receiver<bool>,
+            ) -> BoxFuture<'a, Result<Vec<u8>, PluginInstallError>> {
+                self.urls.lock().unwrap().push(url.to_owned());
+                let response = self.responses.get(url).cloned();
+                Box::pin(async move {
+                    response.ok_or_else(|| PluginInstallError::Network(format!("unexpected {url}")))
+                })
+            }
+
+            fn download_to_file<'a>(
+                &'a self,
+                _url: &'a str,
+                _dest_path: &'a Path,
+                _expected_size: u64,
+                _max_bytes: u64,
+                _cancel_rx: &'a mut watch::Receiver<bool>,
+                _on_progress: ProgressCallback<'a>,
+            ) -> BoxFuture<'a, Result<(String, u64), PluginInstallError>> {
+                Box::pin(async { Err(PluginInstallError::Network("not used".into())) })
+            }
+        }
+
+        let catalog_url = "https://oss.crosspaste.com/plugins/catalog.json?channel=stable";
+        let mouse_manifest_url =
+            "https://oss.crosspaste.com/plugins/com.crosspaste.mouse/latest/release-manifest.json";
+        let other_manifest_url =
+            "https://oss.crosspaste.com/plugins/com.example.other/latest/release-manifest.json";
+
+        let mut responses = HashMap::new();
+        responses.insert(catalog_url.to_owned(), catalog_body.into_bytes());
+        responses.insert(
+            mouse_manifest_url.to_owned(),
+            make_release("com.crosspaste.mouse", "0.2.0").into_bytes(),
+        );
+        responses.insert(
+            other_manifest_url.to_owned(),
+            make_release("com.example.other", "1.0.0").into_bytes(),
+        );
+        let transport = Arc::new(RecordingTransport {
+            urls: Mutex::new(Vec::new()),
+            responses,
+        });
+
+        let manager = OfficialPluginManager::with_transport(
+            catalog_url,
+            transport.clone(),
+            repo.clone(),
+            supervisor,
+            PluginArchiveLimits::default(),
+        );
+
+        // 1. With bundled CrossMouse disabled, `catalog.json?channel=stable` still refreshes
+        //    other plugins while never fetching CrossMouse's sub-manifest.
+        let snap1 = manager.refresh_catalog(true).await.unwrap();
+        assert!(snap1.catalog.contains_key("com.example.other"));
+        assert!(!snap1.catalog.contains_key("com.crosspaste.mouse"));
+        {
+            let fetched = transport.urls.lock().unwrap();
+            assert_eq!(
+                fetched.as_slice(),
+                &[catalog_url.to_owned(), other_manifest_url.to_owned()]
+            );
+        }
+
+        // 2. Once bundled CrossMouse is enabled, even a non-forced refresh bypasses the partial
+        //    cache and fetches CrossMouse's sub-manifest.
+        let plugins = repo.reload().await;
+        let approval = crosspaste_plugin::PluginEnableApproval::from_manifest(
+            plugins[0].manifest.as_ref().unwrap(),
+        );
+        repo.set_enabled(&mouse_dir, true, Some(&approval)).await;
+        let snap2 = manager.refresh_catalog(false).await.unwrap();
+        assert!(snap2.catalog.contains_key("com.example.other"));
+        assert!(snap2.catalog.contains_key("com.crosspaste.mouse"));
+        {
+            let fetched = transport.urls.lock().unwrap();
+            assert!(fetched.iter().any(|u| u == mouse_manifest_url));
+        }
+
+        // 3. Single CrossMouse manifest URL with a query string still stays completely offline
+        //    while bundled CrossMouse is disabled.
+        repo.set_enabled(&mouse_dir, false, None).await;
+        let single_transport = Arc::new(RecordingTransport {
+            urls: Mutex::new(Vec::new()),
+            responses: HashMap::new(),
+        });
+        let single_mgr = OfficialPluginManager::with_transport(
+            "https://oss.crosspaste.com/plugins/com.crosspaste.mouse/latest/release-manifest.json?channel=stable",
+            single_transport.clone(),
+            repo.clone(),
+            Arc::new(ServicePluginSupervisor::new(
+                repo,
+                Arc::new(PluginSessionRegistry::new()),
+                Arc::new(UserDataPathProvider::new(tmp.path().to_path_buf())),
+            )),
+            PluginArchiveLimits::default(),
+        );
+        single_mgr.refresh_catalog(true).await.unwrap();
+        assert!(single_transport.urls.lock().unwrap().is_empty());
     }
 }
