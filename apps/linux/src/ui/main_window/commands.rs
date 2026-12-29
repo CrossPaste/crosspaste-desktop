@@ -767,6 +767,36 @@ impl MainWindowController {
         });
     }
 
+    pub fn activate_or_install_crossmouse(self: &Rc<Self>) {
+        let official = self
+            .stores
+            .plugins
+            .borrow()
+            .crossmouse_official_plugin()
+            .cloned();
+        if let Some(item) = official {
+            self.perform_official_plugin_primary_action(&item);
+            return;
+        }
+        let bundled = self.stores.plugins.borrow().snapshot().and_then(|snap| {
+            snap.plugins
+                .iter()
+                .find(|p| {
+                    p.id.as_deref() == Some(crosspaste_ui_core::CROSSMOUSE_PLUGIN_ID)
+                        && !p.enabled
+                        && p.toggleable
+                })
+                .cloned()
+        });
+        if let Some(plugin) = bundled {
+            self.open_app_modal(ActiveAppModal::EnablePlugin(plugin));
+            return;
+        }
+        self.spawn_install_or_update_official_plugin(
+            crosspaste_ui_core::CROSSMOUSE_PLUGIN_ID.to_owned(),
+        );
+    }
+
     pub fn perform_official_plugin_primary_action(self: &Rc<Self>, item: &OfficialPluginViewModel) {
         use crosspaste_ui_core::OfficialPluginAction;
         match item.action {

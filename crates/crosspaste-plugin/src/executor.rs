@@ -1,14 +1,17 @@
 //! Port of Kotlin `com.crosspaste.plugin.ProcessPluginExecutor`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crosspaste_storage::path::is_inside;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+
+use crate::repository::PluginSource;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -68,6 +71,7 @@ impl ProcessPluginExecutor {
     ) -> std::io::Result<PluginProcessResult> {
         self.execute_cancellable(
             directory,
+            PluginSource::UserInstalled,
             command,
             input,
             language,
@@ -82,6 +86,7 @@ impl ProcessPluginExecutor {
     pub async fn execute_cancellable(
         &self,
         directory: &Path,
+        source: PluginSource,
         command: &[String],
         input: &str,
         language: &str,
@@ -99,7 +104,8 @@ impl ProcessPluginExecutor {
             });
         }
 
-        let resolved = resolve_plugin_command(directory, command);
+        let resolved = resolve_plugin_command(directory, command, source)
+            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason))?;
         let Some((program, args)) = resolved.split_first() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -355,24 +361,192 @@ impl PipeCapture {
     }
 }
 
-/// A relative executable containing a path separator (`./tool`, `bin\tool.exe`) resolves against the
-/// plugin directory; bare names (`powershell`) keep the PATH lookup, and arguments resolve through
-/// the working directory.
-pub fn resolve_plugin_command(directory: &Path, command: &[String]) -> Vec<String> {
+/// Returns `<Bundle>.app/Contents` when `directory` is a plugin folder nested directly inside
+/// a macOS application bundle's read-only plugins directory
+/// (`<Bundle>.app/Contents/Resources/plugins/<plugin>`).
+pub(crate) fn macos_app_bundle_contents_root(directory: &Path) -> Option<PathBuf> {
+    let plugins_dir = directory.parent()?;
+    if !plugins_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("plugins"))
+    {
+        return None;
+    }
+    let resources_dir = plugins_dir.parent()?;
+    if !resources_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Resources"))
+    {
+        return None;
+    }
+    let contents_dir = resources_dir.parent()?;
+    if !contents_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Contents"))
+    {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    let bundle_name = app_bundle.file_name().and_then(|n| n.to_str())?;
+    if bundle_name.len() > ".app".len() && bundle_name.to_ascii_lowercase().ends_with(".app") {
+        Some(contents_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Returns the containment boundary that relative executable commands from `directory` must stay
+/// strictly inside.
+///
+/// - User-installed plugins and non-`.app` bundled plugins are strictly confined to `directory`.
+/// - App-bundled macOS plugins living under `<Bundle>.app/Contents/Resources/plugins/<plugin>` may
+///   resolve `..` relative helper paths (such as
+///   `../../../Helpers/CrossMouse.app/Contents/MacOS/crossmouse` per Apple TN2206 nested code
+///   signing) as long as the resolved path remains strictly inside `<Bundle>.app/Contents`.
+pub fn allowed_command_root(directory: &Path, source: PluginSource) -> PathBuf {
+    if source == PluginSource::AppBundled
+        && let Some(contents_root) = macos_app_bundle_contents_root(directory)
+    {
+        return contents_root;
+    }
+    directory.to_path_buf()
+}
+
+fn normalize_lexical_base(path: &Path) -> Result<(Vec<Component<'_>>, Vec<String>), String> {
+    let mut prefix_and_root = Vec::new();
+    let mut normals: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => prefix_and_root.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normals.pop().is_none() {
+                    return Err(format!(
+                        "plugin directory '{}' traverses above root",
+                        path.display()
+                    ));
+                }
+            }
+            Component::Normal(seg) => {
+                normals.push(seg.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Ok((prefix_and_root, normals))
+}
+
+fn build_lexical_path(prefix_and_root: &[Component<'_>], normals: &[String]) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in prefix_and_root {
+        out.push(comp.as_os_str());
+    }
+    for seg in normals {
+        out.push(seg);
+    }
+    out
+}
+
+fn is_absolute_executable(executable: &str) -> bool {
+    let bytes = executable.as_bytes();
+    let is_windows_drive_or_unc = executable.starts_with("\\\\")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+    Path::new(executable).is_absolute() || executable.starts_with('/') || is_windows_drive_or_unc
+}
+
+/// Resolves `command` for a plugin in `directory`, validating that any relative executable path
+/// containing a path separator (`./tool`, `bin\tool.exe`, or macOS bundle-internal
+/// `../../../Helpers/CrossMouse.app/Contents/MacOS/crossmouse`) stays strictly inside
+/// [`allowed_command_root`] both lexically and after symlink resolution.
+///
+/// Bare names (`powershell`) keep OS `PATH` lookup; absolute paths (`/bin/sh`) are left for the
+/// OS to resolve; arguments resolve through the plugin's working directory.
+pub fn resolve_plugin_command(
+    directory: &Path,
+    command: &[String],
+    source: PluginSource,
+) -> Result<Vec<String>, String> {
     let Some((executable, rest)) = command.split_first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let is_relative_path = !Path::new(executable).is_absolute()
+    if executable.trim().is_empty() || executable.contains('\0') {
+        return Err("plugin command executable is empty or contains NUL".to_owned());
+    }
+    let is_relative_path = !is_absolute_executable(executable)
         && (executable.contains('/') || executable.contains('\\'));
     let resolved = if is_relative_path {
-        directory.join(executable).to_string_lossy().into_owned()
+        let allowed_root = allowed_command_root(directory, source);
+        let (root_prefix, root_normals) = normalize_lexical_base(&allowed_root)?;
+        let (dir_prefix, mut candidate_normals) = normalize_lexical_base(directory)?;
+        if root_prefix != dir_prefix {
+            return Err("plugin directory root mismatch".to_owned());
+        }
+        let mut saw_normal_segment = false;
+        for segment in executable.split(['/', '\\']) {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            if segment == ".." {
+                if candidate_normals.pop().is_none() {
+                    return Err(format!(
+                        "relative plugin command '{executable}' traverses above filesystem root"
+                    ));
+                }
+                continue;
+            }
+            if segment.contains(':') {
+                return Err(format!(
+                    "relative plugin command '{executable}' contains disallowed ':'"
+                ));
+            }
+            saw_normal_segment = true;
+            candidate_normals.push(segment.to_owned());
+        }
+        if !saw_normal_segment {
+            return Err(format!(
+                "relative plugin command '{executable}' does not name an executable file"
+            ));
+        }
+
+        // Lexical containment check (strictly inside `allowed_root`, never equal to `allowed_root`).
+        let lexical_within = candidate_normals.len() > root_normals.len()
+            && candidate_normals
+                .iter()
+                .zip(root_normals.iter())
+                .all(|(c, r)| {
+                    if cfg!(any(windows, target_os = "macos")) {
+                        c.eq_ignore_ascii_case(r)
+                    } else {
+                        c == r
+                    }
+                });
+        if !lexical_within {
+            return Err(format!(
+                "relative plugin command '{executable}' escapes allowed root '{}'",
+                allowed_root.display()
+            ));
+        }
+
+        let normalized_candidate = build_lexical_path(&dir_prefix, &candidate_normals);
+        // Symlink-aware containment check through any existing ancestor on disk.
+        if !is_inside(&normalized_candidate, &allowed_root)
+            || is_inside(&allowed_root, &normalized_candidate)
+        {
+            return Err(format!(
+                "relative plugin command '{executable}' resolves outside allowed root '{}'",
+                allowed_root.display()
+            ));
+        }
+        normalized_candidate.to_string_lossy().into_owned()
     } else {
         executable.clone()
     };
     let mut out = Vec::with_capacity(command.len());
     out.push(resolved);
     out.extend_from_slice(rest);
-    out
+    Ok(out)
 }
 
 /// Drops JVM launcher variables (for parity with Kotlin), appends `extra_path_dirs` once after
@@ -444,17 +618,24 @@ mod tests {
     #[test]
     fn relative_executables_with_separator_resolve_against_plugin_directory() {
         let plugin_dir = PathBuf::from("/tmp/plugins/demo");
+        let resolved_nested = resolve_plugin_command(
+            &plugin_dir,
+            &["bin/tool".into(), "run.sh".into()],
+            PluginSource::UserInstalled,
+        )
+        .unwrap();
+        assert_eq!(resolved_nested.len(), 2);
         assert_eq!(
-            resolve_plugin_command(&plugin_dir, &["bin/tool".into(), "run.sh".into()]),
-            vec![
-                plugin_dir.join("bin/tool").to_string_lossy().into_owned(),
-                "run.sh".to_owned()
-            ]
+            Path::new(&resolved_nested[0]),
+            plugin_dir.join("bin").join("tool")
         );
-        assert_eq!(
-            resolve_plugin_command(&plugin_dir, &["./tool".into()]),
-            vec![plugin_dir.join("./tool").to_string_lossy().into_owned()]
-        );
+        assert_eq!(resolved_nested[1], "run.sh");
+
+        let resolved_dot =
+            resolve_plugin_command(&plugin_dir, &["./tool".into()], PluginSource::UserInstalled)
+                .unwrap();
+        assert_eq!(resolved_dot.len(), 1);
+        assert_eq!(Path::new(&resolved_dot[0]), plugin_dir.join("tool"));
     }
 
     #[test]
@@ -463,19 +644,117 @@ mod tests {
         assert_eq!(
             resolve_plugin_command(
                 &plugin_dir,
-                &["powershell".into(), "-File".into(), "run.ps1".into()]
-            ),
+                &["powershell".into(), "-File".into(), "run.ps1".into()],
+                PluginSource::UserInstalled
+            )
+            .unwrap(),
             vec!["powershell", "-File", "run.ps1"]
         );
         assert_eq!(
-            resolve_plugin_command(&plugin_dir, &["/bin/sh".into(), "run.sh".into()]),
+            resolve_plugin_command(
+                &plugin_dir,
+                &["/bin/sh".into(), "run.sh".into()],
+                PluginSource::UserInstalled
+            )
+            .unwrap(),
             vec!["/bin/sh", "run.sh"]
         );
     }
 
     #[test]
     fn empty_command_returns_empty_vec() {
-        assert!(resolve_plugin_command(Path::new("/tmp"), &[]).is_empty());
+        assert!(
+            resolve_plugin_command(Path::new("/tmp"), &[], PluginSource::UserInstalled)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn relative_parent_traversal_is_confined_to_macos_app_bundle_for_app_bundled_plugins() {
+        let app_plugin_dir = PathBuf::from(
+            "/Applications/CrossPaste.app/Contents/Resources/plugins/com.crosspaste.mouse",
+        );
+        let helper_rel = "../../../Helpers/CrossMouse.app/Contents/MacOS/crossmouse";
+
+        // App-bundled macOS plugin may reach Contents/Helpers inside the same .app bundle.
+        let resolved = resolve_plugin_command(
+            &app_plugin_dir,
+            &[helper_rel.into(), "--host".into()],
+            PluginSource::AppBundled,
+        )
+        .unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(
+            Path::new(&resolved[0]),
+            Path::new(
+                "/Applications/CrossPaste.app/Contents/Helpers/CrossMouse.app/Contents/MacOS/crossmouse"
+            )
+        );
+        assert_eq!(resolved[1], "--host");
+
+        // Escaping past CrossPaste.app/Contents is strictly rejected even for AppBundled plugins.
+        assert!(
+            resolve_plugin_command(
+                &app_plugin_dir,
+                &["../../../../Other.app/Contents/MacOS/evil".into()],
+                PluginSource::AppBundled
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_plugin_command(
+                &app_plugin_dir,
+                &["../../../Helpers/CrossMouse.app/Contents/MacOS/../../../../../evil".into()],
+                PluginSource::AppBundled
+            )
+            .is_err()
+        );
+
+        // User-installed plugins can never traverse outside their own plugin directory even if
+        // placed under a directory named `*.app/Contents/Resources/plugins`.
+        assert!(
+            resolve_plugin_command(
+                &app_plugin_dir,
+                &[helper_rel.into()],
+                PluginSource::UserInstalled
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_plugin_command(
+                Path::new("/tmp/plugins/com.crosspaste.mouse"),
+                &["../other/tool".into()],
+                PluginSource::AppBundled
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_inside_app_bundle_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside-bin");
+        std::fs::write(&outside, "#!/bin/sh\n").unwrap();
+
+        let contents = tmp.path().join("CrossPaste.app/Contents");
+        let plugin_dir = contents.join("Resources/plugins/com.crosspaste.mouse");
+        let helpers_dir = contents.join("Helpers");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::create_dir_all(&helpers_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, helpers_dir.join("escape")).unwrap();
+
+        let err = resolve_plugin_command(
+            &plugin_dir,
+            &["../../../Helpers/escape".into()],
+            PluginSource::AppBundled,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("outside allowed root"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -705,6 +984,7 @@ mod tests {
         let result = executor
             .execute_cancellable(
                 dir.path(),
+                PluginSource::UserInstalled,
                 &["/bin/sh".into(), "-c".into(), script],
                 "",
                 "en",

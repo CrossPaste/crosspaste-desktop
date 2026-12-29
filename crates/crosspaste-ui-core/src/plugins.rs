@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crosspaste_app::paste::paste_service::PasteService;
 use crosspaste_app::plugin::{
-    LocalPlugin, PluginEnableApproval, PluginExecutionOutcome, PluginFailureKind,
-    PluginNotifyLevel, PluginProblem, PluginRepository, PluginRunContext, ProcessPluginRunner,
-    ServiceLifecycleState, ServicePluginRuntimeState, ServicePluginSupervisor, capability,
+    LocalPlugin, OFFICIAL_CROSSMOUSE_PLUGIN_ID, PluginEnableApproval, PluginExecutionOutcome,
+    PluginFailureKind, PluginNotifyLevel, PluginProblem, PluginRepository, PluginRunContext,
+    ProcessPluginRunner, ServiceLifecycleState, ServicePluginRuntimeState, ServicePluginSupervisor,
+    capability,
 };
 use crosspaste_core::paste::PasteType;
 use tokio::runtime::Handle;
@@ -70,6 +71,8 @@ pub struct PluginItemViewModel {
     /// Absolute directory path (unique key even when two folders declare the same `id`).
     pub directory_path: String,
     pub directory_name: String,
+    /// True when the active plugin copy is loaded from the read-only app-bundled plugins dir.
+    pub is_app_bundled: bool,
     pub id: Option<String>,
     pub version: Option<String>,
     pub runtime: String,
@@ -89,6 +92,9 @@ pub struct PluginItemViewModel {
     pub capabilities: Vec<String>,
     /// Localized descriptions for [`Self::capabilities`].
     pub capability_labels: Vec<String>,
+    /// Optional localized independent commercial plugin license notice shown in the enable
+    /// confirmation dialog (for example, CrossMouse's standalone license disclosure).
+    pub license_notice: Option<String>,
     /// Optional localized submenu actions (process plugins only).
     pub actions: Vec<PluginActionViewModel>,
     pub enabled: bool,
@@ -838,9 +844,15 @@ fn map_plugin_view_model(
         ),
     };
 
+    let license_notice = id
+        .as_deref()
+        .filter(|plugin_id| *plugin_id == OFFICIAL_CROSSMOUSE_PLUGIN_ID)
+        .map(|_| localization.translate("plugin_crossmouse_license_notice", &[]));
+
     PluginItemViewModel {
         directory_path: plugin.directory.to_string_lossy().into_owned(),
         directory_name,
+        is_app_bundled: plugin.is_app_bundled(),
         id,
         version,
         runtime,
@@ -853,6 +865,7 @@ fn map_plugin_view_model(
         hosts,
         capabilities,
         capability_labels,
+        license_notice,
         actions,
         enabled: plugin.enabled,
         toggleable,
@@ -1126,6 +1139,7 @@ mod tests {
         };
         let plugin = LocalPlugin {
             directory: PathBuf::from("/tmp/plugins/translate"),
+            source: crosspaste_app::plugin::PluginSource::UserInstalled,
             manifest: Some(manifest),
             problem: None,
             missing_requirements: Vec::new(),
@@ -1204,6 +1218,7 @@ mod tests {
 
         let disabled = LocalPlugin {
             directory: PathBuf::from("/tmp/plugins/daemon"),
+            source: crosspaste_app::plugin::PluginSource::UserInstalled,
             manifest: Some(manifest.clone()),
             problem: None,
             missing_requirements: Vec::new(),
@@ -1984,6 +1999,7 @@ done
         let base = PluginItemViewModel {
             directory_path: "/plugins/translate".into(),
             directory_name: "translate".into(),
+            is_app_bundled: false,
             id: Some("com.crosspaste.translate".into()),
             version: Some("1.0.0".into()),
             runtime: RUNTIME_PROCESS.into(),
@@ -1996,6 +2012,7 @@ done
             hosts: vec!["api.example.com".into()],
             capabilities: Vec::new(),
             capability_labels: Vec::new(),
+            license_notice: None,
             actions: vec![],
             enabled: false,
             toggleable: true,

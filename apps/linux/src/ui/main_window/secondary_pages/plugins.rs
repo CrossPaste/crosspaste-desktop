@@ -391,6 +391,16 @@ pub fn build_enable_plugin_consent_modal(
     hosts_lbl.set_wrap(true);
     body_box.append(&hosts_lbl);
 
+    if let Some(ref notice) = plugin.license_notice
+        && !notice.is_empty()
+    {
+        let notice_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(notice)));
+        notice_lbl.add_css_class("cp-dialog-desc");
+        notice_lbl.set_xalign(0.0);
+        notice_lbl.set_wrap(true);
+        body_box.append(&notice_lbl);
+    }
+
     let scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -538,7 +548,17 @@ pub fn build_crossmouse_promo_modal(ctrl: &Rc<MainWindowController>) -> gtk4::Wi
     desc.set_margin_bottom(20);
     stack.append(&desc);
 
-    let cta_btn = gtk4::Button::with_label(&ctrl.translate("crossmouse_promo_install_trial_cta"));
+    let is_bundled = ctrl
+        .stores
+        .plugins
+        .borrow()
+        .crossmouse_promo()
+        .crossmouse_bundled;
+    let cta_btn = gtk4::Button::with_label(&ctrl.translate(if is_bundled {
+        "crossmouse_promo_enable_trial_cta"
+    } else {
+        "crossmouse_promo_install_trial_cta"
+    }));
     cta_btn.add_css_class("cp-dialog-filled-btn");
     cta_btn.set_hexpand(true);
     {
@@ -546,7 +566,7 @@ pub fn build_crossmouse_promo_modal(ctrl: &Rc<MainWindowController>) -> gtk4::Wi
         cta_btn.connect_clicked(move |_| {
             c.spawn_dismiss_crossmouse_promo(false);
             c.navigate(MainWindowRoute::Plugins, None);
-            c.spawn_install_or_update_official_plugin(CROSSMOUSE_PLUGIN_ID.to_owned());
+            c.activate_or_install_crossmouse();
         });
     }
     stack.append(&cta_btn);
@@ -601,6 +621,7 @@ pub fn build_crossmouse_devices_banner(ctrl: &Rc<MainWindowController>) -> Optio
     }
 
     let is_owned = promo.devices_banner_kind == CrossMousePromoKind::OwnedInstall;
+    let is_bundled = promo.crossmouse_bundled;
     let is_busy = official
         .as_ref()
         .is_some_and(|o| o.action == OfficialPluginAction::Busy);
@@ -623,7 +644,11 @@ pub fn build_crossmouse_devices_banner(ctrl: &Rc<MainWindowController>) -> Optio
         "crossmouse_discovery_card_title"
     });
     let desc_text = ctrl.translate(if is_owned {
-        "crossmouse_owned_banner_desc"
+        if is_bundled {
+            "crossmouse_owned_bundled_desc"
+        } else {
+            "crossmouse_owned_banner_desc"
+        }
     } else {
         "crossmouse_discovery_card_desc"
     });
@@ -632,6 +657,12 @@ pub fn build_crossmouse_devices_banner(ctrl: &Rc<MainWindowController>) -> Optio
             .as_ref()
             .map(|o| o.primary_action_label.clone())
             .unwrap_or_else(|| ctrl.translate("plugin_official_retry"))
+    } else if is_bundled {
+        ctrl.translate(if is_owned {
+            "crossmouse_owned_enable_cta"
+        } else {
+            "crossmouse_bundled_enable_trial_cta"
+        })
     } else {
         ctrl.translate(if is_owned {
             "crossmouse_owned_install_cta"
@@ -729,7 +760,7 @@ pub fn build_crossmouse_devices_banner(ctrl: &Rc<MainWindowController>) -> Optio
             let c = ctrl.clone();
             cta_btn.connect_clicked(move |_| {
                 c.navigate(MainWindowRoute::Plugins, None);
-                c.spawn_install_or_update_official_plugin(CROSSMOUSE_PLUGIN_ID.to_owned());
+                c.activate_or_install_crossmouse();
             });
         }
         footer.append(&cta_btn);

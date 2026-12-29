@@ -598,6 +598,7 @@ mod tests {
             id: Some("com.crosspaste.translate".into()),
             directory_name: "translate".into(),
             directory_path: "/tmp/plugins/translate".into(),
+            is_app_bundled: false,
             runtime: "process".into(),
             is_service: false,
             display_name: "Translate".into(),
@@ -607,6 +608,7 @@ mod tests {
             hosts: vec!["api.example.com".into()],
             capabilities: Vec::new(),
             capability_labels: Vec::new(),
+            license_notice: None,
             actions: Vec::new(),
             enabled: false,
             toggleable: true,
@@ -643,6 +645,7 @@ mod tests {
         *host.initial_promo.lock().unwrap() = CrossMousePromoSnapshot {
             revision: 2,
             crossmouse_installed: false,
+            crossmouse_bundled: false,
             has_crossmouse_entitlement: false,
             online_desktop_count: 2,
             show_contextual_modal: true,
@@ -709,6 +712,8 @@ mod tests {
                 display_name: "CrossMouse".to_owned(),
                 description: "Mouse sharing".to_owned(),
                 installed,
+                is_app_bundled: false,
+                store_managed: false,
                 installed_directory: installed
                     .then(|| "/tmp/plugins/com.crosspaste.mouse".to_owned()),
                 installed_version: installed.then(|| "0.1.0".to_owned()),

@@ -50,3 +50,23 @@ GPLv2-only sources, so new code must not translate such sources into Rust.
   [jrsoftware/issrc](https://github.com/jrsoftware/issrc) (`is-6_7_1`, `Files/Languages/Unofficial/`)
   under the permissive **Inno Setup License** (compatible with AGPL-3.0). A verbatim copy of the
   upstream license is kept at `apps/windows/packaging/Languages/LICENSE.txt`.
+
+## App-bundled separate plugins (AGPL-3.0 Section 5 Mere Aggregation)
+
+- The public `crosspaste-desktop` source repository is strictly **AGPL-3.0-only** and never commits
+  closed-source or proprietary plugin binaries. Building from source always produces a 100% pure
+  AGPL-3.0 standalone desktop application; when no app-bundled plugin directory is present, the
+  Extensions UI gracefully falls back to the public official catalog / website instructions.
+- Official prebuilt distributions (macOS DMG/Sparkle, Windows Inno Setup / Portable ZIP / Microsoft
+  Store MSIX, and Linux `.deb`/`.rpm`/`.tar.gz`/AppImage) may optionally place separate,
+  independently licensed plugins (such as CrossMouse) inside the read-only app-bundled plugins
+  directory alongside CrossPaste as **Mere Aggregation** under **GNU AGPL-3.0 Section 5**:
+  - Bundled plugins execute strictly as separate OS processes communicating only through the public,
+    general-purpose `/plugin/v1` and stdin/stdout NDJSON plugin protocol (`doc/plugins/README.md`);
+    they are never linked into the AGPL-3.0 host binary and do not share internal data structures.
+  - The AGPL-3.0 host contains zero trial countdowns, zero Ed25519 license verification, zero
+    checkout flows, and zero commercial feature gating.
+  - App-bundled plugins ship disabled by default (zero process execution, permission prompts, or
+    network access prior to explicit user enablement), disclose their independent commercial license
+    in the enable confirmation dialog, and include their own standalone license text (such as
+    `LICENSE-CrossMouse.txt`) in aggregated distribution packages.

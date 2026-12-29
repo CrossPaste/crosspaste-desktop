@@ -24,7 +24,9 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::crossmouse_promo::{CrossMousePromoService, CrossMousePromoSnapshot};
+use crate::crossmouse_promo::{
+    CrossMousePromoKind, CrossMousePromoService, CrossMousePromoSnapshot,
+};
 use crate::error::UiError;
 use crate::i18n::{LocalizationService, TextArg};
 use crate::notifications::{
@@ -84,6 +86,10 @@ pub struct OfficialPluginViewModel {
     pub display_name: String,
     pub description: String,
     pub installed: bool,
+    /// True when the active local copy is loaded from the read-only app-bundled plugins dir.
+    pub is_app_bundled: bool,
+    /// True in Microsoft Store (MSIX) builds where in-app remote downloads/updates are disabled.
+    pub store_managed: bool,
     pub installed_directory: Option<String>,
     pub installed_version: Option<String>,
     pub latest_version: Option<String>,
@@ -614,6 +620,7 @@ fn build_snapshot(
                 .find(|p| p.id.as_deref() == Some(plugin_id.as_str()));
             build_official_plugin_item(
                 &plugin_id,
+                manager.store_managed,
                 catalog_record,
                 operation,
                 local_plugin,
@@ -632,6 +639,7 @@ fn build_snapshot(
 
 fn build_official_plugin_item(
     plugin_id: &str,
+    store_managed: bool,
     catalog_record: Option<&OfficialPluginCatalogRecord>,
     operation: Option<&OfficialPluginOperationState>,
     local_plugin: Option<&PluginItemViewModel>,
@@ -641,6 +649,9 @@ fn build_official_plugin_item(
     let is_crossmouse = plugin_id == OFFICIAL_CROSSMOUSE_PLUGIN_ID;
     let is_owned_crossmouse = is_crossmouse && promo.has_crossmouse_entitlement;
     let installed = local_plugin.is_some();
+    let is_app_bundled = local_plugin.is_some_and(|p| p.is_app_bundled);
+    let is_bundled_crossmouse_disabled =
+        is_crossmouse && is_app_bundled && local_plugin.is_some_and(|p| !p.enabled && p.toggleable);
     let installed_directory = local_plugin.map(|p| p.directory_path.clone());
     let installed_version = local_plugin.and_then(|p| p.version.clone());
     let latest_version = catalog_record.map(|r| r.manifest.version.clone());
@@ -648,15 +659,21 @@ fn build_official_plugin_item(
         .and_then(|r| r.matched_artifact.as_ref().err())
         .cloned();
 
-    let has_update = match (installed_version.as_deref(), catalog_record) {
-        (Some(cur), Some(record)) if record.matched_artifact.is_ok() => {
-            is_newer_plugin_version(&record.manifest.version, cur)
+    let has_update = if store_managed {
+        false
+    } else {
+        match (installed_version.as_deref(), catalog_record) {
+            (Some(cur), Some(record)) if record.matched_artifact.is_ok() => {
+                is_newer_plugin_version(&record.manifest.version, cur)
+            }
+            _ => false,
         }
-        _ => false,
     };
 
     let lang = localization.current_locale().legacy_code;
-    let display_name = if let Some(local) = local_plugin {
+    let display_name = if is_bundled_crossmouse_disabled && is_owned_crossmouse {
+        localization.translate("crossmouse_owned_banner_title", &[])
+    } else if let Some(local) = local_plugin {
         local.display_name.clone()
     } else if is_crossmouse {
         localization.translate(
@@ -676,7 +693,17 @@ fn build_official_plugin_item(
     };
 
     let description = if is_crossmouse {
-        if installed {
+        if is_bundled_crossmouse_disabled {
+            if is_owned_crossmouse {
+                localization.translate("crossmouse_owned_bundled_desc", &[])
+            } else if promo.plugins_card_kind == CrossMousePromoKind::TrialDiscovery {
+                localization.translate("crossmouse_discovery_card_desc", &[])
+            } else {
+                // Keep description neutral while signed-in entitlements hydrate so buyers never
+                // see a brief flash of trial copy.
+                localization.translate("crossmouse_installed_card_desc", &[])
+            }
+        } else if installed {
             localization.translate("crossmouse_installed_card_desc", &[])
         } else {
             localization.translate(
@@ -807,7 +834,43 @@ fn build_official_plugin_item(
         }
         OfficialPluginInstallPhase::Idle => {
             if let Some(local) = local_plugin {
-                if has_update {
+                if !local.toggleable {
+                    (
+                        OfficialPluginAction::Incompatible,
+                        localization.translate("plugin_official_incompatible", &[]),
+                        Some(local.status_text.clone()),
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
+                } else if is_app_bundled && !local.enabled {
+                    let cta = if is_crossmouse {
+                        if is_owned_crossmouse {
+                            localization.translate("crossmouse_owned_enable_cta", &[])
+                        } else if promo.plugins_card_kind == CrossMousePromoKind::TrialDiscovery {
+                            localization.translate("crossmouse_bundled_enable_trial_cta", &[])
+                        } else {
+                            localization.translate("enable", &[])
+                        }
+                    } else {
+                        localization.translate("enable", &[])
+                    };
+                    let badge = localization.translate("plugin_bundled_badge", &[]);
+                    let status = match &installed_version {
+                        Some(v) => format!("v{v} · {badge}"),
+                        None => badge,
+                    };
+                    (
+                        OfficialPluginAction::Enable,
+                        cta,
+                        Some(status),
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
+                } else if has_update {
                     let next_ver = latest_version.clone().unwrap_or_default();
                     let label = localization.translate(
                         "plugin_official_update_to",
@@ -824,16 +887,6 @@ fn build_official_plugin_item(
                         OfficialPluginAction::Update,
                         label,
                         Some(status),
-                        None,
-                        None,
-                        None,
-                        false,
-                    )
-                } else if !local.toggleable {
-                    (
-                        OfficialPluginAction::Incompatible,
-                        localization.translate("plugin_official_incompatible", &[]),
-                        Some(local.status_text.clone()),
                         None,
                         None,
                         None,
@@ -893,6 +946,16 @@ fn build_official_plugin_item(
                         false,
                     )
                 }
+            } else if store_managed {
+                (
+                    OfficialPluginAction::Incompatible,
+                    localization.translate("plugin_official_store_managed", &[]),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                )
             } else if let Some(problem) = catalog_compatible_problem {
                 (
                     OfficialPluginAction::Incompatible,
@@ -923,13 +986,15 @@ fn build_official_plugin_item(
         }
     };
 
-    let can_uninstall = installed && action != OfficialPluginAction::Busy;
+    let can_uninstall = installed && !is_app_bundled && action != OfficialPluginAction::Busy;
 
     OfficialPluginViewModel {
         plugin_id: plugin_id.to_owned(),
         display_name,
         description,
         installed,
+        is_app_bundled,
+        store_managed,
         installed_directory,
         installed_version,
         latest_version,
@@ -1039,6 +1104,12 @@ fn localize_install_error(
             localization.translate("plugin_official_installing", &[])
         }
         PluginInstallError::NotInstalled(id) => id.clone(),
+        PluginInstallError::StoreManaged => {
+            localization.translate("plugin_install_error_store_managed", &[])
+        }
+        PluginInstallError::AppBundledCannotUninstall(_) => {
+            localization.translate("plugin_install_error_app_bundled", &[])
+        }
     }
 }
 
@@ -1060,6 +1131,7 @@ mod tests {
         PluginItemViewModel {
             directory_path: "/tmp/plugins/com.crosspaste.mouse".to_owned(),
             directory_name: "com.crosspaste.mouse".to_owned(),
+            is_app_bundled: false,
             id: Some(OFFICIAL_CROSSMOUSE_PLUGIN_ID.to_owned()),
             version: Some(version.to_owned()),
             runtime: "service".to_owned(),
@@ -1072,6 +1144,7 @@ mod tests {
             hosts: Vec::new(),
             capabilities: vec!["devices.read".to_owned()],
             capability_labels: vec!["Read paired devices".to_owned()],
+            license_notice: Some("CrossMouse commercial license".to_owned()),
             actions: Vec::new(),
             enabled,
             toggleable: true,
@@ -1138,6 +1211,7 @@ mod tests {
         let promo_trial = CrossMousePromoSnapshot {
             revision: 1,
             crossmouse_installed: false,
+            crossmouse_bundled: false,
             has_crossmouse_entitlement: false,
             online_desktop_count: 2,
             show_contextual_modal: false,
@@ -1268,5 +1342,83 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("3.1.0"))
         );
+
+        // 8. App-bundled disabled CrossMouse -> zero-download Enable CTA, hides Uninstall,
+        // prioritizes local Enable even when a newer catalog version exists.
+        let mut bundled_disabled = sample_local(false, false, "0.1.0");
+        bundled_disabled.is_app_bundled = true;
+        let bundled_local = PluginListSnapshot {
+            revision: 5,
+            plugins_directory: "/tmp/plugins".to_owned(),
+            plugins: vec![bundled_disabled],
+        };
+        mgr.catalog.insert(
+            OFFICIAL_CROSSMOUSE_PLUGIN_ID.to_owned(),
+            sample_catalog_record("0.2.0", ok_matched("0.2.0")),
+        );
+        let promo_bundled_trial = CrossMousePromoSnapshot {
+            crossmouse_installed: true,
+            crossmouse_bundled: true,
+            ..promo_trial.clone()
+        };
+        let s8 = build_snapshot(8, &mgr, &bundled_local, &promo_bundled_trial, &i18n);
+        assert_eq!(s8.plugins[0].action, OfficialPluginAction::Enable);
+        assert!(s8.plugins[0].is_app_bundled);
+        assert!(!s8.plugins[0].can_uninstall);
+        assert!(
+            s8.plugins[0]
+                .primary_action_label
+                .to_ascii_lowercase()
+                .contains("trial"),
+            "unexpected trial CTA: {}",
+            s8.plugins[0].primary_action_label
+        );
+        assert!(
+            s8.plugins[0]
+                .secondary_status_text
+                .as_deref()
+                .is_some_and(|s| s.contains("v0.1.0"))
+        );
+
+        // 9. Owned buyer with app-bundled disabled CrossMouse -> "Enable now", zero trial copy.
+        let promo_bundled_owned = CrossMousePromoSnapshot {
+            has_crossmouse_entitlement: true,
+            plugins_card_kind: CrossMousePromoKind::OwnedInstall,
+            ..promo_bundled_trial.clone()
+        };
+        let s9 = build_snapshot(9, &mgr, &bundled_local, &promo_bundled_owned, &i18n);
+        assert_eq!(s9.plugins[0].action, OfficialPluginAction::Enable);
+        assert!(!s9.plugins[0].can_uninstall);
+        assert!(
+            !s9.plugins[0]
+                .description
+                .to_ascii_lowercase()
+                .contains("trial")
+        );
+        assert!(
+            !s9.plugins[0]
+                .primary_action_label
+                .to_ascii_lowercase()
+                .contains("trial")
+        );
+
+        // 10. Store-managed mode suppresses remote updates even when enabled & catalog has 0.2.0.
+        let mut bundled_enabled = sample_local(true, true, "0.1.0");
+        bundled_enabled.is_app_bundled = true;
+        let bundled_running = PluginListSnapshot {
+            revision: 6,
+            plugins_directory: "/tmp/plugins".to_owned(),
+            plugins: vec![bundled_enabled],
+        };
+        mgr.store_managed = true;
+        let s10 = build_snapshot(10, &mgr, &bundled_running, &promo_bundled_trial, &i18n);
+        assert!(s10.plugins[0].store_managed);
+        assert!(!s10.plugins[0].has_update);
+        assert!(!s10.plugins[0].can_uninstall);
+        assert_eq!(s10.plugins[0].action, OfficialPluginAction::OpenSettings);
+
+        // 11. Store-managed mode without bundled CrossMouse disables remote install button.
+        let s11 = build_snapshot(11, &mgr, &empty_local, &promo_trial, &i18n);
+        assert_eq!(s11.plugins[0].action, OfficialPluginAction::Incompatible);
     }
 }

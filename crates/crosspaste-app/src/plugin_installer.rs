@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_plugin::{
     InstalledPluginOutcome, LocalPlugin, MAX_PLUGIN_CHECKSUMS_BYTES, MAX_PLUGIN_MANIFEST_BYTES,
-    MatchedReleaseArtifact, OFFICIAL_CROSSMOUSE_PLUGIN_ID, ParsedCatalogDocument,
+    MatchedReleaseArtifact, OFFICIAL_CROSSMOUSE_PLUGIN_ID, PackagingChannel, ParsedCatalogDocument,
     PluginArchiveLimits, PluginInstallError, PluginProblem, PluginRepository, ReleaseManifest,
     ServicePluginSupervisor, cleanup_stale_installer_dirs, create_staging_dir,
     extract_archive_safely, install_staged_plugin_atomically, match_release_artifact,
@@ -80,6 +80,7 @@ pub struct OfficialPluginCatalogRecord {
 /// progress changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OfficialPluginManagerSnapshot {
+    pub store_managed: bool,
     pub checking_updates: bool,
     pub last_checked_ms: Option<i64>,
     pub last_check_error: Option<String>,
@@ -499,6 +500,7 @@ impl Drop for StagingCleanupGuard {
 /// progress updates, cancellation, and clean uninstalls.
 pub struct OfficialPluginManager {
     catalog_url: String,
+    packaging_channel: PackagingChannel,
     transport: Arc<dyn OfficialPluginTransport>,
     repository: Arc<PluginRepository>,
     supervisor: Arc<ServicePluginSupervisor>,
@@ -533,11 +535,16 @@ impl OfficialPluginManager {
         supervisor: Arc<ServicePluginSupervisor>,
         archive_limits: PluginArchiveLimits,
     ) -> Arc<Self> {
-        let initial = OfficialPluginManagerSnapshot::default();
+        let packaging_channel = repository.packaging_channel();
+        let initial = OfficialPluginManagerSnapshot {
+            store_managed: packaging_channel.is_store_managed(),
+            ..OfficialPluginManagerSnapshot::default()
+        };
         let (state_tx, _) = watch::channel(initial.clone());
         let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
             catalog_url: catalog_url.into(),
+            packaging_channel,
             transport,
             repository,
             supervisor,
@@ -548,6 +555,14 @@ impl OfficialPluginManager {
             stale_cleanup: tokio::sync::OnceCell::new(),
             shutdown_tx,
         })
+    }
+
+    pub fn packaging_channel(&self) -> PackagingChannel {
+        self.packaging_channel
+    }
+
+    pub fn is_store_managed(&self) -> bool {
+        self.packaging_channel.is_store_managed()
     }
 
     pub fn catalog_url(&self) -> &str {
@@ -599,6 +614,9 @@ impl OfficialPluginManager {
         &self,
         force: bool,
     ) -> Result<OfficialPluginManagerSnapshot, PluginInstallError> {
+        if !self.packaging_channel.allows_remote_plugin_downloads() {
+            return Ok(self.current_snapshot());
+        }
         let now = now_epoch_millis();
         if !force {
             let snap = self.current_snapshot();
@@ -646,6 +664,9 @@ impl OfficialPluginManager {
         &self,
         plugin_id: &str,
     ) -> Result<InstalledPluginOutcome, PluginInstallError> {
+        if !self.packaging_channel.allows_remote_plugin_downloads() {
+            return Err(PluginInstallError::StoreManaged);
+        }
         let (cancel_tx, mut cancel_rx) = {
             let mut active = self
                 .active_cancels
@@ -1688,7 +1709,7 @@ mod tests {
         let stale_dir = plugins_dir.join(".crosspaste-staging-stale-previous-run");
         fs::create_dir_all(&stale_dir).unwrap();
 
-        repo.persist_official_state("com.crosspaste.mouse", "0.1.0", false, None)
+        repo.persist_official_state("com.crosspaste.mouse", "0.1.0", false, None, None)
             .await
             .unwrap();
         assert_eq!(repo.reload().await.len(), 1);
@@ -1735,5 +1756,113 @@ mod tests {
         db.connection()
             .execute_batch("DROP TRIGGER fail_uninstall_delete;")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn microsoft_store_channel_blocks_remote_catalog_fetch_and_downloads_and_bundled_uninstall()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled_dir = tmp.path().join("bundled");
+        let mouse_dir = bundled_dir.join("com.crosspaste.mouse");
+        fs::create_dir_all(&mouse_dir).unwrap();
+        fs::write(
+            mouse_dir.join("manifest.json"),
+            r#"{
+                "id": "com.crosspaste.mouse",
+                "version": "0.1.0",
+                "minAppVersion": "3.0.1",
+                "name": { "en": "CrossMouse" },
+                "runtime": "service",
+                "capabilities": ["devices.read"],
+                "platforms": { "windows": { "command": ["./crossmouse.exe"] } }
+            }"#,
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let dao = Arc::new(PluginStateDao::new(db));
+        let paths = Arc::new(UserDataPathProvider::new(tmp.path().to_path_buf()));
+        let env = PluginEnvironment::desktop_default(
+            Platform {
+                name: Platform::WINDOWS.to_owned(),
+                arch: "x86_64".to_owned(),
+                bit_mode: 64,
+                version: "11".to_owned(),
+            },
+            "3.0.1",
+        );
+        let repo = Arc::new(
+            PluginRepository::with_requirement_checker(
+                env,
+                dao,
+                paths.clone(),
+                Arc::new(|_| Vec::new()),
+            )
+            .with_app_bundled_plugins_dir(Some(bundled_dir))
+            .with_packaging_channel(PackagingChannel::MicrosoftStore),
+        );
+        let supervisor = Arc::new(ServicePluginSupervisor::new(
+            repo.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            paths,
+        ));
+
+        struct CountingTransport(AtomicUsize);
+        impl OfficialPluginTransport for CountingTransport {
+            fn fetch_bytes<'a>(
+                &'a self,
+                _url: &'a str,
+                _max_bytes: usize,
+                _cancel_rx: &'a mut watch::Receiver<bool>,
+            ) -> BoxFuture<'a, Result<Vec<u8>, PluginInstallError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(PluginInstallError::Network("must not be called".into())) })
+            }
+
+            fn download_to_file<'a>(
+                &'a self,
+                _url: &'a str,
+                _dest_path: &'a Path,
+                _expected_size: u64,
+                _max_bytes: u64,
+                _cancel_rx: &'a mut watch::Receiver<bool>,
+                _on_progress: ProgressCallback<'a>,
+            ) -> BoxFuture<'a, Result<(String, u64), PluginInstallError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(PluginInstallError::Network("must not be called".into())) })
+            }
+        }
+
+        let transport = Arc::new(CountingTransport(AtomicUsize::new(0)));
+        let manager = OfficialPluginManager::with_transport(
+            "https://oss.crosspaste.com/plugins/com.crosspaste.mouse/latest/release-manifest.json",
+            transport.clone(),
+            repo.clone(),
+            supervisor,
+            PluginArchiveLimits::default(),
+        );
+
+        assert!(manager.is_store_managed());
+        let snap = manager.refresh_catalog(true).await.unwrap();
+        assert!(snap.store_managed);
+        assert!(snap.catalog.is_empty());
+        assert_eq!(transport.0.load(Ordering::SeqCst), 0);
+
+        let install_res = manager
+            .install_or_update(OFFICIAL_CROSSMOUSE_PLUGIN_ID)
+            .await;
+        assert_eq!(install_res, Err(PluginInstallError::StoreManaged));
+        assert_eq!(transport.0.load(Ordering::SeqCst), 0);
+
+        let uninstall_res = manager
+            .uninstall(OFFICIAL_CROSSMOUSE_PLUGIN_ID, Some(&mouse_dir))
+            .await;
+        assert_eq!(
+            uninstall_res,
+            Err(PluginInstallError::AppBundledCannotUninstall(
+                OFFICIAL_CROSSMOUSE_PLUGIN_ID.to_owned()
+            ))
+        );
+        assert!(mouse_dir.join("manifest.json").is_file());
     }
 }

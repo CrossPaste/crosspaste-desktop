@@ -8,8 +8,9 @@ use crosspaste_core::app_info::AppInfo;
 use crosspaste_mcp::{DesktopMcpServer, McpServerDeps};
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_plugin::{
-    BundledPluginInstaller, PluginEnvironment, PluginRepository, PluginSessionRegistry,
-    ProcessPluginExecutor, ProcessPluginRunner, ServicePluginSupervisor, plugin_extra_path_dirs,
+    BundledPluginInstaller, PackagingChannel, PluginEnvironment, PluginRepository,
+    PluginSessionRegistry, ProcessPluginExecutor, ProcessPluginRunner, ServicePluginSupervisor,
+    plugin_extra_path_dirs, resolve_default_app_bundled_plugins_dir,
 };
 
 use crate::account::CloudSession;
@@ -55,11 +56,18 @@ impl ControlSubsystem {
     ) -> Self {
         let plugin_environment =
             PluginEnvironment::desktop_default(platform().clone(), app_info.app_version.clone());
-        let plugin_repository = Arc::new(PluginRepository::new(
-            plugin_environment,
-            storage.plugin_state_dao.clone(),
-            storage.user_data_path_provider.clone(),
-        ));
+        let app_bundled_plugins_dir = resolve_default_app_bundled_plugins_dir(platform());
+        let packaging_channel = PackagingChannel::detect();
+        let plugin_repository = Arc::new(
+            PluginRepository::new(
+                plugin_environment,
+                storage.plugin_state_dao.clone(),
+                storage.user_data_path_provider.clone(),
+            )
+            .with_app_bundled_plugins_dir(app_bundled_plugins_dir)
+            .with_packaging_channel(packaging_channel)
+            .with_env_prefer_user_plugins(),
+        );
         let extra_dirs = plugin_extra_path_dirs(&plugin_repository.environment().platform);
         let plugin_executor = ProcessPluginExecutor::new(extra_dirs);
         let plugin_paste_sink = Arc::new(AppPluginPasteSink::new(

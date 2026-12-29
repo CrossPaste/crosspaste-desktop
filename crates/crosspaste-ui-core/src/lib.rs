@@ -128,8 +128,8 @@ pub use crossmouse_promo::{
     CROSSMOUSE_PROMO_MIN_ONLINE_DESKTOPS, CrossMousePromoDecision, CrossMousePromoInput,
     CrossMousePromoKind, CrossMousePromoListener, CrossMousePromoService, CrossMousePromoSnapshot,
     CrossMousePromoSubscriptionHandle, crosspaste_crossmouse_url, evaluate_crossmouse_promo,
-    has_crossmouse_entitlement, is_crossmouse_installed, is_desktop_platform_kind,
-    online_desktop_device_count, parse_app_major_version,
+    has_crossmouse_entitlement, is_crossmouse_bundled_disabled, is_crossmouse_installed,
+    is_desktop_platform_kind, online_desktop_device_count, parse_app_major_version,
 };
 pub use crosspaste_app::paste::DroppedPastePayload;
 pub use crosspaste_app::plugin::PluginEnableApproval;

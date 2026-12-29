@@ -34,8 +34,8 @@ pub use compatibility::{
 };
 pub use executor::{
     DEFAULT_PIPE_DRAIN_TIMEOUT, DEFAULT_TIMEOUT, MAX_STDERR_BYTES, MAX_STDOUT_BYTES, PipeCapture,
-    PluginProcessResult, ProcessPluginExecutor, configure_plugin_environment, decode_plugin_output,
-    resolve_plugin_command,
+    PluginProcessResult, ProcessPluginExecutor, allowed_command_root, configure_plugin_environment,
+    decode_plugin_output, resolve_plugin_command,
 };
 pub use installer::{
     DEFAULT_MAX_ARCHIVE_ENTRIES, DEFAULT_MAX_ARCHIVE_ENTRY_BYTES, DEFAULT_MAX_ARCHIVE_PATH_DEPTH,
@@ -52,7 +52,12 @@ pub use manifest::{
     PluginManifest, PluginOutput, PluginPlatform, PluginServiceConfig, ServiceRestartPolicy,
     capability,
 };
-pub use repository::{LocalPlugin, MANIFEST_FILE_NAME, PluginEnableApproval, PluginRepository};
+pub use repository::{
+    BUNDLED_PLUGINS_DIR_ENV, LocalPlugin, MANIFEST_FILE_NAME, PACKAGING_CHANNEL_ENV,
+    PREFER_USER_PLUGINS_ENV, PackagingChannel, PluginEnableApproval, PluginRepository,
+    PluginSource, approval_permissions_expanded, resolve_app_bundled_plugins_dir_from,
+    resolve_default_app_bundled_plugins_dir,
+};
 pub use requirements::{find_missing_executables, plugin_extra_path_dirs};
 pub use runner::{
     PluginExecutionOutcome, PluginFailureKind, PluginPasteInputDto, PluginPasteSink,

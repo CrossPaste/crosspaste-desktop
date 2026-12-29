@@ -37,8 +37,8 @@ fn new_database_matches_kotlin_schema() {
     assert_eq!(user_version, schema::VERSION);
     assert_eq!(
         user_version,
-        fixture["userVersion"].as_i64().unwrap() + 2,
-        "schema v9 adds PeerTransportSecurity and v10 adds PluginApprovalEntity on top of Kotlin v8"
+        fixture["userVersion"].as_i64().unwrap() + 3,
+        "schema v9 adds PeerTransportSecurity, v10 adds PluginApprovalEntity, and v11 adds hosts/pasteTypes/output columns on top of Kotlin v8"
     );
 
     let expected = fixture["sqliteMaster"].as_array().unwrap();

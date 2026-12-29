@@ -58,6 +58,11 @@ pub enum CrossMousePromoKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrossMousePromoInput {
     pub crossmouse_installed: bool,
+    /// True when `com.crosspaste.mouse` is discovered from the read-only app-bundled directory,
+    /// compatible (`toggleable`), and still disabled — eligible for zero-download activation prompts.
+    pub crossmouse_bundled_disabled: bool,
+    /// True in Microsoft Store (MSIX) builds where remote executable downloads are disabled.
+    pub store_managed: bool,
     pub has_crossmouse_entitlement: bool,
     /// True when entitlements are confirmed (always true when signed out; when signed in, true
     /// once `GET /v1/account` has hydrated or a non-empty entitlement list was loaded from disk).
@@ -88,6 +93,9 @@ pub struct CrossMousePromoDecision {
 pub struct CrossMousePromoSnapshot {
     pub revision: u64,
     pub crossmouse_installed: bool,
+    /// True when CrossMouse is already bundled in the app installation, compatible, and not yet
+    /// enabled — prompts should display zero-download activation CTAs instead of download CTAs.
+    pub crossmouse_bundled: bool,
     pub has_crossmouse_entitlement: bool,
     pub online_desktop_count: u32,
     pub show_contextual_modal: bool,
@@ -101,6 +109,7 @@ impl Default for CrossMousePromoSnapshot {
         Self {
             revision: 0,
             crossmouse_installed: false,
+            crossmouse_bundled: false,
             has_crossmouse_entitlement: false,
             online_desktop_count: 1,
             show_contextual_modal: false,
@@ -211,9 +220,30 @@ pub fn is_crossmouse_installed(plugins: &PluginListSnapshot) -> bool {
         .any(|plugin| plugin.id.as_deref() == Some(CROSSMOUSE_PLUGIN_ID))
 }
 
+/// Returns true when `com.crosspaste.mouse` is bundled inside the read-only app installation,
+/// compatible (`toggleable`), and still disabled — ready for zero-download one-click activation.
+pub fn is_crossmouse_bundled_disabled(plugins: &PluginListSnapshot) -> bool {
+    plugins.plugins.iter().any(|plugin| {
+        plugin.id.as_deref() == Some(CROSSMOUSE_PLUGIN_ID)
+            && plugin.is_app_bundled
+            && !plugin.enabled
+            && plugin.toggleable
+    })
+}
+
 /// Evaluates whether CrossMouse discovery or owned-install utility surfaces should be shown.
 pub fn evaluate_crossmouse_promo(input: &CrossMousePromoInput) -> CrossMousePromoDecision {
-    if input.crossmouse_installed {
+    if input.crossmouse_installed && !input.crossmouse_bundled_disabled {
+        return CrossMousePromoDecision {
+            show_contextual_modal: false,
+            devices_banner_kind: CrossMousePromoKind::None,
+            plugins_card_kind: CrossMousePromoKind::None,
+        };
+    }
+
+    // Store-managed builds forbid remote executable downloads; suppress install prompts unless
+    // CrossMouse is locally bundled and ready for zero-download activation.
+    if input.store_managed && !input.crossmouse_bundled_disabled {
         return CrossMousePromoDecision {
             show_contextual_modal: false,
             devices_banner_kind: CrossMousePromoKind::None,
@@ -349,6 +379,7 @@ pub struct CrossMousePromoService {
     cloud_session: Arc<CloudSession>,
     state_manager: Arc<StateManager>,
     localization: Arc<LocalizationService>,
+    store_managed: bool,
     app_major_version: u64,
     fallback_first_seen_at_ms: i64,
     runtime: Handle,
@@ -366,6 +397,7 @@ impl CrossMousePromoService {
         user_dir: &Path,
         first_launch: bool,
         app_version: &str,
+        store_managed: bool,
         devices: Arc<DevicesService>,
         plugins: Arc<PluginsService>,
         cloud_session: Arc<CloudSession>,
@@ -392,6 +424,7 @@ impl CrossMousePromoService {
             PromoRuntimeState::default(),
             fallback_first_seen_at_ms,
             app_major_version,
+            store_managed,
             &initial_locale,
             now_ms,
         );
@@ -405,6 +438,7 @@ impl CrossMousePromoService {
             cloud_session,
             state_manager,
             localization,
+            store_managed,
             app_major_version,
             fallback_first_seen_at_ms,
             runtime: runtime.clone(),
@@ -735,6 +769,7 @@ impl CrossMousePromoService {
             runtime_state,
             self.fallback_first_seen_at_ms,
             self.app_major_version,
+            self.store_managed,
             &locale,
             now_ms,
         );
@@ -749,6 +784,7 @@ impl CrossMousePromoService {
 
         self.snapshot_tx.send_if_modified(|current| {
             let changed = current.crossmouse_installed != candidate.crossmouse_installed
+                || current.crossmouse_bundled != candidate.crossmouse_bundled
                 || current.has_crossmouse_entitlement != candidate.has_crossmouse_entitlement
                 || current.online_desktop_count != candidate.online_desktop_count
                 || current.show_contextual_modal != candidate.show_contextual_modal
@@ -780,10 +816,12 @@ fn build_snapshot(
     runtime_state: PromoRuntimeState,
     fallback_first_seen_at_ms: i64,
     current_major_version: u64,
+    store_managed: bool,
     locale: &str,
     now_ms: i64,
 ) -> CrossMousePromoSnapshot {
     let crossmouse_installed = is_crossmouse_installed(plugins);
+    let crossmouse_bundled_disabled = is_crossmouse_bundled_disabled(plugins);
     let signed_in = matches!(session.state, CloudSessionState::SignedIn { .. });
     let has_entitlement =
         signed_in && has_crossmouse_entitlement(&session.entitlement.entitlements);
@@ -808,6 +846,8 @@ fn build_snapshot(
 
     let decision = evaluate_crossmouse_promo(&CrossMousePromoInput {
         crossmouse_installed,
+        crossmouse_bundled_disabled,
+        store_managed,
         has_crossmouse_entitlement: has_entitlement,
         entitlements_known,
         online_desktop_count,
@@ -823,6 +863,7 @@ fn build_snapshot(
     CrossMousePromoSnapshot {
         revision,
         crossmouse_installed,
+        crossmouse_bundled: crossmouse_bundled_disabled,
         has_crossmouse_entitlement: has_entitlement,
         online_desktop_count,
         show_contextual_modal: decision.show_contextual_modal,
@@ -844,6 +885,8 @@ mod tests {
     fn base_eligible_input() -> CrossMousePromoInput {
         CrossMousePromoInput {
             crossmouse_installed: false,
+            crossmouse_bundled_disabled: false,
+            store_managed: false,
             has_crossmouse_entitlement: false,
             entitlements_known: true,
             online_desktop_count: 2,
@@ -958,6 +1001,8 @@ mod tests {
         // never shows trial modal, immediately shows OwnedInstall in Devices and Plugins.
         let owned_new_machine = evaluate_crossmouse_promo(&CrossMousePromoInput {
             crossmouse_installed: false,
+            crossmouse_bundled_disabled: false,
+            store_managed: false,
             has_crossmouse_entitlement: true,
             entitlements_known: true,
             online_desktop_count: 1,
@@ -1167,6 +1212,7 @@ mod tests {
             plugins: vec![PluginItemViewModel {
                 directory_path: "/tmp/plugins/crossmouse".to_owned(),
                 directory_name: "crossmouse".to_owned(),
+                is_app_bundled: false,
                 id: Some(CROSSMOUSE_PLUGIN_ID.to_owned()),
                 version: Some("1.0.0".to_owned()),
                 runtime: "service".to_owned(),
@@ -1179,6 +1225,7 @@ mod tests {
                 hosts: Vec::new(),
                 capabilities: Vec::new(),
                 capability_labels: Vec::new(),
+                license_notice: None,
                 actions: Vec::new(),
                 enabled: false,
                 toggleable: true,
@@ -1189,6 +1236,7 @@ mod tests {
             }],
         };
         assert!(is_crossmouse_installed(&plugins));
+        assert!(!is_crossmouse_bundled_disabled(&plugins));
     }
 
     #[test]
@@ -1290,6 +1338,7 @@ mod tests {
             PromoRuntimeState::default(),
             T0,
             3,
+            false,
             "en",
             T_24H,
         );
@@ -1315,6 +1364,7 @@ mod tests {
             PromoRuntimeState::default(),
             T0,
             3,
+            false,
             "en",
             T_24H,
         );
@@ -1340,6 +1390,7 @@ mod tests {
             },
             T0,
             3,
+            false,
             "en",
             T_24H,
         );
@@ -1370,6 +1421,7 @@ mod tests {
             },
             T0,
             3,
+            false,
             "en",
             T_24H,
         );
@@ -1382,5 +1434,105 @@ mod tests {
             owned_dismissed_in_memory.plugins_card_kind,
             CrossMousePromoKind::OwnedInstall
         );
+
+        // App-bundled disabled CrossMouse remains eligible for zero-download activation prompts
+        // (including in Store mode), and suppresses all prompts once enabled.
+        let bundled_disabled = PluginListSnapshot {
+            revision: 2,
+            plugins_directory: "/tmp/plugins".to_owned(),
+            plugins: vec![PluginItemViewModel {
+                directory_path:
+                    "/Applications/CrossPaste.app/Contents/Resources/plugins/com.crosspaste.mouse"
+                        .to_owned(),
+                directory_name: "com.crosspaste.mouse".to_owned(),
+                is_app_bundled: true,
+                id: Some(CROSSMOUSE_PLUGIN_ID.to_owned()),
+                version: Some("0.1.0".to_owned()),
+                runtime: "service".to_owned(),
+                is_service: true,
+                display_name: "CrossMouse".to_owned(),
+                status_text: "0.1.0 · Background service".to_owned(),
+                has_error_status: false,
+                paste_types: Vec::new(),
+                supported_kinds: Vec::new(),
+                hosts: Vec::new(),
+                capabilities: vec!["devices.read".to_owned()],
+                capability_labels: vec!["Read paired devices".to_owned()],
+                license_notice: Some("Commercial plugin".to_owned()),
+                actions: Vec::new(),
+                enabled: false,
+                toggleable: true,
+                runnable: false,
+                service_status: None,
+                has_settings_ui: false,
+                can_restart: false,
+            }],
+        };
+        let bundled_store_snap = build_snapshot(
+            5,
+            &two_desktops,
+            &bundled_disabled,
+            &hydrated_non_buyer,
+            &AppState::default(),
+            PromoRuntimeState::default(),
+            T0,
+            3,
+            true,
+            "en",
+            T_24H,
+        );
+        assert!(bundled_store_snap.crossmouse_installed);
+        assert!(bundled_store_snap.crossmouse_bundled);
+        assert!(bundled_store_snap.show_contextual_modal);
+        assert_eq!(
+            bundled_store_snap.devices_banner_kind,
+            CrossMousePromoKind::TrialDiscovery
+        );
+
+        // Store-managed without bundled CrossMouse suppresses remote download prompts.
+        let missing_store_snap = build_snapshot(
+            6,
+            &two_desktops,
+            &no_plugins,
+            &hydrated_non_buyer,
+            &AppState::default(),
+            PromoRuntimeState::default(),
+            T0,
+            3,
+            true,
+            "en",
+            T_24H,
+        );
+        assert!(!missing_store_snap.show_contextual_modal);
+        assert_eq!(
+            missing_store_snap.devices_banner_kind,
+            CrossMousePromoKind::None
+        );
+        assert_eq!(
+            missing_store_snap.plugins_card_kind,
+            CrossMousePromoKind::None
+        );
+
+        // Enabling bundled CrossMouse clears bundled-disabled flag and hides all promo prompts.
+        let mut bundled_enabled = bundled_disabled;
+        bundled_enabled.plugins[0].enabled = true;
+        let active_snap = build_snapshot(
+            7,
+            &two_desktops,
+            &bundled_enabled,
+            &hydrated_non_buyer,
+            &AppState::default(),
+            PromoRuntimeState::default(),
+            T0,
+            3,
+            true,
+            "en",
+            T_24H,
+        );
+        assert!(active_snap.crossmouse_installed);
+        assert!(!active_snap.crossmouse_bundled);
+        assert!(!active_snap.show_contextual_modal);
+        assert_eq!(active_snap.devices_banner_kind, CrossMousePromoKind::None);
+        assert_eq!(active_snap.plugins_card_kind, CrossMousePromoKind::None);
     }
 }

@@ -697,6 +697,7 @@ mod tests {
         });
         LocalPlugin {
             directory: PathBuf::from("/tmp/plugins").join(dir_name),
+            source: crosspaste_plugin::PluginSource::UserInstalled,
             manifest,
             problem,
             missing_requirements: Vec::new(),

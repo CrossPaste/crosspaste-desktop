@@ -21,6 +21,7 @@ pub mod native_formats;
 pub mod network_adapters;
 pub mod network_profile;
 pub mod os_fs;
+pub mod packaging;
 pub mod pasteboard;
 pub mod process;
 #[cfg(windows)]

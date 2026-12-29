@@ -27,6 +27,7 @@ final class PluginsRuntimeTests: XCTestCase {
         PluginItemViewModel(
             directoryPath: "/tmp/plugins/\(dirName)",
             directoryName: dirName,
+            isAppBundled: false,
             id: "com.example.\(dirName)",
             version: "1.0.0",
             runtime: runtime,
@@ -39,6 +40,7 @@ final class PluginsRuntimeTests: XCTestCase {
             hosts: ["api.example.com"],
             capabilities: capabilities,
             capabilityLabels: capabilityLabels,
+            licenseNotice: nil,
             actions: actions,
             enabled: enabled,
             toggleable: toggleable,
@@ -286,6 +288,7 @@ final class PluginsRuntimeTests: XCTestCase {
         host.currentPromoSnapshot = CrossMousePromoSnapshot(
             revision: 2,
             crossmouseInstalled: false,
+            crossmouseBundled: false,
             hasCrossmouseEntitlement: false,
             onlineDesktopCount: 2,
             showContextualModal: true,
@@ -296,6 +299,7 @@ final class PluginsRuntimeTests: XCTestCase {
         host.dismissedPromoSnapshot = CrossMousePromoSnapshot(
             revision: 3,
             crossmouseInstalled: false,
+            crossmouseBundled: false,
             hasCrossmouseEntitlement: false,
             onlineDesktopCount: 2,
             showContextualModal: false,
@@ -306,6 +310,7 @@ final class PluginsRuntimeTests: XCTestCase {
         host.dismissedOwnedSnapshot = CrossMousePromoSnapshot(
             revision: 4,
             crossmouseInstalled: false,
+            crossmouseBundled: false,
             hasCrossmouseEntitlement: true,
             onlineDesktopCount: 1,
             showContextualModal: false,
@@ -361,6 +366,7 @@ final class PluginsRuntimeTests: XCTestCase {
         let installedMouse = PluginItemViewModel(
             directoryPath: "/tmp/plugins/com.crosspaste.mouse",
             directoryName: "com.crosspaste.mouse",
+            isAppBundled: false,
             id: "com.crosspaste.mouse",
             version: "0.1.0",
             runtime: "service",
@@ -373,6 +379,7 @@ final class PluginsRuntimeTests: XCTestCase {
             hosts: [],
             capabilities: ["devices.read", "peer.psk", "clipboard.sync", "account.read"],
             capabilityLabels: ["Devices"],
+            licenseNotice: "CrossMouse commercial license",
             actions: [],
             enabled: false,
             toggleable: true,
@@ -386,6 +393,8 @@ final class PluginsRuntimeTests: XCTestCase {
             displayName: "CrossMouse",
             description: "Share mouse & keyboard",
             installed: false,
+            isAppBundled: false,
+            storeManaged: false,
             installedDirectory: nil,
             installedVersion: nil,
             latestVersion: "0.1.0",
@@ -448,6 +457,83 @@ final class PluginsRuntimeTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertEqual(host.lastUninstalledOfficialPluginId, "com.crosspaste.mouse")
+        store.detach()
+    }
+
+    @MainActor
+    func testActivateOrInstallCrossMouseOpensConsentWithoutDownloadingWhenAppBundled() {
+        let host = PluginsProbeHost()
+        let bundledMouse = PluginItemViewModel(
+            directoryPath: "/Applications/CrossPaste.app/Contents/Resources/plugins/com.crosspaste.mouse",
+            directoryName: "com.crosspaste.mouse",
+            isAppBundled: true,
+            id: "com.crosspaste.mouse",
+            version: "0.1.0",
+            runtime: "service",
+            isService: true,
+            displayName: "CrossMouse",
+            statusText: "0.1.0 · Background service",
+            hasErrorStatus: false,
+            pasteTypes: [],
+            supportedKinds: [],
+            hosts: [],
+            capabilities: ["devices.read", "peer.psk", "clipboard.sync", "account.read"],
+            capabilityLabels: ["Devices"],
+            licenseNotice: "CrossMouse is a separate commercial plugin.",
+            actions: [],
+            enabled: false,
+            toggleable: true,
+            runnable: false,
+            serviceStatus: .stopped,
+            hasSettingsUi: false,
+            canRestart: false
+        )
+        let officialBundled = OfficialPluginViewModel(
+            pluginId: "com.crosspaste.mouse",
+            displayName: "CrossMouse",
+            description: "Share mouse & keyboard",
+            installed: true,
+            isAppBundled: true,
+            storeManaged: false,
+            installedDirectory: bundledMouse.directoryPath,
+            installedVersion: "0.1.0",
+            latestVersion: "0.1.0",
+            hasUpdate: false,
+            action: .enable,
+            primaryActionLabel: "Start 7-day free trial",
+            secondaryStatusText: "v0.1.0 · Built-in",
+            installPhase: .idle,
+            progressPercent: nil,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            progressText: nil,
+            errorMessage: nil,
+            canCancel: false,
+            canUninstall: false,
+            learnMoreUrl: "https://crosspaste.com/en/crossmouse"
+        )
+        host.currentSnapshot = PluginListSnapshot(
+            revision: 1,
+            pluginsDirectory: "/tmp/plugins",
+            plugins: [bundledMouse]
+        )
+        host.currentOfficialSnapshot = OfficialPluginsSnapshot(
+            revision: 2,
+            checkingUpdates: false,
+            plugins: [officialBundled]
+        )
+
+        let store = PluginsStore()
+        store.attach(host: host)
+        store.activateOrInstallCrossMouse()
+
+        XCTAssertNil(
+            host.lastInstalledOfficialPluginId,
+            "bundled disabled CrossMouse must not trigger remote download"
+        )
+        XCTAssertEqual(store.pendingEnablePlugin?.directoryPath, bundledMouse.directoryPath)
+        XCTAssertEqual(store.pendingEnablePlugin?.isAppBundled, true)
+        XCTAssertEqual(store.crossMouseOfficialPlugin?.canUninstall, false)
         store.detach()
     }
 }

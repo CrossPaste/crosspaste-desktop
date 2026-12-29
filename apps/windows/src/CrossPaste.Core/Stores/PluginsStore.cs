@@ -77,6 +77,7 @@ public sealed class PluginsStore : IDisposable
     public static CrossMousePromoSnapshot DefaultCrossMousePromoSnapshot() => new(
         Revision: 0,
         CrossmouseInstalled: false,
+        CrossmouseBundled: false,
         HasCrossmouseEntitlement: false,
         OnlineDesktopCount: 1,
         ShowContextualModal: false,
@@ -532,6 +533,31 @@ public sealed class PluginsStore : IDisposable
                 }
             });
         });
+    }
+
+    /// <summary>
+    /// Activates CrossMouse via the zero-download local enable-consent dialog when it is already
+    /// bundled/installed and disabled, or falls back to remote one-click install/update otherwise.
+    /// </summary>
+    public void ActivateOrInstallCrossMouse()
+    {
+        if (CrossMouseOfficialPlugin is OfficialPluginViewModel official)
+        {
+            PerformOfficialPluginPrimaryAction(official);
+            return;
+        }
+
+        var bundled = _plugins.FirstOrDefault(p =>
+            string.Equals(p.Id, CrossMousePluginId, StringComparison.Ordinal)
+            && !p.Enabled
+            && p.Toggleable);
+        if (bundled is not null)
+        {
+            EnableConsentRequested?.Invoke(bundled);
+            return;
+        }
+
+        InstallOrUpdateOfficialPlugin(CrossMousePluginId);
     }
 
     /// <summary>

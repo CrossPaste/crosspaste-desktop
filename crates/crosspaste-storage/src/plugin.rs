@@ -20,15 +20,23 @@ pub struct PluginState {
 impl PluginState {
     pub const SOURCE_LOCAL: &'static str = "local";
     pub const SOURCE_OFFICIAL: &'static str = "official";
+    pub const SOURCE_APP_BUNDLED: &'static str = "app_bundled";
 }
 
-/// Persisted runtime and capabilities granted by the user when enabling a plugin version.
+/// Persisted runtime, capabilities, hosts, paste types, and output granted by the user when
+/// enabling a plugin version.
+///
+/// `hosts`, `paste_types`, and `output` are `None` only for legacy v10 rows migrated before those
+/// columns existed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginApprovalRecord {
     pub id: String,
     pub version: String,
     pub runtime: String,
     pub capabilities: Vec<String>,
+    pub hosts: Option<Vec<String>>,
+    pub paste_types: Option<Vec<String>>,
+    pub output: Option<String>,
 }
 
 pub struct PluginStateDao {
@@ -58,8 +66,9 @@ impl PluginStateDao {
 
     pub fn get_all_approvals(&self) -> Result<Vec<PluginApprovalRecord>> {
         let conn = self.database.read_connection()?;
-        let mut statement =
-            conn.prepare("SELECT id, version, runtime, capabilities FROM PluginApprovalEntity")?;
+        let mut statement = conn.prepare(
+            "SELECT id, version, runtime, capabilities, hosts, pasteTypes, output FROM PluginApprovalEntity",
+        )?;
         statement
             .query_map([], |row| {
                 let raw_caps: String = row.get(3)?;
@@ -70,11 +79,37 @@ impl PluginStateDao {
                         Box::new(err),
                     )
                 })?;
+                let raw_hosts: Option<String> = row.get(4)?;
+                let hosts = match raw_hosts {
+                    Some(raw) => Some(serde_json::from_str(&raw).map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            4,
+                            rusqlite::types::Type::Text,
+                            Box::new(err),
+                        )
+                    })?),
+                    None => None,
+                };
+                let raw_paste_types: Option<String> = row.get(5)?;
+                let paste_types = match raw_paste_types {
+                    Some(raw) => Some(serde_json::from_str(&raw).map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            5,
+                            rusqlite::types::Type::Text,
+                            Box::new(err),
+                        )
+                    })?),
+                    None => None,
+                };
+                let output: Option<String> = row.get(6)?;
                 Ok(PluginApprovalRecord {
                     id: row.get(0)?,
                     version: row.get(1)?,
                     runtime: row.get(2)?,
                     capabilities,
+                    hosts,
+                    paste_types,
+                    output,
                 })
             })?
             .collect()
@@ -124,14 +159,37 @@ ON CONFLICT(id) DO UPDATE SET version = excluded.version, enabled = excluded.ena
             Some(record) => {
                 let encoded_caps = serde_json::to_string(&record.capabilities)
                     .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+                let encoded_hosts = record
+                    .hosts
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+                let encoded_paste_types = record
+                    .paste_types
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
                 tx.execute(
-                    "INSERT INTO PluginApprovalEntity(id, version, runtime, capabilities)
-VALUES (?, ?, ?, ?)
+                    "INSERT INTO PluginApprovalEntity(id, version, runtime, capabilities, hosts, pasteTypes, output)
+VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     version = excluded.version,
     runtime = excluded.runtime,
-    capabilities = excluded.capabilities",
-                    params![record.id, record.version, record.runtime, encoded_caps],
+    capabilities = excluded.capabilities,
+    hosts = excluded.hosts,
+    pasteTypes = excluded.pasteTypes,
+    output = excluded.output",
+                    params![
+                        record.id,
+                        record.version,
+                        record.runtime,
+                        encoded_caps,
+                        encoded_hosts,
+                        encoded_paste_types,
+                        record.output
+                    ],
                 )?;
             }
             None => {
@@ -189,6 +247,9 @@ mod tests {
             version: "1.0.0".into(),
             runtime: "service".into(),
             capabilities: vec!["devices.read".into()],
+            hosts: Some(vec!["api.crosspastecloud.com".into()]),
+            paste_types: Some(Vec::new()),
+            output: Some(String::new()),
         };
         dao.upsert_with_approval(
             &state("1.0.0", true, PluginState::SOURCE_LOCAL, 1),
