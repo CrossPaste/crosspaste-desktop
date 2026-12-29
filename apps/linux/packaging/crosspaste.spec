@@ -3,6 +3,10 @@
 %global _build_id_links none
 %global _binary_payload w6.gzdio
 %global __provides_exclude_from ^/usr/lib/crosspaste/.*$
+# Isolate optional bundled plugin binaries from RPM auto-Requires so CrossPaste core
+# stays installable on EL9 (glibc 2.34) even when upstream CrossMouse v0.1.0 is built
+# on a newer glibc (2.39) and remains disabled by default. build.sh independently scans
+# and reports plugin ELF glibc requirements (and supports CROSSPASTE_BUNDLED_PLUGIN_MAX_GLIBC).
 %global __requires_exclude_from ^/usr/lib/crosspaste/plugins/.*$
 
 Name:           crosspaste

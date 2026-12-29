@@ -292,6 +292,66 @@ fi
 HAS_BUNDLED_CROSSMOUSE=0
 CROSSMOUSE_STAGE=""
 CROSSMOUSE_VERSION=""
+check_bundled_crossmouse_glibc() {
+    local cm_bin="$1"
+    local raw_limit="${CROSSPASTE_BUNDLED_PLUGIN_MAX_GLIBC:-}"
+    local limit=""
+    if [[ -n "${raw_limit}" ]]; then
+        limit="${raw_limit#GLIBC_}"
+        if [[ ! "${limit}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "error: invalid CROSSPASTE_BUNDLED_PLUGIN_MAX_GLIBC value: ${raw_limit} (expected e.g. 2.34)" >&2
+            exit 1
+        fi
+        if ! command -v readelf >/dev/null 2>&1; then
+            echo "error: CROSSPASTE_BUNDLED_PLUGIN_MAX_GLIBC=${limit} requested, but readelf is not installed" >&2
+            exit 1
+        fi
+    elif ! command -v readelf >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local readelf_out
+    if ! readelf_out="$(LC_ALL=C readelf -V "${cm_bin}" 2>/dev/null)"; then
+        if [[ -n "${limit}" ]]; then
+            echo "error: readelf failed while scanning ${cm_bin} for CROSSPASTE_BUNDLED_PLUGIN_MAX_GLIBC=${limit}" >&2
+            exit 1
+        fi
+        return 0
+    fi
+
+    local max_glibc
+    max_glibc="$(
+        printf '%s\n' "${readelf_out}" \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+            | sed 's/^GLIBC_//' \
+            | sort -Vu \
+            | tail -n 1 || true
+    )"
+    if [[ -z "${max_glibc}" ]]; then
+        if [[ -n "${limit}" ]]; then
+            echo "error: unable to determine GLIBC version requirements for ${cm_bin}" >&2
+            exit 1
+        fi
+        return 0
+    fi
+
+    echo "==> Bundled CrossMouse ELF max glibc requirement: GLIBC_${max_glibc} ($(basename "${cm_bin}"))"
+    if [[ -n "${limit}" ]]; then
+        local highest
+        highest="$(printf '%s\n%s\n' "${limit}" "${max_glibc}" | sort -V | tail -n 1)"
+        if [[ "${highest}" != "${limit}" ]]; then
+            echo "error: Bundled CrossMouse requires GLIBC_${max_glibc}, exceeding CROSSPASTE_BUNDLED_PLUGIN_MAX_GLIBC=${limit}." >&2
+            exit 1
+        fi
+    elif [[ -n "${CROSSPASTE_APPIMAGE_MAX_GLIBC:-}" ]]; then
+        local app_limit="${CROSSPASTE_APPIMAGE_MAX_GLIBC#GLIBC_}"
+        local highest
+        highest="$(printf '%s\n%s\n' "${app_limit}" "${max_glibc}" | sort -V | tail -n 1)"
+        if [[ "${highest}" != "${app_limit}" ]]; then
+            echo "WARNING: Bundled CrossMouse requires GLIBC_${max_glibc}, exceeding core CROSSPASTE_APPIMAGE_MAX_GLIBC=${app_limit}. Core CrossPaste still meets GLIBC_${app_limit}, while enabling optional CrossMouse requires GLIBC_${max_glibc} until upstream CrossMouse builds on EL9 (set CROSSPASTE_BUNDLED_PLUGIN_MAX_GLIBC=${app_limit} to enforce)." >&2
+        fi
+    fi
+}
 if (( CROSSMOUSE_SOURCE_COUNT == 1 )); then
     HAS_BUNDLED_CROSSMOUSE=1
     CROSSMOUSE_STAGE="${WORK_DIR}/crossmouse-stage"
@@ -319,6 +379,7 @@ import json, sys
 from pathlib import Path
 print(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["version"])
 ' "${CROSSMOUSE_STAGE}/plugins/com.crosspaste.mouse/manifest.json")"
+    check_bundled_crossmouse_glibc "${CROSSMOUSE_STAGE}/plugins/com.crosspaste.mouse/crossmouse"
 fi
 
 # Prepare staged binary copies (stripping copies rather than mutating target/).
@@ -808,10 +869,85 @@ bundle_appimage_runtime() {
         exit 1
     fi
 
+    # Ensure any bundled CrossMouse plugin binary resolves its non-system shared libraries
+    # (such as libgtk-4.so.1 / libcairo.so.2) from AppImage's bundled usr/lib even on hosts
+    # without system GTK4. Use readelf -d (static ELF inspection) rather than ldd so the check
+    # works reliably even when the plugin targets a newer glibc than the EL9 build container.
+    local cm_bin="${appdir}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse"
+    if [[ -f "${cm_bin}" ]]; then
+        if command -v readelf >/dev/null 2>&1; then
+            local cm_extra_targets=()
+            local cm_soname
+            while IFS= read -r cm_soname; do
+                [[ -n "${cm_soname}" ]] || continue
+                if is_appimage_excluded_lib "${cm_soname}"; then
+                    continue
+                fi
+                if [[ ! -f "${lib_dir}/${cm_soname}" ]]; then
+                    local host_lib=""
+                    if command -v ldconfig >/dev/null 2>&1; then
+                        host_lib="$(ldconfig -p 2>/dev/null | awk -v s="${cm_soname}" '$1 == s { print $NF; exit }' || true)"
+                    fi
+                    if [[ -z "${host_lib}" || ! -f "${host_lib}" ]]; then
+                        local candidate_dir
+                        for candidate_dir in /usr/lib64 /lib64 /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu; do
+                            if [[ -f "${candidate_dir}/${cm_soname}" ]]; then
+                                host_lib="${candidate_dir}/${cm_soname}"
+                                break
+                            fi
+                        done
+                    fi
+                    if [[ -z "${host_lib}" || ! -f "${host_lib}" ]]; then
+                        echo "error: bundled CrossMouse requires '${cm_soname}', which is missing from AppDir (${lib_dir}) and host library paths" >&2
+                        exit 1
+                    fi
+                    cp -L "${host_lib}" "${lib_dir}/${cm_soname}"
+                    chmod 0644 "${lib_dir}/${cm_soname}"
+                    cm_extra_targets+=("${lib_dir}/${cm_soname}")
+                fi
+            done < <(
+                LC_ALL=C readelf -d "${cm_bin}" 2>/dev/null \
+                    | sed -n 's/.*(NEEDED)[[:space:]]*Shared library: \[\([^]]*\)\].*/\1/p'
+            )
+
+            local extra_changed=1
+            while [[ "${extra_changed}" -eq 1 && "${#cm_extra_targets[@]}" -gt 0 ]]; do
+                extra_changed=0
+                local extra_target
+                for extra_target in "${cm_extra_targets[@]}"; do
+                    while IFS= read -r line; do
+                        case "${line}" in
+                            *" => /"*)
+                                local soname resolved
+                                soname="$(printf '%s\n' "${line}" | awk '{ print $1 }')"
+                                resolved="$(printf '%s\n' "${line}" | awk '{ print $3 }')"
+                                [[ -n "${soname}" && -f "${resolved}" ]] || continue
+                                if is_appimage_excluded_lib "${soname}"; then
+                                    continue
+                                fi
+                                if [[ ! -f "${lib_dir}/${soname}" ]]; then
+                                    cp -L "${resolved}" "${lib_dir}/${soname}"
+                                    chmod 0644 "${lib_dir}/${soname}"
+                                    cm_extra_targets+=("${lib_dir}/${soname}")
+                                    extra_changed=1
+                                fi
+                                ;;
+                        esac
+                    done < <(ldd "${extra_target}" 2>/dev/null || true)
+                done
+            done
+        fi
+    fi
+
     # Prefer ELF RUNPATH when patchelf is installed so bundled GTK4 libs never pollute
-    # LD_LIBRARY_PATH for child host processes (curl, xdg-open, tesseract, plugins).
+    # LD_LIBRARY_PATH for child host processes (curl, xdg-open, tesseract, host tools).
+    # Patch the bundled CrossMouse plugin binary explicitly so it resolves bundled usr/lib
+    # via $ORIGIN/../../.. even though AppRun skips exporting LD_LIBRARY_PATH.
     if command -v patchelf >/dev/null 2>&1; then
         patchelf --set-rpath '$ORIGIN/../lib' "${appdir}/usr/bin/crosspaste-linux"
+        if [[ -f "${cm_bin}" ]]; then
+            patchelf --set-rpath '$ORIGIN/../../..' "${cm_bin}"
+        fi
         local lib_file
         for lib_file in "${lib_dir}"/*.so*; do
             [[ -f "${lib_file}" ]] && patchelf --set-rpath '$ORIGIN' "${lib_file}" || true

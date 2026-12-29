@@ -582,6 +582,60 @@ class BundleCrossMouseTests(unittest.TestCase):
                     license_file=mac_out / "Resources/LICENSE-CrossMouse.txt",
                 )
 
+    def test_fetch_and_prepare_refuse_non_empty_output_dir_without_deleting_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-cm-safe-out-") as tmp_str:
+            tmp = Path(tmp_str)
+            src = make_synthetic_crossmouse_release_dir(tmp / "src")
+
+            # Existing non-empty directory must never be deleted or modified on either invalid or valid inputs.
+            occupied = tmp / "occupied"
+            occupied.mkdir()
+            sentinel = occupied / "keep-me.txt"
+            sentinel.write_text("precious user file\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "Invalid CrossMouse release tag"):
+                bc.fetch_crossmouse_source_dir(
+                    platform="linux",
+                    arch="x86_64",
+                    app_version="3.0.1",
+                    output_dir=occupied,
+                    release_tag="../bad-tag",
+                )
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "precious user file\n")
+
+            with self.assertRaisesRegex(ValueError, "non-empty output directory"):
+                bc.fetch_crossmouse_source_dir(
+                    platform="linux",
+                    arch="x86_64",
+                    app_version="3.0.1",
+                    output_dir=occupied,
+                    release_tag="v0.1.0",
+                )
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "precious user file\n")
+
+            with self.assertRaisesRegex(ValueError, "non-empty output directory"):
+                bc.prepare_bundled_crossmouse(
+                    platform="linux",
+                    arch="x86_64",
+                    app_version="3.0.1",
+                    source_dir=src,
+                    output_dir=occupied,
+                )
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "precious user file\n")
+
+            # An existing empty directory (such as mktemp -d) must succeed cleanly.
+            empty_dir = tmp / "empty-stage"
+            empty_dir.mkdir()
+            meta = bc.prepare_bundled_crossmouse(
+                platform="linux",
+                arch="x86_64",
+                app_version="3.0.1",
+                source_dir=src,
+                output_dir=empty_dir,
+            )
+            self.assertEqual(meta["plugins"][0]["version"], "0.1.0")
+            self.assertTrue((empty_dir / "plugins/com.crosspaste.mouse/crossmouse").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

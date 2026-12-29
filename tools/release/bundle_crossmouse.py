@@ -1128,6 +1128,28 @@ def _stage_linux(
         os.chmod(license_path, 0o644)
 
 
+def _validate_clean_output_dir(output_dir: Path) -> None:
+    """Ensure output_dir does not exist or is an empty real directory (never overwrite unrelated files)."""
+    if output_dir.is_symlink():
+        raise ValueError(f"Refusing to write into symlink output directory: {output_dir}")
+    if output_dir.exists():
+        if not output_dir.is_dir():
+            raise ValueError(f"Output path exists and is not a directory: {output_dir}")
+        if any(output_dir.iterdir()):
+            raise ValueError(
+                f"Refusing to overwrite non-empty output directory: {output_dir} "
+                "(pass a new or empty directory)."
+            )
+
+
+def _populate_clean_output_dir(staged_dir: Path, output_dir: Path) -> None:
+    """Move verified staged files into a clean new/empty output_dir without ever rmtree'ing caller dirs."""
+    _validate_clean_output_dir(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for child in sorted(staged_dir.iterdir()):
+        shutil.move(str(child), str(output_dir / child.name))
+
+
 def prepare_bundled_crossmouse(
     *,
     platform: str,
@@ -1155,6 +1177,7 @@ def prepare_bundled_crossmouse(
         raise ValueError(
             "Specify exactly one CrossMouse source: --source-dir, --release-tag, or --manifest-url."
         )
+    _validate_clean_output_dir(output_dir)
 
     with tempfile.TemporaryDirectory(prefix="cp-crossmouse-stage-") as tmp_str:
         work_dir = Path(tmp_str)
@@ -1228,10 +1251,10 @@ def prepare_bundled_crossmouse(
             target_arches=target_arches,
         )
 
-        # Stage into a fresh output directory atomically (clean existing output_dir first).
-        if output_dir.exists():
-            shutil.rmtree(output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
+        # Stage into an isolated temp directory first so partial failures never dirty output_dir,
+        # then move verified outputs into the clean (non-existent or empty) output_dir.
+        staged_dir = work_dir / "staged"
+        staged_dir.mkdir(parents=True, exist_ok=True)
 
         cm_version = str(release_doc["version"])
         if norm_platform == "macos":
@@ -1240,22 +1263,24 @@ def prepare_bundled_crossmouse(
                 manifest_data=inner_manifest,
                 target_arches=target_arches,
                 version=cm_version,
-                output_dir=output_dir,
+                output_dir=staged_dir,
             )
         elif norm_platform == "windows":
             _stage_windows(
                 extracted_dir=extracted_dir,
                 target_arches=target_arches,
                 version=cm_version,
-                output_dir=output_dir,
+                output_dir=staged_dir,
             )
         else:
             _stage_linux(
                 extracted_dir=extracted_dir,
                 target_arches=target_arches,
                 version=cm_version,
-                output_dir=output_dir,
+                output_dir=staged_dir,
             )
+
+        _populate_clean_output_dir(staged_dir, output_dir)
 
         metadata: dict[str, Any] = {
             "schema_version": 1,
@@ -1484,109 +1509,117 @@ def fetch_crossmouse_source_dir(
     parse_semver(app_version)
     if bool(release_tag) == bool(manifest_url):
         raise ValueError("Specify exactly one of --release-tag or --manifest-url for fetch.")
-
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
     if release_tag:
         if not REPO_RE.fullmatch(repo.strip()):
             raise ValueError(f"Invalid GitHub repository '{repo}' (expected owner/name).")
         if not TAG_RE.fullmatch(release_tag.strip()) or ".." in release_tag:
             raise ValueError(f"Invalid CrossMouse release tag '{release_tag}'.")
-        token = _resolve_github_token(github_token_env)
-        api_headers = {
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
-        if token:
-            api_headers["Authorization"] = f"Bearer {token}"
-        release_url = f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(release_tag, safe='')}"
-        release_info = json.loads(
-            _http_download_bytes(release_url, max_bytes=MAX_MANIFEST_BYTES, headers=api_headers).decode("utf-8")
-        )
-        assets_by_name = {str(a.get("name") or ""): a for a in (release_info.get("assets") or []) if a.get("name")}
-        for req_name in ("release-manifest.json", "SHA256SUMS.txt"):
-            if req_name not in assets_by_name:
-                raise ValueError(f"GitHub Release '{repo}@{release_tag}' is missing '{req_name}'.")
-
-        def _dl_asset(name: str, dest: Path, limit: int) -> None:
-            asset = assets_by_name[name]
-            if token and asset.get("url"):
-                _http_download_file(
-                    str(asset["url"]),
-                    dest,
-                    max_bytes=limit,
-                    headers={
-                        "Accept": "application/octet-stream",
-                        "Authorization": f"Bearer {token}",
-                        "X-GitHub-Api-Version": "2022-11-28",
-                    },
-                )
-            else:
-                _http_download_file(str(asset["browser_download_url"]), dest, max_bytes=limit)
-
-        _dl_asset("SHA256SUMS.txt", output_dir / "SHA256SUMS.txt", MAX_MANIFEST_BYTES)
-        _dl_asset("release-manifest.json", output_dir / "release-manifest.json", MAX_MANIFEST_BYTES)
-        sums = parse_sha256sums((output_dir / "SHA256SUMS.txt").read_text(encoding="utf-8"))
-        _, artifact = _validate_release_manifest(
-            manifest_bytes=(output_dir / "release-manifest.json").read_bytes(),
-            sums=sums,
-            app_version=app_version,
-            platform=norm_platform,
-            target_arches=target_arches,
-            require_signed=require_signed,
-            require_notarized=require_notarized,
-        )
-        archive_name = str(artifact["filename"])
-        if archive_name not in assets_by_name:
-            raise ValueError(f"GitHub Release '{repo}@{release_tag}' is missing archive '{archive_name}'.")
-        archive_path = output_dir / archive_name
-        _dl_asset(archive_name, archive_path, MAX_ARCHIVE_COMPRESSED_BYTES)
     else:
         assert manifest_url is not None
         validate_http_url(manifest_url, allow_http=allow_http)
-        manifest_bytes = _http_download_bytes(manifest_url, max_bytes=MAX_MANIFEST_BYTES, allow_http=allow_http)
-        (output_dir / "release-manifest.json").write_bytes(manifest_bytes)
-        raw_doc = json.loads(manifest_bytes.decode("utf-8"))
-        checksums_name = str(raw_doc.get("checksumsFile") or "SHA256SUMS.txt").strip()
-        if checksums_name != "SHA256SUMS.txt":
-            raise ValueError(f"Unsupported checksumsFile {checksums_name!r}")
-        sums_bytes = _http_download_bytes(
-            urllib.parse.urljoin(manifest_url, checksums_name),
-            max_bytes=MAX_MANIFEST_BYTES,
-            allow_http=allow_http,
-        )
-        (output_dir / "SHA256SUMS.txt").write_bytes(sums_bytes)
-        sums = parse_sha256sums(sums_bytes.decode("utf-8"))
-        _, artifact = _validate_release_manifest(
-            manifest_bytes=manifest_bytes,
-            sums=sums,
-            app_version=app_version,
-            platform=norm_platform,
-            target_arches=target_arches,
-            require_signed=require_signed,
-            require_notarized=require_notarized,
-        )
-        archive_name = str(artifact["filename"])
-        archive_path = output_dir / archive_name
-        _http_download_file(
-            urllib.parse.urljoin(manifest_url, archive_name),
-            archive_path,
-            max_bytes=MAX_ARCHIVE_COMPRESSED_BYTES,
-            allow_http=allow_http,
-        )
+    _validate_clean_output_dir(output_dir)
 
-    actual_size = archive_path.stat().st_size
-    if actual_size != int(artifact["sizeBytes"]):
-        raise ValueError(
-            f"Downloaded '{archive_path.name}' size mismatch: expected {artifact['sizeBytes']}, got {actual_size}."
-        )
-    actual_sha = sha256_file(archive_path)
-    if actual_sha != str(artifact["sha256"]).lower():
-        raise ValueError(
-            f"Downloaded '{archive_path.name}' SHA-256 mismatch: expected {artifact['sha256']}, got {actual_sha}."
-        )
+    with tempfile.TemporaryDirectory(prefix="cp-crossmouse-fetch-") as tmp_str:
+        stage_dir = Path(tmp_str) / "fetched"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
+        if release_tag:
+            token = _resolve_github_token(github_token_env)
+            api_headers = {
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+            if token:
+                api_headers["Authorization"] = f"Bearer {token}"
+            release_url = f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(release_tag, safe='')}"
+            release_info = json.loads(
+                _http_download_bytes(release_url, max_bytes=MAX_MANIFEST_BYTES, headers=api_headers).decode("utf-8")
+            )
+            assets_by_name = {
+                str(a.get("name") or ""): a for a in (release_info.get("assets") or []) if a.get("name")
+            }
+            for req_name in ("release-manifest.json", "SHA256SUMS.txt"):
+                if req_name not in assets_by_name:
+                    raise ValueError(f"GitHub Release '{repo}@{release_tag}' is missing '{req_name}'.")
+
+            def _dl_asset(name: str, dest: Path, limit: int) -> None:
+                asset = assets_by_name[name]
+                if token and asset.get("url"):
+                    _http_download_file(
+                        str(asset["url"]),
+                        dest,
+                        max_bytes=limit,
+                        headers={
+                            "Accept": "application/octet-stream",
+                            "Authorization": f"Bearer {token}",
+                            "X-GitHub-Api-Version": "2022-11-28",
+                        },
+                    )
+                else:
+                    _http_download_file(str(asset["browser_download_url"]), dest, max_bytes=limit)
+
+            _dl_asset("SHA256SUMS.txt", stage_dir / "SHA256SUMS.txt", MAX_MANIFEST_BYTES)
+            _dl_asset("release-manifest.json", stage_dir / "release-manifest.json", MAX_MANIFEST_BYTES)
+            sums = parse_sha256sums((stage_dir / "SHA256SUMS.txt").read_text(encoding="utf-8"))
+            _, artifact = _validate_release_manifest(
+                manifest_bytes=(stage_dir / "release-manifest.json").read_bytes(),
+                sums=sums,
+                app_version=app_version,
+                platform=norm_platform,
+                target_arches=target_arches,
+                require_signed=require_signed,
+                require_notarized=require_notarized,
+            )
+            archive_name = str(artifact["filename"])
+            if archive_name not in assets_by_name:
+                raise ValueError(f"GitHub Release '{repo}@{release_tag}' is missing archive '{archive_name}'.")
+            archive_path = stage_dir / archive_name
+            _dl_asset(archive_name, archive_path, MAX_ARCHIVE_COMPRESSED_BYTES)
+        else:
+            assert manifest_url is not None
+            manifest_bytes = _http_download_bytes(manifest_url, max_bytes=MAX_MANIFEST_BYTES, allow_http=allow_http)
+            (stage_dir / "release-manifest.json").write_bytes(manifest_bytes)
+            raw_doc = json.loads(manifest_bytes.decode("utf-8"))
+            checksums_name = str(raw_doc.get("checksumsFile") or "SHA256SUMS.txt").strip()
+            if checksums_name != "SHA256SUMS.txt":
+                raise ValueError(f"Unsupported checksumsFile {checksums_name!r}")
+            sums_bytes = _http_download_bytes(
+                urllib.parse.urljoin(manifest_url, checksums_name),
+                max_bytes=MAX_MANIFEST_BYTES,
+                allow_http=allow_http,
+            )
+            (stage_dir / "SHA256SUMS.txt").write_bytes(sums_bytes)
+            sums = parse_sha256sums(sums_bytes.decode("utf-8"))
+            _, artifact = _validate_release_manifest(
+                manifest_bytes=manifest_bytes,
+                sums=sums,
+                app_version=app_version,
+                platform=norm_platform,
+                target_arches=target_arches,
+                require_signed=require_signed,
+                require_notarized=require_notarized,
+            )
+            archive_name = str(artifact["filename"])
+            archive_path = stage_dir / archive_name
+            _http_download_file(
+                urllib.parse.urljoin(manifest_url, archive_name),
+                archive_path,
+                max_bytes=MAX_ARCHIVE_COMPRESSED_BYTES,
+                allow_http=allow_http,
+            )
+
+        actual_size = archive_path.stat().st_size
+        if actual_size != int(artifact["sizeBytes"]):
+            raise ValueError(
+                f"Downloaded '{archive_path.name}' size mismatch: expected {artifact['sizeBytes']}, got {actual_size}."
+            )
+        actual_sha = sha256_file(archive_path)
+        if actual_sha != str(artifact["sha256"]).lower():
+            raise ValueError(
+                f"Downloaded '{archive_path.name}' SHA-256 mismatch: expected {artifact['sha256']}, got {actual_sha}."
+            )
+
+        _populate_clean_output_dir(stage_dir, output_dir)
     return output_dir
 
 

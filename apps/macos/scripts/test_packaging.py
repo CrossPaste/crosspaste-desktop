@@ -741,6 +741,36 @@ class TestMacosBundleMetadataAndWorkflowPolicy(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"bash -n failed for {script_name}: {proc.stderr}")
 
+    def test_macos_build_cleanup_trap_preserves_exit_status_with_empty_temp_dirs(self) -> None:
+        """Ensure macOS Bash 3.2 EXIT trap keeps exit code 0 when TEMP_DIRS is empty (pure AGPL app/zip)."""
+        build_sh = (SCRIPT_DIR / "build.sh").read_text(encoding="utf-8")
+        start = build_sh.index("TEMP_DIRS=()")
+        end = build_sh.index("trap cleanup_build_temps EXIT") + len("trap cleanup_build_temps EXIT")
+        snippet = build_sh[start:end]
+
+        bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
+        # Pure AGPL app/zip build leaves TEMP_DIRS empty and must exit 0.
+        proc_ok = subprocess.run(
+            [bash_bin, "-c", f"set -euo pipefail\n{snippet}\nFORMATS=app\nif [[ \"${{FORMATS}}\" == \"dmg\" ]]; then :; fi\n"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_ok.returncode, 0, f"stderr={proc_ok.stderr}")
+
+        # Non-empty TEMP_DIRS must be cleaned up while preserving non-zero failure exit codes.
+        with tempfile.TemporaryDirectory(prefix="cp-mac-trap-") as tmp_str:
+            victim = Path(tmp_str) / "stage"
+            victim.mkdir()
+            proc_fail = subprocess.run(
+                [bash_bin, "-c", f"set -euo pipefail\n{snippet}\nTEMP_DIRS+=({str(victim)!r})\nexit 42\n"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_fail.returncode, 42, f"stderr={proc_fail.stderr}")
+            self.assertFalse(victim.exists())
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS codesign/lipo/otool checks require Darwin")
     def test_dual_mode_pure_agpl_and_bundled_crossmouse_sign_and_verify(self) -> None:
         """Exercise sign-and-notarize.sh + verify-package.sh in both pure AGPL and bundled CrossMouse modes."""

@@ -660,6 +660,15 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         self.assertIn("--expect-bundled-crossmouse", wf)
         self.assertIn("--expect-pure-agpl", wf)
 
+        build_sh = (SCRIPTS_DIR / "build.sh").read_text(encoding="utf-8")
+        self.assertIn("check_bundled_crossmouse_glibc", build_sh)
+        self.assertIn("CROSSPASTE_BUNDLED_PLUGIN_MAX_GLIBC", build_sh)
+        self.assertIn("patchelf --set-rpath '$ORIGIN/../../..' \"${cm_bin}\"", build_sh)
+
+        verify_sh = (SCRIPTS_DIR / "verify-package.sh").read_text(encoding="utf-8")
+        self.assertIn("verify_appimage_bundled_crossmouse_runtime", verify_sh)
+        self.assertIn('$ORIGIN/../../..', verify_sh)
+
     def test_dual_mode_tarball_pure_agpl_and_bundled_crossmouse(self) -> None:
         """Exercise build.sh --tarball --skip-build in both pure AGPL and bundled CrossMouse modes."""
         sys.path.insert(0, str(REPO_ROOT / "tools" / "release"))

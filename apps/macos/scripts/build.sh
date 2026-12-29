@@ -321,10 +321,16 @@ fi
 
 TEMP_DIRS=()
 cleanup_build_temps() {
+    local exit_code=$?
     local d
-    for d in "${TEMP_DIRS[@]:-}"; do
-        [[ -n "${d}" && -d "${d}" ]] && rm -rf "${d}"
-    done
+    if (( ${#TEMP_DIRS[@]} > 0 )); then
+        for d in "${TEMP_DIRS[@]}"; do
+            if [[ -n "${d}" && -d "${d}" ]]; then
+                rm -rf "${d}"
+            fi
+        done
+    fi
+    return "${exit_code}"
 }
 trap cleanup_build_temps EXIT
 

@@ -208,7 +208,7 @@ jobs:
           CROSSMOUSE_GITHUB_TOKEN: ${{ secrets.CROSSMOUSE_RELEASE_TOKEN || secrets.RELEASE_TOKEN }}
         run: |
           set -euo pipefail
-          CM_SRC_DIR="${RUNNER_TEMP}/crossmouse-src-${MATRIX_ARCH}"
+          CM_SRC_DIR="$(mktemp -d "${RUNNER_TEMP}/crossmouse-src-${MATRIX_ARCH}.XXXXXX")"
           FETCH_ARGS=(
             fetch
             --platform linux

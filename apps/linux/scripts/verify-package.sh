@@ -205,6 +205,56 @@ verify_linux_bundled_crossmouse() {
     fi
 }
 
+verify_appimage_bundled_crossmouse_runtime() {
+    local squash_root="$1"
+    local cm_bin="${squash_root}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse"
+    local lib_dir="${squash_root}/usr/lib"
+    [[ -f "${cm_bin}" ]] || return 0
+    [[ -f "${lib_dir}/.rpath-patched" ]] || return 0
+
+    if ! command -v readelf >/dev/null 2>&1; then
+        echo "error: [AppImage] readelf is required to verify bundled CrossMouse RUNPATH and DT_NEEDED" >&2
+        exit 1
+    fi
+
+    local dyn_out
+    dyn_out="$(LC_ALL=C readelf -d "${cm_bin}")"
+    local runpath_val
+    runpath_val="$(
+        printf '%s\n' "${dyn_out}" \
+            | sed -En 's/.*\((RUNPATH|RPATH)\)[[:space:]]*Library (runpath|rpath): \[([^]]*)\].*/\3/p' \
+            | head -n 1 || true
+    )"
+    if [[ ":${runpath_val}:" != *':$ORIGIN/../../..:'* ]]; then
+        echo "error: [AppImage] bundled CrossMouse missing '\$ORIGIN/../../..' in RUNPATH/RPATH (got '${runpath_val}')" >&2
+        exit 1
+    fi
+
+    local soname
+    while IFS= read -r soname; do
+        [[ -n "${soname}" ]] || continue
+        case "${soname}" in
+            ld-linux*.so*|\
+            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|\
+            libresolv.so.*|libutil.so.*|libanl.so.*|libcrypt.so.*|libnsl.so.*|libnss_*.so.*|\
+            libgcc_s.so.*|libstdc++.so.*|\
+            libGL.so.*|libGLX.so.*|libGLdispatch.so.*|libEGL.so.*|\
+            libGLESv1_CM.so.*|libGLESv2.so.*|libOpenGL.so.*|\
+            libdrm.so.*|libgbm.so.*|libvulkan.so.*)
+                continue
+                ;;
+        esac
+        if [[ ! -f "${lib_dir}/${soname}" ]]; then
+            echo "error: [AppImage] bundled CrossMouse DT_NEEDED '${soname}' is missing from AppImage usr/lib" >&2
+            exit 1
+        fi
+    done < <(
+        printf '%s\n' "${dyn_out}" \
+            | sed -n 's/.*(NEEDED)[[:space:]]*Shared library: \[\([^]]*\)\].*/\1/p'
+    )
+    echo "PASS: [AppImage] bundled CrossMouse RUNPATH (\$ORIGIN/../../..) and bundled usr/lib DT_NEEDED verified"
+}
+
 validate_xml() {
     local xml_file="$1"
     test -f "${xml_file}"
@@ -893,6 +943,7 @@ EOF
             "${APPIMAGE_INSPECT_DIR}/squashfs-root/usr/lib/crosspaste/plugins/com.crosspaste.mouse" \
             "${APPIMAGE_INSPECT_DIR}/squashfs-root/usr/share/licenses/crosspaste/LICENSE-CrossMouse.txt" \
             "AppImage"
+        verify_appimage_bundled_crossmouse_runtime "${APPIMAGE_INSPECT_DIR}/squashfs-root"
         rm -rf "${APPIMAGE_INSPECT_DIR}"
 
         CLI_LINK_DIR="${WORK_DIR}/appimage-cli"
