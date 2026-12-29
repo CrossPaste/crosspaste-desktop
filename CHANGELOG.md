@@ -23,11 +23,14 @@ All notable changes to this project will be documented in this file.
 
 - 🔒 **Protocol v4 recovery, LAN security hardening & resource safety**
   Automatically recovers paired Protocol v4 peers from TLS SPKI pin mismatches
-  after certificate rotation or reinstall without downgrading transport security;
-  enforces real pairing credentials and `enableEncryptSync` across all protected
-  LAN sync and pull routes; adds a unified 64 MiB clipboard read cap and
-  pre-decode pixel-bomb guards in macOS ImageIO and Windows WIC; and hardens
-  backup export/import against symlinks, ZIP bombs, and unbounded lines
+  when certificates rotate while pairing keys remain intact, and safely marks
+  reinstalled peers that lost pairing keys as `UNVERIFIED` for re-pairing
+  without downgrading transport security; enforces real pairing credentials and
+  `enableEncryptSync` across all protected LAN data-plane routes (pull, paste,
+  push, icon, and WebSocket, while preserving documented legacy v3 control
+  compatibility); adds a unified 64 MiB clipboard read cap and pre-decode
+  pixel-bomb guards in macOS ImageIO and Windows WIC; and hardens backup
+  export/import against symlinks, ZIP bombs, and unbounded lines
   (#5475 #5478 #5479 #5481 #5483).
 
 - ⚡ **Atomic v2 config, concurrent SQLite reads & platform clipboard reliability**
@@ -52,9 +55,9 @@ All notable changes to this project will be documented in this file.
 - :bug: Harden backup export/import against symlinks, ZIP bombs, and unbounded `paste.data` lines (#5483)
 - :bug: Bound macOS, Windows, and Linux clipboard reads (64 MiB cap) and guard macOS ImageIO and Windows WIC against pixel bombs (#5481)
 - :bug: Track Linux Wayland clipboard echoes in a bounded FIFO queue and guard inline read-back against selection races (#5480)
-- :bug: Enforce real pairing credentials on all protected LAN sync/pull routes and align `#5355` encrypted client retry (#5479)
-- :bug: Enforce `enableEncryptSync` across all paired sync and pull routes with bounded rejection draining and HTTP/WebSocket retry alignment (#5478)
-- :bug: Recover Protocol v4 peers from TLS SPKI pin mismatch via authenticated 2-Step TLS Bootstrap with anti-downgrade hardening (#5475)
+- :bug: Enforce real pairing credentials on protected LAN data-plane routes (pull, paste, push, icon, WebSocket) and align `#5355` encrypted client retry (#5479)
+- :bug: Enforce `enableEncryptSync` across protected LAN data-plane sync/pull routes (preserving legacy v3 control compatibility) with bounded rejection draining and HTTP/WebSocket retry alignment (#5478)
+- :bug: Recover Protocol v4 peers from TLS SPKI pin mismatch via authenticated 2-Step TLS Bootstrap when pairing keys are intact, or mark key-wiped reinstalls `UNVERIFIED` for re-pairing without anti-downgrade regressions (#5475)
 - :bug: Optically center Settings section info icon next to CJK and Latin titles on macOS (#5467)
 - :bug: Short-circuit Windows clipboard image reads (`PNG` → native `DIB`/`DIBV5` → `TIFF`) and open clipboard with a dedicated reader `HWND` (#5461)
 - :bug: Match Microsoft Store listing locales dynamically in `publish-msstore.sh` (#5450)
