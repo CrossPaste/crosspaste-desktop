@@ -152,7 +152,6 @@ internal sealed partial class CrossMouseTopNoticeOverlay : Grid
             CornerRadius = new CornerRadius(8),
             Background = ThemeBrushHelper.BrushFromArgb(_palette.IconColors.Purple.BgColor),
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 1, 0, 0),
             Child = new CrossPasteIconView
             {
                 Icon = CrossPasteIcon.Extension,
@@ -251,7 +250,7 @@ internal sealed partial class CrossMouseTopNoticeOverlay : Grid
         {
             MinWidth = MainWindowMetrics.NotificationMinWidth,
             MaxWidth = 396.0,
-            Padding = new Thickness(14, 10, 14, 10),
+            Padding = new Thickness(14),
             CornerRadius = new CornerRadius(12),
             Background = ThemeBrushHelper.BrushFromArgb(_palette.Ui.SectionCardBackground),
             BorderBrush = isOwned

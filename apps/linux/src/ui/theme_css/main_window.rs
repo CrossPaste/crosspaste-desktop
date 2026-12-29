@@ -1626,7 +1626,7 @@ button.cp-account-action-row:disabled {{
  * ============================================================================ */
 
 .cp-crossmouse-notice {{
-    padding: 10px 14px;
+    padding: 14px;
     border-radius: 12px;
     background-color: {card_bg};
     border: 1px solid {outline_variant};

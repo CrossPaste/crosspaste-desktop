@@ -135,7 +135,6 @@ public struct CrossMouseTopNoticeOverlay: View {
                     iconColor: theme.iconColors.purple,
                     isSmall: true
                 )
-                .padding(.top, 1)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(localeStore.t(titleKey))
@@ -174,8 +173,7 @@ public struct CrossMouseTopNoticeOverlay: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(14)
         .background(theme.sectionCardBackground)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
