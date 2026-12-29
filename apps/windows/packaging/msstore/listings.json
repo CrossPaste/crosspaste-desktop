@@ -1,0 +1,232 @@
+{
+  "en": {
+    "Title": "CrossPaste",
+    "Description": "CrossPaste is a universal, local-first clipboard manager and sync tool that lets you copy anything on one device and paste it seamlessly on another — across Windows (x64 & ARM64), macOS, Linux, iOS, and Android.\n\nBuilt on a shared native Rust core with a native WinUI 3 interface, CrossPaste delivers sub-second startup, low memory usage, virtualized history strips, and native keyboard, IME, and drag-and-drop support.\n\nKey capabilities:\n• Real-time LAN clipboard sync across Windows, macOS, Linux, iOS, and Android\n• Rich clipboard types: text, colors, URLs, HTML, RTF, images, and files\n• End-to-end encrypted local sync with Protocol v4 (TLS 1.3 / mTLS), SPKI certificate pinning, and PAKE pairing — serverless and private by design\n• Local offline OCR text extraction from screenshots and images (zero cloud uploads)\n• Built-in Streamable HTTP / SSE MCP server for AI assistants, custom plugin system, and native crosspaste CLI\n• Smart storage management with live stats, auto-cleanup, safe directory migration, and history import/export\n\nOpen-Source Core & Optional CrossMouse Plugin Disclosure:\nCrossPaste Desktop itself is free and open-source software licensed under GNU AGPL-3.0. Official Microsoft Store builds also bundle an optional, separately licensed official companion plugin — CrossMouse (LAN mouse and keyboard sharing across paired macOS, Windows, and Linux desktops). CrossMouse is disabled by default (it does not run or access the network until you explicitly enable it under Extension → Plugins). Once enabled, CrossMouse includes a no-registration 7-day free trial and can optionally be unlocked with a one-time perpetual purchase on our website (https://crosspaste.com) using a third-party commerce engine. Core CrossPaste clipboard sync remains completely free without ever enabling CrossMouse.",
+    "Features": [
+      "Real-time serverless LAN clipboard sync across Windows, macOS, Linux, iOS, and Android",
+      "Native Rust core + WinUI 3 shell (x64 & ARM64) with fast startup and low memory usage",
+      "Rich format support: text, colors, URLs, HTML, RTF, high-DPI images, and files",
+      "End-to-end encrypted Protocol v4 (TLS 1.3 / mTLS) with SPKI pinning and PAKE pairing",
+      "Offline local OCR, built-in MCP server for AI assistants, and native crosspaste CLI",
+      "Free & open-source core (AGPL-3.0); optional built-in CrossMouse plugin (off by default, 7-day trial, optional web buyout)"
+    ],
+    "Keywords": [
+      "clipboard",
+      "clipboard manager",
+      "clipboard sync",
+      "universal clipboard",
+      "cross-platform",
+      "LAN sync",
+      "mouse keyboard sharing"
+    ],
+    "CopyrightAndTrademarkInfo": "© CrossPaste",
+    "DevStudio": "CrossPaste"
+  },
+  "zh": {
+    "Title": "CrossPaste",
+    "Description": "CrossPaste 是一款面向多设备的本地优先跨平台剪贴板同步与管理工具：在一台设备上复制，即可无缝粘贴到另一台设备，全面覆盖 Windows（x64 与 ARM64）、macOS、Linux、iOS 与 Android。\n\n基于共享原生 Rust 核心与原生 WinUI 3 界面构建，CrossPaste 拥有亚秒级冷启动、极低内存占用、虚拟化历史卡片流以及原生键盘导航、输入法（IME）与拖拽体验。\n\n核心特性：\n• 实时局域网跨设备剪贴板同步，覆盖 Windows、macOS、Linux、iOS 与 Android\n• 支持丰富数据类型：文本、颜色、网址、HTML、RTF、高清图片与文件\n• 局域网直连、无服务器架构：采用 Protocol v4（TLS 1.3 / mTLS）双向认证、SPKI 证书固定与 PAKE 安全配对，隐私完全由你掌控\n• 内置本地离线 OCR 文字识别，截图与图片识别无需上传云端\n• 内置 Streamable HTTP / SSE MCP 服务（供 AI 助手调用）、开放插件系统与原生 crosspaste CLI\n• 智能存储管理：实时空间统计、自动清理、安全目录迁移与历史记录导入/导出\n\n开源本体与内置可选商业插件 CrossMouse 说明：\nCrossPaste 本体完全免费开源（遵循 GNU AGPL-3.0 协议）。官方 Microsoft Store 发行版同时随包内置可选官方商业插件 CrossMouse（用于在已配对的 macOS、Windows、Linux 电脑之间通过局域网共享一套鼠标与键盘）。CrossMouse 默认关闭，在你在「扩展 → 插件」中显式启用前不会启动进程，也不会产生任何网络访问。启用后可立即享有免注册、免绑卡的 7 天免费试用，并可按需通过官网（https://crosspaste.com）经由第三方商业支付渠道一次性买断解锁（非订阅）。即使永不启用 CrossMouse，CrossPaste 全部核心剪贴板同步功能依然永久免费。",
+    "Features": [
+      "实时局域网跨设备剪贴板同步，覆盖 Windows、macOS、Linux、iOS 与 Android",
+      "原生 Rust 核心 + WinUI 3 界面（x64 与 ARM64），启动迅速、内存占用低",
+      "支持文本、颜色、网址、HTML、RTF、高清图片与文件等丰富剪贴板格式",
+      "Protocol v4（TLS 1.3 / mTLS）端到端加密与 PAKE 配对，局域网直连无服务器",
+      "本地离线 OCR 文字识别、内置 AI 助手 MCP 服务与原生 crosspaste CLI",
+      "本体免费开源（AGPL-3.0）；内置可选 CrossMouse 键鼠共享插件（默认关闭，免注册 7 天试用，可官网买断）"
+    ],
+    "Keywords": [
+      "剪贴板",
+      "剪贴板同步",
+      "剪贴板管理",
+      "跨设备复制粘贴",
+      "局域网同步",
+      "多设备协同",
+      "键鼠共享"
+    ],
+    "CopyrightAndTrademarkInfo": "© CrossPaste",
+    "DevStudio": "CrossPaste"
+  },
+  "zh-hant": {
+    "Title": "CrossPaste",
+    "Description": "CrossPaste 是一款本地優先的跨平台剪貼簿同步與管理工具：在一台裝置上複製，即可無縫貼上至另一台裝置，完整支援 Windows（x64 與 ARM64）、macOS、Linux、iOS 與 Android。\n\n採用共享原生 Rust 核心與原生 WinUI 3 介面打造，提供亞秒級冷啟動、低記憶體占用、虛擬化歷史卡片列，以及原生鍵盤、輸入法（IME）與拖放操作體驗。\n\n核心功能：\n• 即時區域網路跨裝置剪貼簿同步，支援 Windows、macOS、Linux、iOS 與 Android\n• 支援多種資料類型：文字、色碼、網址、HTML、RTF、高畫質圖片與檔案\n• 區域網路直連、無伺服器架構：採用 Protocol v4（TLS 1.3 / mTLS）雙向認證、SPKI 憑證固定與 PAKE 配對，完整守護隱私\n• 內建本機離線 OCR 文字辨識，截圖與圖片不需上傳雲端\n• 內建 Streamable HTTP / SSE MCP 伺服器（供 AI 助理存取）、外掛系統與原生 crosspaste CLI\n• 智慧儲存管理：即時容量統計、自動清理、安全目錄遷移與歷史匯入／匯出\n\n開源本體與內建可選商業外掛 CrossMouse 說明：\nCrossPaste 本體完全免費且開源（GNU AGPL-3.0）。官方 Microsoft Store 發行版亦隨包內建可選官方商業外掛 CrossMouse（於已配對的 macOS、Windows、Linux 電腦間透過區域網路共用一套鍵盤與滑鼠）。CrossMouse 預設關閉，在您於「擴充功能 → 外掛」中明確啟用前不會啟動背景進程，亦不會進行任何網路連線。啟用後可立即享有免註冊 7 天免費試用，並可依需求透過官方網站（https://crosspaste.com）經由第三方商業結帳系統一次性買斷解鎖（非訂閱）。不啟用 CrossMouse 時，CrossPaste 核心剪貼簿功能完全免費使用。",
+    "Features": [
+      "即時區域網路跨裝置剪貼簿同步，支援 Windows、macOS、Linux、iOS 與 Android",
+      "原生 Rust 核心 + WinUI 3 介面（x64 與 ARM64），啟動迅速、記憶體占用低",
+      "完整支援文字、色碼、網址、HTML、RTF、高畫質圖片與檔案格式",
+      "Protocol v4（TLS 1.3 / mTLS）端到端加密與 PAKE 配對，無伺服器純區網直連",
+      "本機離線 OCR 文字辨識、內建 AI 助理 MCP 服務與原生 crosspaste CLI",
+      "本體免費開源（AGPL-3.0）；內建可選 CrossMouse 鍵鼠共享外掛（預設關閉，免註冊 7 天試用，官網一次性買斷）"
+    ],
+    "Keywords": [
+      "剪貼簿",
+      "剪貼簿同步",
+      "剪貼簿管理",
+      "跨裝置複製貼上",
+      "區域網路同步",
+      "多裝置協同",
+      "鍵鼠共享"
+    ],
+    "CopyrightAndTrademarkInfo": "© CrossPaste",
+    "DevStudio": "CrossPaste"
+  },
+  "de": {
+    "Title": "CrossPaste",
+    "Description": "CrossPaste ist eine plattformübergreifende, lokal arbeitende Zwischenablage-Verwaltung und -Synchronisation: Auf einem Gerät kopieren und nahtlos auf einem anderen einfügen – unter Windows (x64 & ARM64), macOS, Linux, iOS und Android.\n\nAuf einem gemeinsamen Rust-Kern mit nativer WinUI-3-Oberfläche aufgebaut, bietet CrossPaste blitzschnellen Start, geringen Speicherverbrauch, virtualisierte Verlaufslisten sowie native Tastatur-, IME- und Drag-and-Drop-Bedienung.\n\nFunktionen:\n• Echtzeit-Synchronisation der Zwischenablage im lokalen Netzwerk für Windows, macOS, Linux, iOS und Android\n• Unterstützung für Text, Farben, URLs, HTML, RTF, Bilder und Dateien\n• Ende-zu-Ende-verschlüsselte LAN-Synchronisation per Protocol v4 (TLS 1.3 / mTLS), SPKI-Pinning und PAKE-Kopplung – ganz ohne Cloud-Server\n• Lokale Offline-OCR zur Texterkennung aus Bildern und Screenshots\n• Integrierter MCP-Server (Streamable HTTP / SSE) für KI-Assistenten, Plugin-System und native crosspaste-CLI\n• Intelligente Speicherverwaltung mit Live-Statistik, automatischer Bereinigung, sicherer Migration und Import/Export\n\nHinweis zu Open-Source-Kern & optionalem Plugin CrossMouse:\nCrossPaste Desktop selbst ist kostenlose Open-Source-Software unter der GNU AGPL-3.0. Offizielle Microsoft-Store-Pakete enthalten zusätzlich das optionale, separat lizenzierte offizielle Begleit-Plugin CrossMouse (Maus- und Tastaturfreigabe im LAN zwischen gekoppelten macOS-, Windows- und Linux-Desktops). CrossMouse ist standardmäßig deaktiviert und startet weder Prozesse noch Netzwerkverbindungen, bevor Sie es unter Erweiterung → Plugins ausdrücklich aktivieren. Nach der Aktivierung bietet CrossMouse eine 7-tägige kostenlose Testphase ohne Registrierung und kann optional über unsere Website (https://crosspaste.com) per einmaligem Kauf über ein Drittanbieter-Bezahlsystem freigeschaltet werden.",
+    "Features": [
+      "Echtzeit-LAN-Synchronisation der Zwischenablage für Windows, macOS, Linux, iOS und Android",
+      "Nativer Rust-Kern + WinUI-3-Oberfläche (x64 & ARM64) mit schnellem Start und wenig RAM",
+      "Volle Unterstützung für Text, Farben, URLs, HTML, RTF, Bilder und Dateien",
+      "Ende-zu-Ende-Verschlüsselung mit Protocol v4 (TLS 1.3 / mTLS), SPKI-Pinning und PAKE-Kopplung",
+      "Lokale Offline-OCR, integrierter MCP-Server für KI-Assistenten und native crosspaste-CLI",
+      "Kostenloser Open-Source-Kern (AGPL-3.0); optionales CrossMouse-Plugin (standardmäßig aus, 7 Tage Test, optionaler Einmalkauf)"
+    ],
+    "Keywords": [
+      "Zwischenablage",
+      "Clipboard Manager",
+      "Synchronisation",
+      "LAN Sync",
+      "Plattformübergreifend",
+      "OCR",
+      "Maus Tastatur teilen"
+    ],
+    "CopyrightAndTrademarkInfo": "© CrossPaste",
+    "DevStudio": "CrossPaste"
+  },
+  "es": {
+    "Title": "CrossPaste",
+    "Description": "CrossPaste es un gestor y sincronizador de portapapeles universal y local: copia en un dispositivo y pega al instante en otro entre Windows (x64 y ARM64), macOS, Linux, iOS y Android.\n\nConstruido sobre un núcleo nativo en Rust con interfaz nativa WinUI 3, ofrece inicio ultrarrápido, bajo consumo de memoria, listas virtualizadas y soporte nativo de teclado, IME y arrastrar y soltar.\n\nFunciones principales:\n• Sincronización de portapapeles en red local en tiempo real entre Windows, macOS, Linux, iOS y Android\n• Compatibilidad con texto, colores, URL, HTML, RTF, imágenes y archivos\n• Cifrado de extremo a extremo sin servidor mediante Protocol v4 (TLS 1.3 / mTLS), fijación SPKI y emparejamiento PAKE\n• OCR local sin conexión para extraer texto de capturas e imágenes sin subir nada a la nube\n• Servidor MCP integrado (Streamable HTTP / SSE) para asistentes de IA, sistema de complementos y CLI nativa crosspaste\n• Gestión inteligente del almacenamiento con estadísticas, limpieza automática, migración segura e importación/exportación\n\nAviso sobre el núcleo de código abierto y el complemento opcional CrossMouse:\nCrossPaste Desktop es software libre y gratuito bajo licencia GNU AGPL-3.0. Los paquetes oficiales de Microsoft Store incluyen además el complemento oficial opcional CrossMouse bajo licencia comercial independiente (compartición de ratón y teclado en red local entre equipos macOS, Windows y Linux emparejados). CrossMouse viene desactivado de forma predeterminada y no ejecuta ningún proceso ni accede a la red hasta que lo actives expresamente en Extensión → Complementos. Al activarlo, ofrece una prueba gratuita de 7 días sin registro y puede desbloquearse de forma opcional mediante un pago único en nuestro sitio web (https://crosspaste.com) a través de un motor de comercio de terceros.",
+    "Features": [
+      "Sincronización de portapapeles en red local sin servidor entre Windows, macOS, Linux, iOS y Android",
+      "Núcleo nativo en Rust + interfaz WinUI 3 (x64 y ARM64) con arranque rápido y bajo uso de RAM",
+      "Compatible con texto, colores, URL, HTML, RTF, imágenes de alta resolución y archivos",
+      "Cifrado extremo a extremo con Protocol v4 (TLS 1.3 / mTLS), fijación SPKI y emparejamiento PAKE",
+      "OCR local sin conexión, servidor MCP para asistentes de IA y CLI nativa crosspaste",
+      "Núcleo gratuito AGPL-3.0; complemento opcional CrossMouse incluido (desactivado por defecto, prueba de 7 días, pago único web)"
+    ],
+    "Keywords": [
+      "portapapeles",
+      "gestor portapapeles",
+      "sincronizar portapapeles",
+      "multiplataforma",
+      "red local",
+      "OCR",
+      "compartir ratón teclado"
+    ],
+    "CopyrightAndTrademarkInfo": "© CrossPaste",
+    "DevStudio": "CrossPaste"
+  },
+  "fa": {
+    "Title": "CrossPaste",
+    "Description": "CrossPaste یک ابزار مدیریت و همگام‌سازی کلیپ‌بورد محلی و چندپلتفرمی است که به شما امکان می‌دهد محتوا را روی یک دستگاه کپی کرده و به‌صورت یکپارچه روی دستگاه دیگر بچسبانید؛ در Windows (x64 و ARM64)، macOS، Linux، iOS و Android.\n\nاین برنامه با هسته مشترک بومی Rust و رابط کاربری بومی WinUI 3 ساخته شده است و راه‌اندازی سریع، مصرف حافظه کم، فهرست مجازی‌سازی‌شده و پشتیبانی بومی از صفحه‌کلید، IME و کشیدن و رها کردن را ارائه می‌دهد.\n\nویژگی‌های کلیدی:\n• همگام‌سازی آنی کلیپ‌بورد در شبکه محلی میان Windows، macOS، Linux، iOS و Android\n• پشتیبانی از انواع داده: متن، رنگ، نشانی وب، HTML، RTF، تصویر و فایل\n• همگام‌سازی رمزنگاری‌شده سرتاسری بدون سرور با Protocol v4 (TLS 1.3 / mTLS)، تثبیت SPKI و جفت‌سازی PAKE\n• تشخیص متن آفلاین (OCR) روی تصاویر و اسکرین‌شات‌ها بدون ارسال به فضای ابری\n• سرور داخلی MCP (Streamable HTTP / SSE) برای دستیارهای هوش مصنوعی، سامانه افزونه و ابزار CLI بومی crosspaste\n• مدیریت هوشمند فضای ذخیره‌سازی با آمار زنده، پاک‌سازی خودکار، انتقال ایمن و درون‌ریزی/برون‌بری\n\nشفاف‌سازی هسته متن‌باز و افزونه اختیاری CrossMouse:\nهسته اصلی CrossPaste Desktop به‌صورت کامل رایگان و متن‌باز تحت مجوز GNU AGPL-3.0 است. بسته‌های رسمی Microsoft Store همچنین افزونه تجاری رسمی و اختیاری CrossMouse (اشتراک‌گذاری ماوس و صفحه‌کلید در شبکه محلی بین رایانه‌های جفت‌شده macOS، Windows و Linux) را با مجوز مستقل همراه دارند. افزونه CrossMouse به‌طور پیش‌فرض غیرفعال است و تا زمانی که آن را در بخش «افزونه ← افزونه‌ها» به‌صورت دستی فعال نکنید، اجرا نمی‌شود و هیچ دسترسی به شبکه نخواهد داشت. پس از فعال‌سازی، ۷ روز آزمایش رایگان بدون نیاز به ثبت‌نام ارائه می‌دهد و در صورت تمایل می‌توانید از طریق وب‌سایت رسمی (https://crosspaste.com) و درگاه پرداخت شخص ثالث با خرید یک‌باره آن را فعال کنید.",
+    "Features": [
+      "همگام‌سازی آنی کلیپ‌بورد در شبکه محلی بدون سرور میان Windows، macOS، Linux، iOS و Android",
+      "هسته بومی Rust و رابط WinUI 3 (x64 و ARM64) با راه‌اندازی سریع و مصرف حافظه پایین",
+      "پشتیبانی از متن، رنگ، نشانی وب، HTML، RTF، تصاویر باکیفیت و فایل‌ها",
+      "رمزنگاری سرتاسری Protocol v4 (TLS 1.3 / mTLS) با تثبیت SPKI و جفت‌سازی PAKE",
+      "تشخیص متن محلی آفلاین (OCR)، سرور داخلی MCP و ابزار خط فرمان بومی crosspaste",
+      "هسته رایگان و متن‌باز (AGPL-3.0)؛ افزونه اختیاری CrossMouse (پیش‌فرض خاموش، ۷ روز آزمایش رایگان، خرید یک‌باره در وب‌سایت)"
+    ],
+    "Keywords": [
+      "clipboard",
+      "کلیپ‌بورد",
+      "همگام‌سازی",
+      "کپی و پیست",
+      "شبکه محلی",
+      "OCR",
+      "اشتراک ماوس"
+    ],
+    "CopyrightAndTrademarkInfo": "© CrossPaste",
+    "DevStudio": "CrossPaste"
+  },
+  "fr": {
+    "Title": "CrossPaste",
+    "Description": "CrossPaste est un gestionnaire et outil de synchronisation de presse-papiers universel et local : copiez sur un appareil et collez instantanément sur un autre entre Windows (x64 & ARM64), macOS, Linux, iOS et Android.\n\nConçu autour d'un noyau natif Rust et d'une interface native WinUI 3, CrossPaste offre un démarrage ultra-rapide, une faible empreinte mémoire, un historique virtualisé ainsi qu'une gestion native du clavier, de l'IME et du glisser-déposer.\n\nFonctionnalités clés :\n• Synchronisation du presse-papiers en temps réel sur réseau local entre Windows, macOS, Linux, iOS et Android\n• Prise en charge riche : texte, couleurs, URL, HTML, RTF, images haute définition et fichiers\n• Chiffrement de bout en bout sans serveur via Protocol v4 (TLS 1.3 / mTLS), épinglage SPKI et appairage PAKE\n• OCR hors ligne local pour extraire du texte d'images et de captures sans envoi dans le cloud\n• Serveur MCP intégré (Streamable HTTP / SSE) pour assistants IA, système de plugins et CLI native crosspaste\n• Gestion intelligente du stockage : statistiques en direct, nettoyage automatique, migration sûre et import/export\n\nTransparence sur le cœur open source et le module optionnel CrossMouse :\nCrossPaste Desktop est un logiciel libre et gratuit sous licence GNU AGPL-3.0. Les paquets officiels du Microsoft Store incluent également un module compagnon officiel optionnel sous licence commerciale distincte — CrossMouse (partage de souris et clavier en réseau local entre ordinateurs macOS, Windows et Linux appairés). CrossMouse est désactivé par défaut : aucun processus ni accès réseau n'est lancé tant que vous ne l'activez pas explicitement dans Extension → Plugins. Une fois activé, il inclut un essai gratuit de 7 jours sans inscription et peut être débloqué en option par achat unique sur notre site web (https://crosspaste.com) via un moteur de paiement tiers.",
+    "Features": [
+      "Synchronisation du presse-papiers en réseau local sans serveur sur Windows, macOS, Linux, iOS et Android",
+      "Noyau natif Rust + interface WinUI 3 (x64 & ARM64), démarrage rapide et faible mémoire",
+      "Prise en charge du texte, des couleurs, URL, HTML, RTF, images haute définition et fichiers",
+      "Chiffrement de bout en bout Protocol v4 (TLS 1.3 / mTLS), épinglage SPKI et appairage PAKE",
+      "OCR local hors ligne, serveur MCP intégré pour assistants IA et CLI native crosspaste",
+      "Cœur gratuit open source (AGPL-3.0) ; module CrossMouse optionnel intégré (désactivé par défaut, essai 7 j, achat unique web)"
+    ],
+    "Keywords": [
+      "presse-papiers",
+      "clipboard",
+      "synchronisation",
+      "multiplateforme",
+      "réseau local",
+      "OCR",
+      "partage souris clavier"
+    ],
+    "CopyrightAndTrademarkInfo": "© CrossPaste",
+    "DevStudio": "CrossPaste"
+  },
+  "ja": {
+    "Title": "CrossPaste",
+    "Description": "CrossPaste は、ローカル優先のマルチデバイス対応クリップボード管理・同期ツールです。あるデバイスでコピーした内容を、Windows（x64 / ARM64）、macOS、Linux、iOS、Android 間でシームレスに貼り付けられます。\n\n共通のネイティブ Rust コアとネイティブ WinUI 3 UI により、高速起動・低メモリ消費・仮想化履歴カード、さらに自然なキーボード操作・IME・ドラッグ＆ドロップを実現します。\n\n主な機能：\n• Windows・macOS・Linux・iOS・Android 間のリアルタイム LAN クリップボード同期\n• テキスト、カラーコード、URL、HTML、RTF、高解像度画像、ファイルに対応\n• サーバーレス設計のエンドツーエンド暗号化：Protocol v4（TLS 1.3 / mTLS）、SPKI ピニング、PAKE ペアリング\n• クラウド送信不要のローカルオフライン OCR（画像・スクリーンショットから文字抽出）\n• AI アシスタント向け Streamable HTTP / SSE 対応 MCP サーバー、プラグイン拡張、ネイティブ crosspaste CLI を内蔵\n• リアルタイム容量統計、自動クリーンアップ、安全な保存先移行、履歴インポート／エクスポート\n\nオープンソース本体と内蔵オプションプラグイン「CrossMouse」について：\nCrossPaste Desktop 本体は GNU AGPL-3.0 ライセンスの完全無料オープンソースソフトウェアです。Microsoft Store 向け公式ビルドには、別ライセンスの公式オプション商用プラグイン「CrossMouse」（LAN 内でペアリング済みの macOS・Windows・Linux PC 間で 1 組のマウスとキーボードを共有）も同梱されています。CrossMouse はデフォルトでオフになっており、「拡張機能 → プラグイン」から明示的に有効化するまでプロセスは起動せず、ネットワーク通信も一切行いません。有効化後はアカウント登録不要の 7 日間無料トライアルが利用でき、必要に応じて公式サイト（https://crosspaste.com）の外部決済エンジンから買い切り購入でロック解除できます（サブスクリプション不要）。",
+    "Features": [
+      "Windows・macOS・Linux・iOS・Android 間のサーバーレス LAN クリップボード即時同期",
+      "ネイティブ Rust コア + WinUI 3 UI（x64 / ARM64）で高速起動・低メモリ動作",
+      "テキスト・カラー・URL・HTML・RTF・高解像度画像・ファイルに幅広く対応",
+      "Protocol v4（TLS 1.3 / mTLS）・SPKI ピニング・PAKE によるエンドツーエンド暗号化",
+      "完全オフライン OCR、AI 向け内蔵 MCP サーバー、ネイティブ crosspaste CLI",
+      "本体は無料オープンソース（AGPL-3.0）；オプションの CrossMouse を内蔵（既定オフ・登録不要 7 日試用・公式買い切り）"
+    ],
+    "Keywords": [
+      "クリップボード",
+      "クリップボード同期",
+      "クリップボード管理",
+      "LAN 同期",
+      "クロスプラットフォーム",
+      "OCR",
+      "マウスキーボード共有"
+    ],
+    "CopyrightAndTrademarkInfo": "© CrossPaste",
+    "DevStudio": "CrossPaste"
+  },
+  "ko": {
+    "Title": "CrossPaste",
+    "Description": "CrossPaste는 로컬 우선 방식의 크로스 플랫폼 클립보드 관리 및 동기화 도구입니다. 한 기기에서 복사하면 Windows(x64 및 ARM64), macOS, Linux, iOS, Android 간에 즉시 붙여넣을 수 있습니다.\n\n공유 네이티브 Rust 코어와 네이티브 WinUI 3 인터페이스로 구축되어 빠른 시작 속도, 낮은 메모리 사용량, 가상화된 기록 목록, 자연스러운 키보드·IME·드래그 앤 드롭을 제공합니다.\n\n주요 기능:\n• Windows, macOS, Linux, iOS, Android 간 실시간 LAN 클립보드 동기화\n• 텍스트, 색상, URL, HTML, RTF, 고해상도 이미지, 파일 등 다양한 형식 지원\n• 서버 없는 종단간 암호화 동기화: Protocol v4(TLS 1.3 / mTLS), SPKI 핀닝, PAKE 페어링\n• 클라우드 업로드 없는 로컬 오프라인 OCR 이미지 텍스트 추출\n• AI 어시스턴트용 내장 MCP 서버(Streamable HTTP / SSE), 플러그인 시스템, 네이티브 crosspaste CLI\n• 실시간 저장소 통계, 자동 정리, 안전한 저장소 이전 및 기록 가져오기/내보내기\n\n오픈소스 본체 및 선택형 공식 플러그인 CrossMouse 안내:\nCrossPaste Desktop 본체는 GNU AGPL-3.0 라이선스의 완전 무료 오픈소스 소프트웨어입니다. 공식 Microsoft Store 배포판에는 별도 상용 라이선스가 적용되는 선택형 공식 플러그인 CrossMouse(LAN에서 페어링된 macOS, Windows, Linux 데스크톱 간 마우스·키보드 공유)가 함께 포함되어 있습니다. CrossMouse는 기본적으로 꺼져 있으며, 사용자가「확장 기능 → 플러그인」에서 직접 활성화하기 전까지 프로세스를 실행하거나 네트워크에 연결하지 않습니다. 활성화 시 회원가입 없는 7일 무료 체험을 바로 시작할 수 있으며, 원하는 경우 공식 웹사이트(https://crosspaste.com)의 외부 결제 엔진을 통해 일회성 영구 구매로 잠금 해제할 수 있습니다.",
+    "Features": [
+      "Windows, macOS, Linux, iOS, Android 간 서버 없는 실시간 LAN 클립보드 동기화",
+      "네이티브 Rust 코어 + WinUI 3 UI(x64 및 ARM64), 빠른 실행과 낮은 메모리 사용량",
+      "텍스트, 색상, URL, HTML, RTF, 고해상도 이미지 및 파일 형식 지원",
+      "Protocol v4(TLS 1.3 / mTLS), SPKI 핀닝 및 PAKE 페어링 기반 종단간 암호화",
+      "오프라인 로컬 OCR, AI용 내장 MCP 서버 및 네이티브 crosspaste CLI",
+      "무료 오픈소스 본체(AGPL-3.0); 선택형 CrossMouse 플러그인 내장(기본 꺼짐, 무가입 7일 체험, 웹사이트 일회성 구매)"
+    ],
+    "Keywords": [
+      "클립보드",
+      "클립보드 동기화",
+      "클립보드 관리",
+      "LAN 동기화",
+      "크로스 플랫폼",
+      "OCR",
+      "마우스 키보드 공유"
+    ],
+    "CopyrightAndTrademarkInfo": "© CrossPaste",
+    "DevStudio": "CrossPaste"
+  },
+  "pt-br": {
+    "Title": "CrossPaste",
+    "Description": "O CrossPaste é um gerenciador e sincronizador de área de transferência universal e local: copie em um dispositivo e cole instantaneamente em outro entre Windows (x64 e ARM64), macOS, Linux, iOS e Android.\n\nConstruído sobre um núcleo nativo em Rust com interface nativa WinUI 3, oferece abertura ultrarrápida, baixo consumo de memória, histórico virtualizado e suporte nativo a teclado, IME e arrastar e soltar.\n\nPrincipais recursos:\n• Sincronização de área de transferência em tempo real na rede local entre Windows, macOS, Linux, iOS e Android\n• Suporte a tipos ricos: texto, cores, URLs, HTML, RTF, imagens de alta resolução e arquivos\n• Criptografia de ponta a ponta sem servidor com Protocol v4 (TLS 1.3 / mTLS), fixação SPKI e pareamento PAKE\n• OCR local offline para extrair texto de imagens e capturas sem enviar dados para a nuvem\n• Servidor MCP integrado (Streamable HTTP / SSE) para assistentes de IA, sistema de plugins e CLI nativa crosspaste\n• Gestão inteligente de armazenamento com estatísticas ao vivo, limpeza automática, migração segura e importação/exportação\n\nTransparência sobre o núcleo open source e o plugin opcional CrossMouse:\nO CrossPaste Desktop é software livre e gratuito sob a licença GNU AGPL-3.0. Os pacotes oficiais da Microsoft Store também incluem o plugin oficial opcional CrossMouse, distribuído sob licença comercial independente (compartilhamento de mouse e teclado pela rede local entre desktops macOS, Windows e Linux pareados). O CrossMouse vem desativado por padrão e não executa processos nem acessa a rede até que você o ative explicitamente em Extensão → Plugins. Ao ativá-lo, você conta com 7 dias de teste gratuito sem cadastro e pode optar por desbloqueá-lo com compra única definitiva em nosso site oficial (https://crosspaste.com) via mecanismo de pagamento de terceiros.",
+    "Features": [
+      "Sincronização da área de transferência em rede local sem servidor para Windows, macOS, Linux, iOS e Android",
+      "Núcleo nativo em Rust + interface WinUI 3 (x64 e ARM64) com início rápido e baixo uso de RAM",
+      "Suporte completo a texto, cores, URLs, HTML, RTF, imagens em alta definição e arquivos",
+      "Criptografia de ponta a ponta Protocol v4 (TLS 1.3 / mTLS), fixação SPKI e pareamento PAKE",
+      "OCR local offline, servidor MCP integrado para assistentes de IA e CLI nativa crosspaste",
+      "Núcleo gratuito AGPL-3.0; plugin opcional CrossMouse incluso (desativado por padrão, teste de 7 dias, compra única no site)"
+    ],
+    "Keywords": [
+      "área de transferência",
+      "clipboard",
+      "sincronizar clipboard",
+      "multiplataforma",
+      "rede local",
+      "OCR",
+      "compartilhar mouse teclado"
+    ],
+    "CopyrightAndTrademarkInfo": "© CrossPaste",
+    "DevStudio": "CrossPaste"
+  }
+}
