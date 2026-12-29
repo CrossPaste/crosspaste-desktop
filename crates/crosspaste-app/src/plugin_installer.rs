@@ -696,7 +696,7 @@ impl OfficialPluginManager {
 
         let mut cancel_rx = self.shutdown_tx.subscribe();
         let fetched = self
-            .fetch_catalog_records(&mut cancel_rx, &deferred_ids)
+            .fetch_catalog_records(&mut cancel_rx, &deferred_ids, None)
             .await;
 
         match fetched {
@@ -855,14 +855,14 @@ impl OfficialPluginManager {
         self.ensure_stale_cleanup().await;
         let plugins_dir = self.repository.plugins_directory();
 
-        // Always fetch fresh manifest metadata before downloading so installs/updates never use
-        // stale URLs or stale checksums.
+        // Fetch fresh manifest metadata strictly for `plugin_id` so installing one plugin never
+        // fetches unrelated (or disabled app-bundled) sub-manifests and cannot be aborted by
+        // unrelated catalog entries.
         let (records, _) = self
-            .fetch_catalog_records(cancel_rx, &HashSet::new())
+            .fetch_catalog_records(cancel_rx, &HashSet::new(), Some(plugin_id))
             .await?;
         let mut target_record = None;
         self.mutate_state(|s| {
-            s.last_checked_ms = Some(now_epoch_millis());
             s.last_check_error = None;
             for record in records {
                 if record.plugin_id == plugin_id {
@@ -1026,6 +1026,7 @@ impl OfficialPluginManager {
         &self,
         cancel_rx: &mut watch::Receiver<bool>,
         skip_plugin_ids: &HashSet<String>,
+        target_plugin_id: Option<&str>,
     ) -> Result<(Vec<OfficialPluginCatalogRecord>, HashSet<String>), PluginInstallError> {
         let raw_bytes = self
             .transport
@@ -1042,6 +1043,11 @@ impl OfficialPluginManager {
         match parsed {
             ParsedCatalogDocument::SingleManifest(manifest) => {
                 let manifest = *manifest;
+                if let Some(target) = target_plugin_id
+                    && manifest.plugin_id != target
+                {
+                    return Ok((Vec::new(), skipped_ids));
+                }
                 if skip_plugin_ids.contains(&manifest.plugin_id) {
                     skipped_ids.insert(manifest.plugin_id);
                     return Ok((Vec::new(), skipped_ids));
@@ -1061,6 +1067,11 @@ impl OfficialPluginManager {
             ParsedCatalogDocument::CatalogIndex(index) => {
                 let mut records = Vec::with_capacity(index.plugins.len());
                 for entry in index.plugins {
+                    if let Some(target) = target_plugin_id
+                        && entry.plugin_id != target
+                    {
+                        continue;
+                    }
                     if skip_plugin_ids.contains(&entry.plugin_id) {
                         skipped_ids.insert(entry.plugin_id);
                         continue;
@@ -2217,6 +2228,26 @@ mod tests {
         let snap1 = manager.refresh_catalog(true).await.unwrap();
         assert!(snap1.catalog.contains_key("com.example.other"));
         assert!(!snap1.catalog.contains_key("com.crosspaste.mouse"));
+        {
+            let fetched = transport.urls.lock().unwrap();
+            assert_eq!(
+                fetched.as_slice(),
+                &[catalog_url.to_owned(), other_manifest_url.to_owned()]
+            );
+        }
+
+        // 1b. Installing `com.example.other` from the multi-plugin catalog must only fetch
+        //     the catalog index and `com.example.other`'s sub-manifest — never CrossMouse's
+        //     sub-manifest while bundled CrossMouse is disabled.
+        transport.urls.lock().unwrap().clear();
+        let install_other_err = manager
+            .install_or_update("com.example.other")
+            .await
+            .expect_err("mock download_to_file returns sentinel error after manifest resolution");
+        assert!(matches!(
+            install_other_err,
+            PluginInstallError::Network(ref msg) if msg == "not used"
+        ));
         {
             let fetched = transport.urls.lock().unwrap();
             assert_eq!(
