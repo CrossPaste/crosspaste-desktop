@@ -618,7 +618,7 @@ internal sealed class StaticAssemblyAccessor : IAssemblyAccessor
 {
     public StaticAssemblyAccessor(string version)
     {
-        AssemblyVersion = string.IsNullOrWhiteSpace(version) ? "3.0.0" : version.Trim();
+        AssemblyVersion = string.IsNullOrWhiteSpace(version) ? "3.0.1" : version.Trim();
     }
 
     public string AssemblyCompany => "CrossPaste";
@@ -1624,7 +1624,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         var normalizedApp = (appVersion ?? string.Empty).Trim().TrimStart('v', 'V');
         if (string.IsNullOrEmpty(normalizedApp))
         {
-            normalizedApp = "3.0.0";
+            normalizedApp = "3.0.1";
         }
 
         if (Regex.IsMatch(normalizedApp, @"^\d+\.\d+\.\d+\.\d+$"))

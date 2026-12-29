@@ -290,6 +290,8 @@ class TestSparkleEd25519Vectors(unittest.TestCase):
 
 class TestMacosAppcastCLI(unittest.TestCase):
     def test_universal_generate_and_verify_roundtrip(self) -> None:
+        ws_version = ga.read_workspace_version(REPO_ROOT / "Cargo.toml")
+        full_version = f"{ws_version}.42"
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             priv = tmp / "sparkle-private.key"
@@ -298,8 +300,8 @@ class TestMacosAppcastCLI(unittest.TestCase):
                 ga.main(["keygen", "--private-out", str(priv), "--public-out", str(pub)]), 0
             )
 
-            zip_path = tmp / "CrossPaste-3.0.0-macos-universal.zip"
-            dmg_path = tmp / "CrossPaste-3.0.0-macos-universal.dmg"
+            zip_path = tmp / f"CrossPaste-{ws_version}-macos-universal.zip"
+            dmg_path = tmp / f"CrossPaste-{ws_version}-macos-universal.dmg"
             zip_path.write_bytes(b"PK\x03\x04universal-sparkle-archive-payload")
             dmg_path.write_bytes(b"koly-dmg-installer-payload")
 
@@ -313,13 +315,13 @@ class TestMacosAppcastCLI(unittest.TestCase):
                 [
                     "generate",
                     "--version",
-                    "3.0.0",
+                    ws_version,
                     "--revision",
                     "42",
                     "--cargo-toml",
                     str(REPO_ROOT / "Cargo.toml"),
                     "--base-url",
-                    "https://oss.crosspaste.com/3.0.0.42",
+                    f"https://oss.crosspaste.com/{full_version}",
                     "--archive",
                     str(zip_path),
                     "--checksum-extra",
@@ -343,17 +345,23 @@ class TestMacosAppcastCLI(unittest.TestCase):
             # Universal item must NOT carry arm64 hardwareRequirements.
             xml_text = appcast.read_text(encoding="utf-8")
             self.assertNotIn("hardwareRequirements", xml_text)
-            self.assertIn("3.0.0.42", xml_text)
-            self.assertIn("https://oss.crosspaste.com/3.0.0.42/CrossPaste-3.0.0-macos-universal.zip", xml_text)
+            self.assertIn(full_version, xml_text)
+            self.assertIn(
+                f"https://oss.crosspaste.com/{full_version}/CrossPaste-{ws_version}-macos-universal.zip",
+                xml_text,
+            )
 
             # Both legacy Conveyor RSS migration feeds must exist and point at the universal ZIP.
             self.assertTrue((legacy_dir / "appcast-aarch64.rss").is_file())
             self.assertTrue((legacy_dir / "appcast-amd64.rss").is_file())
 
             # Metadata matches crosspaste-ui-core contract.
-            self.assertEqual(meta.read_text(encoding="utf-8"), "app.version = 3.0.0\napp.revision = 42\n")
             self.assertEqual(
-                json.loads(dj.read_text(encoding="utf-8")), {"version": "3.0.0", "revision": "42"}
+                meta.read_text(encoding="utf-8"), f"app.version = {ws_version}\napp.revision = 42\n"
+            )
+            self.assertEqual(
+                json.loads(dj.read_text(encoding="utf-8")),
+                {"version": ws_version, "revision": "42"},
             )
 
             # Full verification passes.
@@ -367,9 +375,9 @@ class TestMacosAppcastCLI(unittest.TestCase):
                     "--artifacts-dir",
                     str(tmp),
                     "--version",
-                    "3.0.0",
+                    ws_version,
                     "--full-version",
-                    "3.0.0.42",
+                    full_version,
                     "--legacy-rss-dir",
                     str(legacy_dir),
                     "--metadata",

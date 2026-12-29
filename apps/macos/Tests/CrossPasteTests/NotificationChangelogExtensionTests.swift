@@ -60,8 +60,8 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         let zh = loadChangelogEntriesForLocale(locale: "zh")
         XCTAssertFalse(en.isEmpty)
         XCTAssertFalse(zh.isEmpty)
-        XCTAssertEqual(en.first?.version, "3.0.0")
-        XCTAssertEqual(zh.first?.version, "3.0.0")
+        XCTAssertEqual(en.first?.version, "3.0.1")
+        XCTAssertEqual(zh.first?.version, "3.0.1")
     }
 
     // MARK: - Update Evaluation & Proxy Session Configuration

@@ -9,10 +9,10 @@
   #define MyAppName "CrossPaste"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.0"
+  #define MyAppVersion "3.0.1"
 #endif
 #ifndef MyAppFullVersion
-  #define MyAppFullVersion "3.0.0.0"
+  #define MyAppFullVersion "3.0.1.0"
 #endif
 #ifndef MyAppPublisher
   #define MyAppPublisher "Shenzhen Compile Future Technology Co., Ltd"
