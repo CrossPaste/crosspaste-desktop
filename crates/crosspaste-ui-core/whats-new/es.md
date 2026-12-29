@@ -1,3 +1,14 @@
+# [3.0.1] - 2026-12-29
+
+## 📋 Formatos editables Office/WPS/iWork, filtros y mejoras UI
+Conserva formatos nativos de Microsoft Office, WPS Office y Apple iWork en el historial y la sincronización para pegar formas, diapositivas y hojas editables. Añade interruptores de registro local por tipo con avisos, botón Borrar en el editor de atajos, nombre del dispositivo en tarjetas de emparejamiento, inicio en frío sin abrir Búsqueda y guía de permisos de Pegado automático para macOS 27 / 27.3.
+
+## 🔒 Seguridad, recuperación v4 y sincronización
+Recupera automáticamente dispositivos Protocolo v4 tras rotación de certificados TLS o reinstalación sin degradar la seguridad, y exige credenciales reales y cifrado en todas las rutas LAN. Limita lecturas del portapapeles, protege ImageIO/WIC contra bombas de píxeles, refuerza copias ante enlaces simbólicos y bombas ZIP, permite que la sincronización manual ignore filtros automáticos y añade QR URI `crosspaste://pair` y CLI `host[:port]`.
+
+## ⚡ Configuración atómica, correcciones y MCP ampliado
+Migra ajustes a `config.json` v2 y `state.json` v1 atómicos y divide SQLite en un escritor con grupo de lectura concurrente. Migra el inicio de Microsoft Store a MSIX `StartupTask`, corrige imágenes de renderizado diferido en Windows y carreras de eco en Wayland, amplía MCP a 11 herramientas, activa NativeAOT con desinstalador firmado en Windows y añade soporte de 10 idiomas en Microsoft Store.
+
 # [3.0.0] - 2026-12-22
 
 ## ⚡ Arquitectura nativa y rendimiento

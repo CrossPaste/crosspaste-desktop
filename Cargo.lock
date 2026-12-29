@@ -775,7 +775,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crosspaste-app"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-cli"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-crypto"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-ffi"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "crosspaste-ui-core",
  "uniffi",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-linux"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "cc",
  "crosspaste-ui-core",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-mcp"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-platform"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "chardetng",
  "core-foundation",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-plugin"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "crosspaste-core",
  "crosspaste-platform",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-storage"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "crosspaste-core",
  "rusqlite",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-ui-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "crosspaste-app",
  "crosspaste-core",

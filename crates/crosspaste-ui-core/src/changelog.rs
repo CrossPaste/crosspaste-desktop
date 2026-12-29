@@ -444,31 +444,44 @@ mod tests {
         let zh_hant = load_changelog_entries("zh-Hant");
         assert!(!en.is_empty());
         assert!(!zh.is_empty());
-        assert_eq!(en[0].version, "3.0.0");
-        assert_eq!(zh[0].version, "3.0.0");
-        assert_eq!(zh_hant[0].version, "3.0.0");
-        assert_eq!(en[1].version, "2.3.2");
-        assert_eq!(zh[1].version, "2.3.2");
+        assert_eq!(en[0].version, "3.0.1");
+        assert_eq!(zh[0].version, "3.0.1");
+        assert_eq!(zh_hant[0].version, "3.0.1");
+        assert_eq!(en[1].version, "3.0.0");
+        assert_eq!(zh[1].version, "3.0.0");
+        assert_eq!(zh_hant[1].version, "3.0.0");
+        assert_eq!(en[2].version, "2.3.2");
+        assert_eq!(zh[2].version, "2.3.2");
         assert_eq!(zh_hant.len(), en.len());
-        assert_ne!(zh_hant[0].body, zh[0].body);
-        assert_ne!(zh_hant[0].body, en[0].body);
-        assert_eq!(&zh_hant[1..], &en[1..]);
-        assert!(!en[0].body.is_empty());
+        for idx in 0..2 {
+            assert_ne!(zh_hant[idx].body, zh[idx].body);
+            assert_ne!(zh_hant[idx].body, en[idx].body);
+            assert!(!en[idx].body.is_empty());
+        }
+        assert_eq!(&zh_hant[2..], &en[2..]);
 
         for locale in ["de", "es", "fa", "fr", "ja", "ko", "pt", "zh-Hant"] {
             let entries = load_changelog_entries(locale);
             assert_eq!(entries.len(), en.len(), "entry count mismatch for {locale}");
             assert_eq!(
-                entries[0].version, "3.0.0",
+                entries[0].version, "3.0.1",
                 "top version mismatch for {locale}"
+            );
+            assert_eq!(
+                entries[1].version, "3.0.0",
+                "second version mismatch for {locale}"
             );
             assert_ne!(
                 entries[0].body, en[0].body,
+                "expected localized 3.0.1 for {locale}"
+            );
+            assert_ne!(
+                entries[1].body, en[1].body,
                 "expected localized 3.0.0 for {locale}"
             );
             assert_eq!(
-                &entries[1..],
-                &en[1..],
+                &entries[2..],
+                &en[2..],
                 "expected English fallback for 2.x in {locale}"
             );
         }

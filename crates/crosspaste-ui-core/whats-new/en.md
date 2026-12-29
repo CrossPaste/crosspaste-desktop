@@ -1,3 +1,14 @@
+# [3.0.1] - 2026-12-29
+
+## 📋 Rich Office/WPS/iWork editing, recording filters & UI polish
+Preserves editable native formats from Microsoft Office, WPS Office, and Apple iWork across history and sync so shapes, slides, and sheets paste back editable. Adds per-type local recording toggles with info tooltips, a Clear button in the shortcut editor, requesting device labels on pairing cards, silent cold starts without opening Search, and macOS 27 / 27.3 Auto-Paste permission guidance.
+
+## 🔒 Security hardening, Protocol v4 recovery & sync
+Auto-recovers paired Protocol v4 peers after TLS certificate rotation or reinstall while enforcing anti-downgrade, pairing credentials, and encrypted-sync rules on all LAN routes. Caps clipboard reads, guards macOS ImageIO / Windows WIC against pixel bombs, hardens backup export/import against symlinks and ZIP bombs, lets manual sync override auto-sync filters, and adds Pairing v3 QR URI (`crosspaste://pair`) and CLI `host[:port]` pairing.
+
+## ⚡ Atomic config, platform fixes & expanded MCP
+Migrates settings to crash-safe atomic `config.json` v2 and `state.json` v1, and splits SQLite into a writer plus concurrent read pool. Migrates Windows Store launch-at-login to native MSIX `StartupTask`, fixes Windows delayed-render image capture and Linux Wayland echo races, expands the MCP server to 11 tools, ships Windows NativeAOT builds with signed uninstallers, and adds 10-language Microsoft Store support.
+
 # [3.0.0] - 2026-12-22
 
 ## ⚡ Native desktop architecture & performance
