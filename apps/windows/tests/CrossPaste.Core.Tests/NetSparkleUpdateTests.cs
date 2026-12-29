@@ -1972,7 +1972,7 @@ public sealed class NetSparkleUpdateTests
         try
         {
             Directory.CreateDirectory(root);
-            var zipBytes = CreateZipBytes(new Dictionary<string, byte[]>
+            var zipBytes = BuildPortableZipBytes(new Dictionary<string, byte[]>
             {
                 ["bin/CrossPaste.exe"] = Encoding.UTF8.GetBytes("gui"),
                 ["bin/crosspaste_ffi.dll"] = Encoding.UTF8.GetBytes("ffi"),
