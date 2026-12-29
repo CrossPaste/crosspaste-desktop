@@ -1911,6 +1911,207 @@ class MsStoreListingsUpdateTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     run_flow(commit=False, pending_status=active_status)
 
+    def test_repo_msstore_pack_and_text_only_compliance_updates(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        mod = self._load_module()
+        repo_pack = REPO_ROOT / "apps" / "windows" / "packaging" / "msstore"
+        listings = mod.load_and_validate_pack(repo_pack)
+        sub_cfg = mod.load_and_validate_submission_config(repo_pack)
+
+        self.assertEqual(
+            [item.locale_key for item in listings],
+            ["en", "zh", "zh-hant", "de", "es", "fa", "fr", "ja", "ko", "pt-br"],
+        )
+        self.assertIsNotNone(sub_cfg)
+        assert sub_cfg is not None
+        self.assertIs(sub_cfg.has_external_in_app_products, True)
+        self.assertIn("10.8.2", sub_cfg.notes_for_certification or "")
+        self.assertIn("AGPL-3.0", sub_cfg.notes_for_certification or "")
+        self.assertIn("CrossMouse", sub_cfg.notes_for_certification or "")
+
+        for item in listings:
+            self.assertIsNone(item.images, f"{item.locale_key} should omit Images to preserve Store screenshots")
+            self.assertIsNone(item.release_notes, f"{item.locale_key} should omit ReleaseNotes to preserve release notes")
+            self.assertIn("AGPL-3.0", item.description)
+            self.assertIn("CrossMouse", item.description)
+            self.assertIn("https://crosspaste.com", item.description)
+            self.assertTrue(any("CrossMouse" in feat for feat in item.features))
+
+        # Patch PascalCase submission: preserves Uploaded screenshots + existing ReleaseNotes,
+        # applies HasExternalInAppProducts and NotesForCertification.
+        pascal_baseline = {
+            "Id": "sub-pascal",
+            "Status": "PendingCommit",
+            "HasExternalInAppProducts": False,
+            "NotesForCertification": "old notes",
+            "ApplicationPackages": [
+                {"FileName": "crosspaste-3.0.1.msixbundle", "FileStatus": "Uploaded"},
+            ],
+            "Listings": {
+                loc: {
+                    "BaseListing": {
+                        "Title": None if loc == "en" else "CrossPaste",
+                        "ReleaseNotes": f"existing-{loc}-notes",
+                        "Images": [
+                            {
+                                "FileName": f"existing-{loc}-01.png",
+                                "FileStatus": "Uploaded",
+                                "ImageType": "Screenshot",
+                            }
+                        ],
+                    },
+                    "PlatformOverrides": {},
+                }
+                for loc in ("en", "zh", "zh-hant", "de", "es", "fa", "fr", "ja", "ko", "pt-br")
+            },
+        }
+        patched, summary = mod.patch_submission_listings(pascal_baseline, listings, submission_config=sub_cfg)
+        self.assertEqual(len(summary.updated_locales), 10)
+        self.assertEqual(summary.added_locales, [])
+        self.assertEqual(len(summary.preserved_screenshot_locales), 10)
+        self.assertEqual(summary.deleted_screenshots, 0)
+        self.assertEqual(summary.uploaded_images, [])
+        self.assertIs(summary.has_external_in_app_products, True)
+        self.assertTrue(summary.updated_notes_for_certification)
+        self.assertIs(patched["HasExternalInAppProducts"], True)
+        self.assertEqual(patched["NotesForCertification"], sub_cfg.notes_for_certification)
+        self.assertEqual(patched["Listings"]["en"]["BaseListing"]["ReleaseNotes"], "existing-en-notes")
+        self.assertEqual(
+            patched["Listings"]["en"]["BaseListing"]["Images"][0]["FileStatus"],
+            "Uploaded",
+        )
+
+        # Adding a brand-new locale without Images must fail closed.
+        missing_loc_baseline = json.loads(json.dumps(pascal_baseline))
+        del missing_loc_baseline["Listings"]["pt-br"]
+        with self.assertRaisesRegex(ValueError, "pt-br"):
+            mod.patch_submission_listings(missing_loc_baseline, listings, submission_config=sub_cfg)
+
+        # Text-only update must fail closed when a reused draft already holds an uncovered PendingUpload screenshot.
+        pending_img_baseline = json.loads(json.dumps(pascal_baseline))
+        pending_img_baseline["Listings"]["en"]["BaseListing"]["Images"].append(
+            {
+                "FileName": "orphan-pending.png",
+                "FileStatus": "PendingUpload",
+                "ImageType": "Screenshot",
+            }
+        )
+        with self.assertRaisesRegex(RuntimeError, "orphan-pending.png"):
+            mod.patch_submission_listings(pending_img_baseline, listings, submission_config=sub_cfg)
+
+        # Explicit empty Images list must fail closed so screenshots cannot be wiped accidentally.
+        with tempfile.TemporaryDirectory(prefix="cp-listings-empty-img-") as tmp:
+            root = Path(tmp)
+            self._write_pack(
+                root,
+                locales={
+                    "en": {
+                        "Title": "CrossPaste",
+                        "Description": "desc",
+                        "Features": ["feat"],
+                        "Keywords": [],
+                        "Images": [],
+                    }
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "Images must contain 1"):
+                mod.load_and_validate_pack(root / "pack")
+
+        # Invalid submission.json keys / types / explicit nulls must fail closed.
+        with self.assertRaisesRegex(ValueError, "Unsupported key"):
+            mod.validate_submission_config({"hasExternalInAppProduct": True})
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            mod.validate_submission_config({"hasExternalInAppProducts": "true"})
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            mod.validate_submission_config({"hasExternalInAppProducts": None, "notesForCertification": "valid"})
+        with self.assertRaisesRegex(ValueError, "non-empty string"):
+            mod.validate_submission_config({"notesForCertification": "   "})
+        with self.assertRaisesRegex(ValueError, "non-empty string"):
+            mod.validate_submission_config({"hasExternalInAppProducts": True, "notesForCertification": None})
+
+        # Embedded JSON null root fails closed; explicit --submission-config overrides corrupt embedded JSON.
+        with tempfile.TemporaryDirectory(prefix="cp-listings-subcfg-") as tmp:
+            root = Path(tmp)
+            pack_dir = self._write_pack(root)
+            (pack_dir / "submission.json").write_text("null", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "JSON object"):
+                mod.load_and_validate_submission_config(pack_dir)
+
+            (pack_dir / "submission.json").write_text("{invalid json", encoding="utf-8")
+            override_cfg = root / "override.json"
+            override_cfg.write_text(json.dumps({"hasExternalInAppProducts": True}), encoding="utf-8")
+            validated_pack = mod.load_and_validate_pack(pack_dir)
+            self.assertEqual(len(validated_pack), 3)
+            loaded_override = mod.load_and_validate_submission_config(pack_dir, explicit_path=override_cfg)
+            self.assertIsNotNone(loaded_override)
+            assert loaded_override is not None
+            self.assertIs(loaded_override.has_external_in_app_products, True)
+
+        # Text-only live update skips Azure Blob upload (no PUT to fileUploadUrl) and still patches compliance.
+        calls: list[tuple[str, str, bytes | None]] = []
+
+        def fake_urlopen(req, timeout=120):
+            url = req.full_url
+            method = req.get_method()
+            calls.append((method, url, req.data if isinstance(req.data, bytes) else None))
+            if "oauth2/token" in url:
+                body = json.dumps({"access_token": "tok"})
+            elif method == "GET" and url.endswith("/applications/PROD123"):
+                body = json.dumps({"pendingApplicationSubmission": None})
+            elif method == "POST" and url.endswith("/submissions"):
+                body = json.dumps(mod._synthetic_baseline())
+            elif method == "PUT" and "/submissions/" in url:
+                sent = json.loads(req.data.decode("utf-8"))
+                self.assertIs(sent["hasExternalInAppProducts"], True)
+                self.assertEqual(sent["notesForCertification"], sub_cfg.notes_for_certification)
+                body = json.dumps({"id": "dry-run-submission", "status": "PendingCommit"})
+            else:
+                raise AssertionError(f"Unexpected HTTP call in text-only update: {method} {url}")
+
+            class Resp:
+                status = 200
+
+                def read(self_inner):
+                    return body.encode("utf-8")
+
+                def __enter__(self_inner):
+                    return self_inner
+
+                def __exit__(self_inner, *exc):
+                    return False
+
+            return Resp()
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(mod.urllib.request, "urlopen", side_effect=fake_urlopen),
+            contextlib.redirect_stdout(buf),
+        ):
+            res = mod.run_live_update(
+                product_id="PROD123",
+                listings=listings,
+                commit=False,
+                poll_interval_seconds=0,
+                poll_timeout_seconds=10,
+                tenant_id="t",
+                client_id="c",
+                client_secret="s",
+                submission_config=sub_cfg,
+            )
+        self.assertEqual(res["uploaded_screenshots"], 0)
+        self.assertEqual(res["zip_bytes"], 0)
+        self.assertIs(res["has_external_in_app_products"], True)
+        self.assertTrue(res["updated_notes_for_certification"])
+        self.assertFalse(any("blob." in url for _, url, _ in calls))
+
+        # Workflow defaults to apps/windows/packaging/msstore when no external pack is provided.
+        wf = (REPO_ROOT / ".github" / "workflows" / "windows-msstore-listings.yml").read_text(encoding="utf-8")
+        self.assertIn("apps/windows/packaging/msstore", wf)
+        self.assertIn("--submission-config", wf)
+
 
 if __name__ == "__main__":
     unittest.main()

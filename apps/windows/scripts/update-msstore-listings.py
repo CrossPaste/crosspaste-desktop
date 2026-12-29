@@ -37,10 +37,20 @@ MAX_RELEASE_NOTES_UTF16 = 1490
 MAX_IMAGES = 10
 MAX_CAPTION_LEN = 200
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_NOTES_FOR_CERTIFICATION_LEN = 10_000
+ALLOWED_SUBMISSION_CONFIG_KEYS = frozenset({"hasExternalInAppProducts", "notesForCertification"})
+DEFAULT_BASELINE_LOCALES = ("en", "zh", "zh-hant", "de", "es", "fa", "fr", "ja", "ko", "pt-br")
+_MISSING = object()
 POLLING_COMMIT_STATUSES = frozenset({"commitstarted"})
 CONFIRMED_COMMIT_STATUSES = frozenset(
     {"preprocessing", "certification", "release", "publishing", "published"}
 )
+
+
+@dataclass(frozen=True)
+class ValidatedSubmissionConfig:
+    has_external_in_app_products: bool | None = None
+    notes_for_certification: str | None = None
 
 
 @dataclass(frozen=True)
@@ -58,10 +68,10 @@ class ValidatedListing:
     description: str
     features: list[str]
     keywords: list[str]
-    release_notes: str
+    release_notes: str | None
     copyright_info: str | None
     dev_studio: str | None
-    images: list[ValidatedImage]
+    images: list[ValidatedImage] | None
 
 
 @dataclass(frozen=True)
@@ -70,6 +80,9 @@ class PatchSummary:
     added_locales: list[str]
     deleted_screenshots: int
     uploaded_images: list[ValidatedImage]
+    preserved_screenshot_locales: list[str]
+    has_external_in_app_products: bool | None = None
+    updated_notes_for_certification: bool = False
 
 
 def utf16_len(text: str) -> int:
@@ -176,13 +189,103 @@ def _iter_image_paths(listings_obj: Any) -> list[str]:
         if not isinstance(spec, dict):
             raise ValueError(f"[{key}] listing entry must be a JSON object")
         images = spec.get("Images")
+        if images is None:
+            continue
         if not isinstance(images, list):
-            raise ValueError(f"[{key}] Images must be a list")
+            raise ValueError(f"[{key}] Images must be a list or null")
         for img in images:
             if not isinstance(img, dict) or not isinstance(img.get("file"), str):
                 raise ValueError(f"[{key}] each image entry must contain string field 'file'")
             paths.append(img["file"])
     return paths
+
+
+def validate_submission_config(raw: Any) -> ValidatedSubmissionConfig:
+    if not isinstance(raw, dict):
+        raise ValueError("submission.json root must be a JSON object")
+    unknown = sorted(set(raw.keys()) - ALLOWED_SUBMISSION_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"Unsupported key(s) in submission config: {', '.join(unknown)}")
+
+    has_ext_raw: bool | None = None
+    if "hasExternalInAppProducts" in raw:
+        val = raw["hasExternalInAppProducts"]
+        if not isinstance(val, bool):
+            raise ValueError("submission config 'hasExternalInAppProducts' must be a boolean")
+        has_ext_raw = val
+
+    notes_raw: str | None = None
+    if "notesForCertification" in raw:
+        val = raw["notesForCertification"]
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError("submission config 'notesForCertification' must be a non-empty string")
+        if len(val) > MAX_NOTES_FOR_CERTIFICATION_LEN:
+            raise ValueError(
+                f"submission config 'notesForCertification' length {len(val)} > {MAX_NOTES_FOR_CERTIFICATION_LEN}"
+            )
+        notes_raw = val
+
+    if has_ext_raw is None and notes_raw is None:
+        raise ValueError("submission config must specify at least one supported field")
+
+    return ValidatedSubmissionConfig(
+        has_external_in_app_products=has_ext_raw,
+        notes_for_certification=notes_raw,
+    )
+
+
+def _read_embedded_submission_config(pack_path: Path) -> Any:
+    """Read optional submission.json from a directory or .zip pack without loading screenshot bytes."""
+    if not pack_path.exists():
+        raise FileNotFoundError(f"Pack path does not exist: {pack_path}")
+
+    if pack_path.is_dir():
+        submission_path = pack_path / "submission.json"
+        if not submission_path.is_file():
+            return _MISSING
+        return json.loads(submission_path.read_text(encoding="utf-8"))
+
+    if not zipfile.is_zipfile(pack_path):
+        raise ValueError(f"Pack must be a directory or valid .zip archive: {pack_path}")
+
+    with zipfile.ZipFile(pack_path, "r") as zf:
+        members: dict[str, zipfile.ZipInfo] = {}
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            rel = _check_safe_rel_path(info.filename)
+            members[rel] = info
+
+        if "listings.json" in members:
+            prefix = ""
+        else:
+            candidates = [name for name in members if name.endswith("/listings.json") and name.count("/") == 1]
+            if len(candidates) != 1:
+                raise ValueError(
+                    "ZIP pack must contain listings.json at root or inside a single top-level directory"
+                )
+            prefix = candidates[0].rsplit("/", 1)[0] + "/"
+
+        submission_member = prefix + "submission.json"
+        if submission_member not in members:
+            return _MISSING
+        return json.loads(zf.read(members[submission_member]).decode("utf-8"))
+
+
+def load_and_validate_submission_config(
+    pack_path: Path,
+    explicit_path: Path | None = None,
+) -> ValidatedSubmissionConfig | None:
+    if explicit_path is not None:
+        if not explicit_path.is_file():
+            raise FileNotFoundError(f"Submission config file does not exist: {explicit_path}")
+        raw = json.loads(explicit_path.read_text(encoding="utf-8"))
+        return validate_submission_config(raw)
+
+    embedded = _read_embedded_submission_config(pack_path)
+    if embedded is _MISSING:
+        return None
+    return validate_submission_config(embedded)
 
 
 def load_and_validate_pack(pack_path: Path) -> list[ValidatedListing]:
@@ -235,14 +338,19 @@ def load_and_validate_pack(pack_path: Path) -> list[ValidatedListing]:
             seen_kw.add(kw_low)
             clean_keywords.append(kw)
 
-        release_notes = spec.get("ReleaseNotes", "")
-        if not isinstance(release_notes, str):
-            raise ValueError(f"[{locale_key}] ReleaseNotes must be a string")
-        rn_u16 = utf16_len(release_notes)
-        if rn_u16 > MAX_RELEASE_NOTES_UTF16:
-            raise ValueError(
-                f"[{locale_key}] ReleaseNotes UTF-16 length {rn_u16} > {MAX_RELEASE_NOTES_UTF16}"
-            )
+        release_notes: str | None
+        if "ReleaseNotes" not in spec or spec.get("ReleaseNotes") is None:
+            release_notes = None
+        else:
+            raw_rn = spec.get("ReleaseNotes")
+            if not isinstance(raw_rn, str):
+                raise ValueError(f"[{locale_key}] ReleaseNotes must be a string or null")
+            rn_u16 = utf16_len(raw_rn)
+            if rn_u16 > MAX_RELEASE_NOTES_UTF16:
+                raise ValueError(
+                    f"[{locale_key}] ReleaseNotes UTF-16 length {rn_u16} > {MAX_RELEASE_NOTES_UTF16}"
+                )
+            release_notes = raw_rn
 
         title = spec.get("Title") or "CrossPaste"
         if not isinstance(title, str) or not title.strip():
@@ -256,31 +364,35 @@ def load_and_validate_pack(pack_path: Path) -> list[ValidatedListing]:
             raise ValueError(f"[{locale_key}] DevStudio must be string or null")
 
         raw_images = spec.get("Images")
-        if not isinstance(raw_images, list) or not (1 <= len(raw_images) <= MAX_IMAGES):
-            raise ValueError(f"[{locale_key}] Images must contain 1..{MAX_IMAGES} items")
+        validated_images: list[ValidatedImage] | None
+        if raw_images is None:
+            validated_images = None
+        else:
+            if not isinstance(raw_images, list) or not (1 <= len(raw_images) <= MAX_IMAGES):
+                raise ValueError(f"[{locale_key}] Images must contain 1..{MAX_IMAGES} items (or omit/null to preserve existing screenshots)")
 
-        validated_images: list[ValidatedImage] = []
-        for img in raw_images:
-            rel = _check_safe_rel_path(img["file"])
-            caption = img.get("caption", "")
-            if not isinstance(caption, str):
-                raise ValueError(f"[{locale_key}] caption must be a string")
-            if len(caption) > MAX_CAPTION_LEN:
-                raise ValueError(f"[{locale_key}] caption length {len(caption)} > {MAX_CAPTION_LEN}")
-            data = file_map[rel]
-            if not (1 <= len(data) <= MAX_IMAGE_BYTES):
-                raise ValueError(f"[{locale_key}] image size {len(data)} out of range for {rel}")
-            if not data.startswith(PNG_MAGIC):
-                raise ValueError(f"[{locale_key}] file is not a valid PNG: {rel}")
+            validated_images = []
+            for img in raw_images:
+                rel = _check_safe_rel_path(img["file"])
+                caption = img.get("caption", "")
+                if not isinstance(caption, str):
+                    raise ValueError(f"[{locale_key}] caption must be a string")
+                if len(caption) > MAX_CAPTION_LEN:
+                    raise ValueError(f"[{locale_key}] caption length {len(caption)} > {MAX_CAPTION_LEN}")
+                data = file_map[rel]
+                if not (1 <= len(data) <= MAX_IMAGE_BYTES):
+                    raise ValueError(f"[{locale_key}] image size {len(data)} out of range for {rel}")
+                if not data.startswith(PNG_MAGIC):
+                    raise ValueError(f"[{locale_key}] file is not a valid PNG: {rel}")
 
-            base = posixpath.basename(rel)
-            zip_name = f"msstore-v3-{lower_key}-{base}"
-            if zip_name in seen_zip_names:
-                raise ValueError(f"Duplicate upload ZIP image name: {zip_name}")
-            seen_zip_names.add(zip_name)
-            validated_images.append(
-                ValidatedImage(zip_name=zip_name, caption=caption, source_path=rel, data=data)
-            )
+                base = posixpath.basename(rel)
+                zip_name = f"msstore-v3-{lower_key}-{base}"
+                if zip_name in seen_zip_names:
+                    raise ValueError(f"Duplicate upload ZIP image name: {zip_name}")
+                seen_zip_names.add(zip_name)
+                validated_images.append(
+                    ValidatedImage(zip_name=zip_name, caption=caption, source_path=rel, data=data)
+                )
 
         result.append(
             ValidatedListing(
@@ -432,6 +544,7 @@ def assert_all_pending_upload_assets_covered(
 def patch_submission_listings(
     submission: dict[str, Any],
     listings: list[ValidatedListing],
+    submission_config: ValidatedSubmissionConfig | None = None,
 ) -> tuple[dict[str, Any], PatchSummary]:
     """Return a deep-copied patched submission dict and summary (preserving key casing)."""
     assert_no_pending_package_uploads(submission)
@@ -465,6 +578,7 @@ def patch_submission_listings(
     added_locales: list[str] = []
     deleted_screenshots = 0
     uploaded_images: list[ValidatedImage] = []
+    preserved_screenshot_locales: list[str] = []
 
     for item in listings:
         existing_key = key_lookup.get(item.locale_key.lower())
@@ -481,6 +595,11 @@ def patch_submission_listings(
                 base[title_k] = item.title
             updated_locales.append(existing_key)
         else:
+            if item.images is None:
+                raise ValueError(
+                    f"Cannot add new locale '{item.locale_key}' without Images; "
+                    "Microsoft Store requires at least 1 screenshot for new locales."
+                )
             existing_key = item.locale_key
             base = {
                 title_k: item.title,
@@ -490,6 +609,7 @@ def patch_submission_listings(
                 _k(pascal, "licenseTerms"): "",
                 _k(pascal, "recommendedHardware"): [],
                 _k(pascal, "minimumHardware"): [],
+                release_notes_k: "",
                 images_k: [],
             }
             existing_listings[existing_key] = {
@@ -501,11 +621,16 @@ def patch_submission_listings(
         base[desc_k] = item.description
         base[features_k] = list(item.features)
         base[keywords_k] = list(item.keywords)
-        base[release_notes_k] = item.release_notes
+        if item.release_notes is not None:
+            base[release_notes_k] = item.release_notes
         if item.copyright_info is not None:
             base[copyright_k] = item.copyright_info
         if item.dev_studio is not None:
             base[dev_studio_k] = item.dev_studio
+
+        if item.images is None:
+            preserved_screenshot_locales.append(existing_key)
+            continue
 
         existing_images = base.get(images_k)
         if existing_images is None:
@@ -546,6 +671,18 @@ def patch_submission_listings(
 
         base[images_k] = next_images
 
+    has_ext_applied: bool | None = None
+    updated_notes = False
+    if submission_config is not None:
+        if submission_config.has_external_in_app_products is not None:
+            patched[_k(pascal, "hasExternalInAppProducts")] = (
+                submission_config.has_external_in_app_products
+            )
+            has_ext_applied = submission_config.has_external_in_app_products
+        if submission_config.notes_for_certification is not None:
+            patched[_k(pascal, "notesForCertification")] = submission_config.notes_for_certification
+            updated_notes = True
+
     assert_all_pending_upload_assets_covered(patched, {img.zip_name for img in uploaded_images})
 
     return patched, PatchSummary(
@@ -553,6 +690,9 @@ def patch_submission_listings(
         added_locales=added_locales,
         deleted_screenshots=deleted_screenshots,
         uploaded_images=uploaded_images,
+        preserved_screenshot_locales=preserved_screenshot_locales,
+        has_external_in_app_products=has_ext_applied,
+        updated_notes_for_certification=updated_notes,
     )
 
 
@@ -628,6 +768,7 @@ def run_live_update(
     tenant_id: str,
     client_id: str,
     client_secret: str,
+    submission_config: ValidatedSubmissionConfig | None = None,
 ) -> dict[str, Any]:
     token = acquire_access_token(tenant_id, client_id, client_secret)
     secrets = [client_secret, token]
@@ -672,7 +813,7 @@ def run_live_update(
         created_new = True
         print(f"Created fresh PendingCommit draft submission: {submission_id}")
 
-    patched, summary = patch_submission_listings(submission, listings)
+    patched, summary = patch_submission_listings(submission, listings, submission_config=submission_config)
     put_headers = {**auth_headers, "Content-Type": "application/json"}
     _, put_body = _http_request(
         "PUT",
@@ -682,31 +823,36 @@ def run_live_update(
         secrets_to_redact=secrets,
     )
     put_resp = json.loads(put_body)
-    upload_url = get_field(put_resp, "fileUploadUrl") or get_field(submission, "fileUploadUrl")
-    if not isinstance(upload_url, str) or not upload_url.startswith("https://"):
-        raise RuntimeError("Submission response did not include a valid HTTPS fileUploadUrl")
-    encoded_upload_url = encode_sas_query_pluses(upload_url)
 
-    with tempfile.TemporaryDirectory(prefix="msstore-upload-") as tmp:
-        zip_path = Path(tmp) / "assets.zip"
-        zip_size = build_upload_zip(summary.uploaded_images, zip_path)
-        print(
-            f"Uploading {len(summary.uploaded_images)} PNG screenshot(s) "
-            f"({zip_size} bytes) to {redact_url(encoded_upload_url)} ..."
-        )
-        with zip_path.open("rb") as fh:
-            _http_request(
-                "PUT",
-                encoded_upload_url,
-                headers={
-                    "x-ms-blob-type": "BlockBlob",
-                    "Content-Type": "application/zip",
-                    "Content-Length": str(zip_size),
-                },
-                data=fh,
-                secrets_to_redact=[*secrets, upload_url, encoded_upload_url],
-                timeout=300,
+    zip_size = 0
+    if summary.uploaded_images:
+        upload_url = get_field(put_resp, "fileUploadUrl") or get_field(submission, "fileUploadUrl")
+        if not isinstance(upload_url, str) or not upload_url.startswith("https://"):
+            raise RuntimeError("Submission response did not include a valid HTTPS fileUploadUrl")
+        encoded_upload_url = encode_sas_query_pluses(upload_url)
+
+        with tempfile.TemporaryDirectory(prefix="msstore-upload-") as tmp:
+            zip_path = Path(tmp) / "assets.zip"
+            zip_size = build_upload_zip(summary.uploaded_images, zip_path)
+            print(
+                f"Uploading {len(summary.uploaded_images)} PNG screenshot(s) "
+                f"({zip_size} bytes) to {redact_url(encoded_upload_url)} ..."
             )
+            with zip_path.open("rb") as fh:
+                _http_request(
+                    "PUT",
+                    encoded_upload_url,
+                    headers={
+                        "x-ms-blob-type": "BlockBlob",
+                        "Content-Type": "application/zip",
+                        "Content-Length": str(zip_size),
+                    },
+                    data=fh,
+                    secrets_to_redact=[*secrets, upload_url, encoded_upload_url],
+                    timeout=300,
+                )
+    else:
+        print("No PendingUpload screenshots to upload; preserving existing Partner Center screenshots.")
 
     final_status = str(get_field(put_resp, "status", "PendingCommit") or "PendingCommit")
     if commit:
@@ -756,8 +902,11 @@ def run_live_update(
         f"status={final_status} committed={commit} "
         f"updated_locales={','.join(summary.updated_locales) or '<none>'} "
         f"added_locales={','.join(summary.added_locales) or '<none>'} "
+        f"preserved_screenshot_locales={','.join(summary.preserved_screenshot_locales) or '<none>'} "
         f"deleted_screenshots={summary.deleted_screenshots} "
         f"uploaded_screenshots={len(summary.uploaded_images)} "
+        f"has_external_in_app_products={summary.has_external_in_app_products} "
+        f"updated_notes_for_certification={summary.updated_notes_for_certification} "
         f"zip_bytes={zip_size}"
     )
     return {
@@ -767,46 +916,51 @@ def run_live_update(
         "committed": commit,
         "updated_locales": summary.updated_locales,
         "added_locales": summary.added_locales,
+        "preserved_screenshot_locales": summary.preserved_screenshot_locales,
         "deleted_screenshots": summary.deleted_screenshots,
         "uploaded_screenshots": len(summary.uploaded_images),
+        "has_external_in_app_products": summary.has_external_in_app_products,
+        "updated_notes_for_certification": summary.updated_notes_for_certification,
         "zip_bytes": zip_size,
     }
 
 
 def _synthetic_baseline() -> dict[str, Any]:
+    listings: dict[str, Any] = {}
+    for idx, loc in enumerate(DEFAULT_BASELINE_LOCALES, start=1):
+        listings[loc] = {
+            "baseListing": {
+                "title": None if loc == "en" else "CrossPaste",
+                "releaseNotes": "v3.0.0",
+                "images": [
+                    {
+                        "fileName": f"crosspaste-marketing-{loc}-1.png",
+                        "fileStatus": "Uploaded",
+                        "id": str(idx),
+                        "imageType": "Screenshot",
+                    }
+                ],
+            },
+            "platformOverrides": {},
+        }
     return {
         "id": "dry-run-submission",
         "status": "PendingCommit",
+        "hasExternalInAppProducts": False,
+        "notesForCertification": "",
         "applicationPackages": [],
-        "listings": {
-            "en": {
-                "baseListing": {
-                    "title": None,
-                    "images": [
-                        {
-                            "fileName": "crosspaste-marketing-1.png",
-                            "fileStatus": "Uploaded",
-                            "id": "1",
-                            "imageType": "Screenshot",
-                        }
-                    ],
-                },
-                "platformOverrides": {},
-            },
-            "zh": {
-                "baseListing": {
-                    "title": "CrossPaste",
-                    "images": [],
-                },
-                "platformOverrides": {},
-            },
-        },
+        "listings": listings,
     }
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pack", required=True, type=Path, help="Pack directory or .zip archive")
+    parser.add_argument(
+        "--submission-config",
+        type=Path,
+        help="Optional submission.json path overriding root submission compliance fields",
+    )
     parser.add_argument(
         "--product-id",
         default=os.environ.get("WINDOWS_STORE_ID", ""),
@@ -827,7 +981,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     listings = load_and_validate_pack(args.pack)
-    print(f"Validated pack: {len(listings)} locale(s), {sum(len(l.images) for l in listings)} PNG screenshot(s).")
+    submission_config = load_and_validate_submission_config(args.pack, explicit_path=args.submission_config)
+    total_images = sum(len(item.images) for item in listings if item.images is not None)
+    preserved_count = sum(1 for item in listings if item.images is None)
+    print(
+        f"Validated pack: {len(listings)} locale(s), {total_images} PNG screenshot(s) to upload, "
+        f"{preserved_count} locale(s) preserving existing screenshots"
+        + (
+            f", submission_config(hasExternalInAppProducts={submission_config.has_external_in_app_products}, "
+            f"notesForCertification={'set' if submission_config.notes_for_certification else 'unset'})"
+            if submission_config is not None
+            else ""
+        )
+        + "."
+    )
 
     if args.dry_run:
         baseline = (
@@ -835,14 +1002,19 @@ def main(argv: list[str] | None = None) -> int:
             if args.submission_json
             else _synthetic_baseline()
         )
-        _, summary = patch_submission_listings(baseline, listings)
-        with tempfile.TemporaryDirectory(prefix="msstore-dryrun-") as tmp:
-            zip_size = build_upload_zip(summary.uploaded_images, Path(tmp) / "assets.zip")
+        _, summary = patch_submission_listings(baseline, listings, submission_config=submission_config)
+        zip_size = 0
+        if summary.uploaded_images:
+            with tempfile.TemporaryDirectory(prefix="msstore-dryrun-") as tmp:
+                zip_size = build_upload_zip(summary.uploaded_images, Path(tmp) / "assets.zip")
         print(
             f"DRY RUN OK: updated_locales={','.join(summary.updated_locales) or '<none>'} "
             f"added_locales={','.join(summary.added_locales) or '<none>'} "
+            f"preserved_screenshot_locales={','.join(summary.preserved_screenshot_locales) or '<none>'} "
             f"deleted_screenshots={summary.deleted_screenshots} "
             f"uploaded_screenshots={len(summary.uploaded_images)} "
+            f"has_external_in_app_products={summary.has_external_in_app_products} "
+            f"updated_notes_for_certification={summary.updated_notes_for_certification} "
             f"zip_bytes={zip_size}"
         )
         return 0
@@ -874,6 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
         tenant_id=tenant_id,
         client_id=client_id,
         client_secret=client_secret,
+        submission_config=submission_config,
     )
     return 0
 

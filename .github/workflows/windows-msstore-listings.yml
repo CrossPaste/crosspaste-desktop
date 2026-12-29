@@ -1,13 +1,16 @@
 name: Update Windows Microsoft Store Listings
 
 # Manual-only workflow (adheres to CLAUDE.md).
-# Updates localized Partner Center Store listings and screenshots via Dev Center Ingestion API v1.0
-# without uploading a new app package. Defaults to draft-only (commit: false).
+# Updates localized Partner Center Store listings, optional screenshots, and Policy 10.8
+# third-party commerce compliance metadata via Dev Center Ingestion API v1.0 without uploading
+# a new app package. When neither pack_release_tag nor pack_url is supplied, uses the in-repo
+# apps/windows/packaging/msstore/ directory (text + compliance metadata only, preserving
+# existing Partner Center screenshots). Defaults to draft-only (commit: false).
 on:
   workflow_dispatch:
     inputs:
       pack_release_tag:
-        description: "Tag of a Draft or published GitHub release in this repo containing the listings pack ZIP"
+        description: "Optional tag of a Draft or published GitHub release containing a full listings + screenshots pack ZIP (leave empty with pack_url to use in-repo apps/windows/packaging/msstore)"
         required: false
         type: string
         default: ""
@@ -17,17 +20,22 @@ on:
         type: string
         default: "msstore-listings-pack.zip"
       pack_url:
-        description: "Direct HTTPS URL to the listings pack ZIP (mutually exclusive with pack_release_tag)"
+        description: "Optional direct HTTPS URL to a listings pack ZIP (mutually exclusive with pack_release_tag)"
         required: false
         type: string
         default: ""
+      apply_repo_submission_config:
+        description: "Also apply in-repo apps/windows/packaging/msstore/submission.json when using an external pack ZIP"
+        required: false
+        type: boolean
+        default: false
       commit:
         description: "Commit the Partner Center submission after uploading (false leaves a PendingCommit draft)"
         required: false
         type: boolean
         default: false
       dry_run:
-        description: "Validate pack and build upload ZIP without calling Partner Center"
+        description: "Validate pack and patch offline without calling Partner Center"
         required: false
         type: boolean
         default: false
@@ -49,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download listings pack
+      - name: Resolve listings pack
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,18 +66,25 @@ jobs:
           PACK_URL: ${{ inputs.pack_url }}
         run: |
           set -euo pipefail
-          PACK_DIR="$RUNNER_TEMP/msstore-pack"
-          rm -rf "$PACK_DIR"
-          mkdir -p "$PACK_DIR"
-
           if [[ -n "$PACK_RELEASE_TAG" && -n "$PACK_URL" ]]; then
             echo "ERROR: provide either pack_release_tag or pack_url, not both." >&2
             exit 2
           fi
+
           if [[ -z "$PACK_RELEASE_TAG" && -z "$PACK_URL" ]]; then
-            echo "ERROR: one of pack_release_tag or pack_url is required." >&2
-            exit 2
+            PACK_PATH="apps/windows/packaging/msstore"
+            [[ -f "$PACK_PATH/listings.json" ]] || {
+              echo "ERROR: in-repo listings config not found: $PACK_PATH/listings.json" >&2
+              exit 2
+            }
+            echo "Using in-repo Microsoft Store listings & compliance pack: $PACK_PATH"
+            echo "PACK_PATH=$PACK_PATH" >> "$GITHUB_ENV"
+            exit 0
           fi
+
+          PACK_DIR="$RUNNER_TEMP/msstore-pack"
+          rm -rf "$PACK_DIR"
+          mkdir -p "$PACK_DIR"
 
           if [[ -n "$PACK_RELEASE_TAG" ]]; then
             ASSET_NAME="${PACK_ASSET_NAME:-msstore-listings-pack.zip}"
@@ -78,18 +93,18 @@ jobs:
               exit 2
             fi
             gh release download "$PACK_RELEASE_TAG" -p "$ASSET_NAME" -D "$PACK_DIR"
-            PACK_ZIP="$PACK_DIR/$ASSET_NAME"
+            PACK_PATH="$PACK_DIR/$ASSET_NAME"
           else
             if [[ ! "$PACK_URL" =~ ^https:// ]]; then
               echo "ERROR: pack_url must use https://" >&2
               exit 2
             fi
-            PACK_ZIP="$PACK_DIR/msstore-listings-pack.zip"
-            curl -fsSL -o "$PACK_ZIP" "$PACK_URL"
+            PACK_PATH="$PACK_DIR/msstore-listings-pack.zip"
+            curl -fsSL -o "$PACK_PATH" "$PACK_URL"
           fi
 
-          [[ -f "$PACK_ZIP" ]] || { echo "ERROR: pack file not found after download: $PACK_ZIP" >&2; exit 2; }
-          echo "PACK_ZIP=$PACK_ZIP" >> "$GITHUB_ENV"
+          [[ -f "$PACK_PATH" ]] || { echo "ERROR: pack file not found after download: $PACK_PATH" >&2; exit 2; }
+          echo "PACK_PATH=$PACK_PATH" >> "$GITHUB_ENV"
 
       - name: Validate Microsoft Store secrets
         if: ${{ !inputs.dry_run }}
@@ -120,9 +135,13 @@ jobs:
           WINDOWS_STORE_ID: ${{ secrets.WINDOWS_STORE_ID }}
           DRY_RUN: ${{ inputs.dry_run }}
           DO_COMMIT: ${{ inputs.commit }}
+          APPLY_REPO_SUBMISSION_CONFIG: ${{ inputs.apply_repo_submission_config }}
         run: |
           set -euo pipefail
-          ARGS=(--pack "$PACK_ZIP")
+          ARGS=(--pack "$PACK_PATH")
+          if [[ "$APPLY_REPO_SUBMISSION_CONFIG" == "true" ]]; then
+            ARGS+=(--submission-config "apps/windows/packaging/msstore/submission.json")
+          fi
           if [[ "$DRY_RUN" == "true" ]]; then
             ARGS+=(--dry-run)
           elif [[ "$DO_COMMIT" == "true" ]]; then
