@@ -86,10 +86,11 @@ impl MainWindowController {
         if self.should_skip_background_render() {
             return;
         }
-        self.render_devices_modal();
+        self.render_sidebar();
+        self.render_crossmouse_notice();
         if matches!(
             self.router.borrow().current_route(),
-            MainWindowRoute::Devices | MainWindowRoute::Plugins
+            MainWindowRoute::Devices | MainWindowRoute::Extension | MainWindowRoute::Plugins
         ) {
             self.render_content();
         }
@@ -611,12 +612,12 @@ impl MainWindowController {
                     }
                 }
                 MainEvent::CrossMousePromoUpdated(snapshot) => {
-                    let changed = self
+                    if self
                         .stores
                         .plugins
                         .borrow_mut()
-                        .apply_promo_snapshot(snapshot);
-                    if changed || self.rendered_crossmouse_promo_modal.get() {
+                        .apply_promo_snapshot(snapshot)
+                    {
                         self.on_crossmouse_promo_updated();
                     }
                 }

@@ -80,7 +80,9 @@ public sealed class PluginsStore : IDisposable
         CrossmouseBundled: false,
         HasCrossmouseEntitlement: false,
         OnlineDesktopCount: 1,
-        ShowContextualModal: false,
+        ShowExtensionsBadge: false,
+        ShowMainWindowNotice: false,
+        NoticeKind: CrossMousePromoKind.None,
         DevicesBannerKind: CrossMousePromoKind.None,
         PluginsCardKind: CrossMousePromoKind.None,
         InstallUrl: "https://crosspaste.com/en/crossmouse");
@@ -829,7 +831,7 @@ public sealed class PluginsStore : IDisposable
         });
     }
 
-    public void MarkCrossMousePromoShown()
+    public void MarkCrossMousePluginsPageViewed()
     {
         var host = _host;
         if (host is null)
@@ -851,7 +853,7 @@ public sealed class PluginsStore : IDisposable
 
                 try
                 {
-                    snapshot = host.MarkCrossmousePromoShown();
+                    snapshot = host.MarkCrossmousePluginsPageViewed();
                 }
                 catch
                 {
@@ -883,7 +885,7 @@ public sealed class PluginsStore : IDisposable
         });
     }
 
-    public void DismissCrossMousePromo(bool dontShowAgain)
+    public void DismissCrossMouseNotice()
     {
         var host = _host;
         if (host is null)
@@ -905,7 +907,61 @@ public sealed class PluginsStore : IDisposable
 
                 try
                 {
-                    snapshot = host.DismissCrossmousePromo(dontShowAgain);
+                    snapshot = host.DismissCrossmouseNotice();
+                }
+                catch
+                {
+                    // Non-fatal.
+                }
+            }
+            finally
+            {
+                _managementGate.Release();
+            }
+
+            if (snapshot is null)
+            {
+                return;
+            }
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (epoch != Volatile.Read(ref _attachEpoch))
+                {
+                    return;
+                }
+
+                if (ApplyPromoSnapshotCore(snapshot))
+                {
+                    CrossMousePromoChanged?.Invoke();
+                }
+            });
+        });
+    }
+
+    public void CompleteCrossMouseNoticeAction()
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return;
+        }
+
+        var epoch = Volatile.Read(ref _attachEpoch);
+        _ = Task.Run(async () =>
+        {
+            CrossMousePromoSnapshot? snapshot = null;
+            await _managementGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (epoch != Volatile.Read(ref _attachEpoch))
+                {
+                    return;
+                }
+
+                try
+                {
+                    snapshot = host.CompleteCrossmouseNoticeAction();
                 }
                 catch
                 {

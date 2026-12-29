@@ -289,16 +289,15 @@ impl From<CrossMousePromoKind> for ui::CrossMousePromoKind {
 pub struct CrossMousePromoInput {
     pub crossmouse_installed: bool,
     pub crossmouse_bundled_disabled: bool,
+    pub crossmouse_ever_enabled: bool,
     pub store_managed: bool,
     pub has_crossmouse_entitlement: bool,
     pub entitlements_known: bool,
     pub online_desktop_count: u32,
-    pub first_seen_at_ms: Option<i64>,
-    pub now_ms: i64,
-    pub current_major_version: u64,
+    pub plugins_page_viewed: bool,
+    pub main_window_notice_pending: bool,
+    pub main_window_notice_completed: bool,
     pub permanently_dismissed: bool,
-    pub last_shown_major_version: u64,
-    pub modal_actively_showing: bool,
     pub owned_prompt_dismissed: bool,
 }
 
@@ -307,16 +306,15 @@ impl From<CrossMousePromoInput> for ui::CrossMousePromoInput {
         Self {
             crossmouse_installed: input.crossmouse_installed,
             crossmouse_bundled_disabled: input.crossmouse_bundled_disabled,
+            crossmouse_ever_enabled: input.crossmouse_ever_enabled,
             store_managed: input.store_managed,
             has_crossmouse_entitlement: input.has_crossmouse_entitlement,
             entitlements_known: input.entitlements_known,
             online_desktop_count: input.online_desktop_count,
-            first_seen_at_ms: input.first_seen_at_ms,
-            now_ms: input.now_ms,
-            current_major_version: input.current_major_version,
+            plugins_page_viewed: input.plugins_page_viewed,
+            main_window_notice_pending: input.main_window_notice_pending,
+            main_window_notice_completed: input.main_window_notice_completed,
             permanently_dismissed: input.permanently_dismissed,
-            last_shown_major_version: input.last_shown_major_version,
-            modal_actively_showing: input.modal_actively_showing,
             owned_prompt_dismissed: input.owned_prompt_dismissed,
         }
     }
@@ -324,7 +322,9 @@ impl From<CrossMousePromoInput> for ui::CrossMousePromoInput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct CrossMousePromoDecision {
-    pub show_contextual_modal: bool,
+    pub show_extensions_badge: bool,
+    pub show_main_window_notice: bool,
+    pub notice_kind: CrossMousePromoKind,
     pub devices_banner_kind: CrossMousePromoKind,
     pub plugins_card_kind: CrossMousePromoKind,
 }
@@ -332,7 +332,9 @@ pub struct CrossMousePromoDecision {
 impl From<ui::CrossMousePromoDecision> for CrossMousePromoDecision {
     fn from(decision: ui::CrossMousePromoDecision) -> Self {
         Self {
-            show_contextual_modal: decision.show_contextual_modal,
+            show_extensions_badge: decision.show_extensions_badge,
+            show_main_window_notice: decision.show_main_window_notice,
+            notice_kind: decision.notice_kind.into(),
             devices_banner_kind: decision.devices_banner_kind.into(),
             plugins_card_kind: decision.plugins_card_kind.into(),
         }
@@ -346,7 +348,9 @@ pub struct CrossMousePromoSnapshot {
     pub crossmouse_bundled: bool,
     pub has_crossmouse_entitlement: bool,
     pub online_desktop_count: u32,
-    pub show_contextual_modal: bool,
+    pub show_extensions_badge: bool,
+    pub show_main_window_notice: bool,
+    pub notice_kind: CrossMousePromoKind,
     pub devices_banner_kind: CrossMousePromoKind,
     pub plugins_card_kind: CrossMousePromoKind,
     pub install_url: String,
@@ -360,7 +364,9 @@ impl From<ui::CrossMousePromoSnapshot> for CrossMousePromoSnapshot {
             crossmouse_bundled: snapshot.crossmouse_bundled,
             has_crossmouse_entitlement: snapshot.has_crossmouse_entitlement,
             online_desktop_count: snapshot.online_desktop_count,
-            show_contextual_modal: snapshot.show_contextual_modal,
+            show_extensions_badge: snapshot.show_extensions_badge,
+            show_main_window_notice: snapshot.show_main_window_notice,
+            notice_kind: snapshot.notice_kind.into(),
             devices_banner_kind: snapshot.devices_banner_kind.into(),
             plugins_card_kind: snapshot.plugins_card_kind.into(),
             install_url: snapshot.install_url,

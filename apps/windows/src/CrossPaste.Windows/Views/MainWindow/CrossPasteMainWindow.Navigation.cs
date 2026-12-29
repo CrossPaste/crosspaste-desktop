@@ -199,6 +199,7 @@ public sealed partial class CrossPasteMainWindow
         ThemeBrushHelper.ApplyFontFamily(HeaderTitleText, fontUri);
         ThemeBrushHelper.ApplyFontFamily(ErrorBannerText, fontUri);
         _toastOverlay.UpdateAppearance(_palette, fontUri);
+        _crossMouseNoticeOverlay.UpdateAppearance(_palette, fontUri);
         _devicesModalOverlay.UpdateAppearance(_palette, fontUri);
         _shortcutsModalOverlay.UpdateAppearance(_palette, fontUri);
         _storageModalOverlay.UpdateAppearance(_palette, fontUri);
@@ -256,7 +257,11 @@ public sealed partial class CrossPasteMainWindow
         PrimaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.Devices, CrossPasteIcon.Devices, compact: false));
         PrimaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.PairingCode, CrossPasteIcon.VpnKey, compact: false));
         PrimaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.Settings, CrossPasteIcon.Settings, compact: false));
-        PrimaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.Extension, CrossPasteIcon.Extension, compact: false));
+        PrimaryNavStack.Children.Add(BuildSidebarRouteRow(
+            MainWindowRoute.Extension,
+            CrossPasteIcon.Extension,
+            compact: false,
+            showBadge: _pluginsStore.CrossMousePromo.ShowExtensionsBadge));
 
         // Bottom secondary group (conditional network_warning + divider + optional TutorialButton + height 34, icon 16, font 13)
         if (_networkProfileStore.IsLikelyBlocking)
@@ -730,6 +735,7 @@ public sealed partial class CrossPasteMainWindow
                 _localeStore,
                 _settingsStore,
                 _notificationStore,
+                _pluginsStore,
                 _router,
                 _palette);
             _activeExtensionHubView = extensionHubView;
@@ -875,6 +881,10 @@ public sealed partial class CrossPasteMainWindow
         if (nextContent is ChangeLogPageView mountedChangeLog)
         {
             mountedChangeLog.MarkChangelogSeenIfNeeded();
+        }
+        else if (nextContent is PluginsPageView)
+        {
+            _pluginsStore.MarkCrossMousePluginsPageViewed();
         }
 
         if (isSameRoute && (savedScrollOffset.HasValue || savedFocusTag is not null) && nextContent is FrameworkElement fe)

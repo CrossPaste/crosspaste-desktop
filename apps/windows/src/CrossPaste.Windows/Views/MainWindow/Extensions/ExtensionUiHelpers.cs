@@ -94,7 +94,8 @@ internal static class ExtensionUiHelpers
         CrossPasteIcon icon,
         IconColorPair iconColor,
         Action onClick,
-        int subtitleMaxLines = 2)
+        int subtitleMaxLines = 2,
+        bool showBadge = false)
     {
         var chevron = new CrossPasteIconView
         {
@@ -104,7 +105,27 @@ internal static class ExtensionUiHelpers
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        var body = CreateRowBody(palette, fontUri, title, subtitle, icon, iconColor, chevron, subtitleMaxLines);
+        FrameworkElement trailing = chevron;
+        if (showBadge)
+        {
+            var trailingRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            trailingRow.Children.Add(new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Error),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            trailingRow.Children.Add(chevron);
+            trailing = trailingRow;
+        }
+
+        var body = CreateRowBody(palette, fontUri, title, subtitle, icon, iconColor, trailing, subtitleMaxLines);
         var btn = CreateInteractiveRowButton(palette, body);
         btn.Click += (_, _) => onClick();
         return btn;

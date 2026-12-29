@@ -2,11 +2,16 @@ import CrossPasteFFI
 import Foundation
 import SwiftUI
 
-// MARK: - Lowest-Priority Contextual CrossMouse Discovery Modal
+// MARK: - Main Window Top Manual-Close Lightweight CrossMouse Notice
 
-/// Lowest-priority in-window modal presenting the contextual CrossMouse discovery prompt when
-/// all host-side eligibility criteria hold and no higher-priority modal is open or pending.
-public struct CrossMousePromoModalOverlay: View {
+/// Non-blocking, manual-close lightweight notice card anchored at the top of the Main Window
+/// (reusing `NotificationToastOverlay`'s compact rounded card language while staying strictly
+/// isolated from global `NotificationStore` so Search/History and Paste panels are never affected).
+///
+/// Defers automatically while the Main Window is hidden/minimized or any pairing confirmation
+/// modal, pairing token popup, or higher-priority modal is open — never stealing focus or forcing
+/// the Main Window open.
+public struct CrossMouseTopNoticeOverlay: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var shortcutsStore: ShortcutsStore
@@ -17,9 +22,9 @@ public struct CrossMousePromoModalOverlay: View {
     @ObservedObject public var pluginsStore: PluginsStore
     @ObservedObject public var router: MainWindowRouter
     public let isWindowVisible: Bool
+    public let topPadding: CGFloat
 
     @Environment(\.crossPasteTheme) private var theme
-    @State private var didPresentModal = false
 
     public init(
         localeStore: LocaleStore,
@@ -31,7 +36,8 @@ public struct CrossMousePromoModalOverlay: View {
         updateStore: UpdateCheckStore,
         pluginsStore: PluginsStore,
         router: MainWindowRouter,
-        isWindowVisible: Bool = true
+        isWindowVisible: Bool = true,
+        topPadding: CGFloat = 36
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
@@ -43,12 +49,16 @@ public struct CrossMousePromoModalOverlay: View {
         self.pluginsStore = pluginsStore
         self.router = router
         self.isWindowVisible = isWindowVisible
+        self.topPadding = topPadding
     }
 
-    private var hasHigherPriorityModal: Bool {
+    private var hasHigherPriorityOverlay: Bool {
         shortcutsStore.activeEditingAction != nil
             || devicesStore.activeDialog != nil
             || devicesStore.snapshot.unverifiedDevice != nil
+            || !PairingTokenCardLogic.visibleTokenCardSessions(
+                from: devicesStore.snapshot.pairingSessions
+            ).isEmpty
             || accountStore.isSignInModalVisible
             || accountStore.snapshot.removedFromAccount
             || storageStore.isMigrating
@@ -57,127 +67,141 @@ public struct CrossMousePromoModalOverlay: View {
             || pluginsStore.pendingUninstallPlugin != nil
     }
 
-    private var hasBlockingModal: Bool {
+    private var isDeferred: Bool {
         if !isWindowVisible {
             return true
         }
         let accessibilityBlocked = shortcutsStore.showGrantAccessibilityDialog
-            || hasHigherPriorityModal
+            || hasHigherPriorityOverlay
             || settingsStore.isAccessibilityStartupPromptPendingOrShowing(
-                hasBlockingModal: hasHigherPriorityModal
+                hasBlockingModal: hasHigherPriorityOverlay
             )
         return accessibilityBlocked
             || settingsStore.isShowingInstallCliPrompt(hasBlockingModal: accessibilityBlocked)
     }
 
+    private var shouldShowNotice: Bool {
+        let promo = pluginsStore.crossMousePromo
+        return promo.showMainWindowNotice
+            && promo.noticeKind != .none
+            && !isDeferred
+    }
+
     public var body: some View {
-        Group {
-            if pluginsStore.crossMousePromo.showContextualModal && !hasBlockingModal {
-                ZStack {
-                    Color.black.opacity(theme.isDark ? 0.56 : 0.34)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            didPresentModal = false
-                            pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
-                        }
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(alignment: .top, spacing: CrossPasteUISize.medium) {
-                            SettingIconBadge(icon: .`extension`, iconColor: theme.iconColors.purple)
-                                .padding(.top, 2)
-                            Text(localeStore.t("crossmouse_promo_modal_title"))
-                                .font(theme.font(size: 18, weight: .semibold))
-                                .foregroundStyle(theme.onSurface)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 0)
-                        }
-
-                        Text(localeStore.t("crossmouse_promo_modal_desc"))
-                            .font(theme.font(size: 13, weight: .regular))
-                            .foregroundStyle(theme.onSurfaceVariant)
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.top, CrossPasteUISize.medium)
-                            .padding(.bottom, CrossPasteUISize.large)
-
-                        Button {
-                            didPresentModal = false
-                            pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
-                            router.navigate(to: .plugins)
-                            pluginsStore.activateOrInstallCrossMouse()
-                        } label: {
-                            Text(
-                                localeStore.t(
-                                    pluginsStore.crossMousePromo.crossmouseBundled
-                                        ? "crossmouse_promo_enable_trial_cta"
-                                        : "crossmouse_promo_install_trial_cta"
-                                )
-                            )
-                                .font(theme.font(size: 13.5, weight: .semibold))
-                                .foregroundStyle(theme.onPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(theme.primary)
-                                )
-                        }
-                        .buttonStyle(.plain)
-
-                        HStack(spacing: CrossPasteUISize.tiny) {
-                            CrossPasteDialogButton(
-                                title: localeStore.t("crossmouse_promo_dont_show_again"),
-                                type: .text
-                            ) {
-                                didPresentModal = false
-                                pluginsStore.dismissCrossMousePromo(dontShowAgain: true)
-                            }
-                            Spacer(minLength: 0)
-                            CrossPasteDialogButton(
-                                title: localeStore.t("later"),
-                                type: .text
-                            ) {
-                                didPresentModal = false
-                                pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
-                            }
-                        }
-                        .padding(.top, CrossPasteUISize.small2X)
-                    }
-                    .padding(CrossPasteUISize.xLarge)
-                    .frame(width: 368)
-                    .background(
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .fill(theme.surfaceContainerHigh)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .stroke(theme.outlineVariant, lineWidth: 1)
-                    )
-                    .shadow(
-                        color: Color.black.opacity(theme.isDark ? 0.45 : 0.18),
-                        radius: 24,
-                        x: 0,
-                        y: 10
-                    )
-                    .padding(24)
-                }
-                .transition(.opacity)
-                .onAppear {
-                    didPresentModal = true
-                    pluginsStore.markCrossMousePromoShown()
-                }
+        let visible = shouldShowNotice
+        VStack(spacing: 0) {
+            if visible {
+                noticeCard(
+                    kind: pluginsStore.crossMousePromo.noticeKind,
+                    isBundled: pluginsStore.crossMousePromo.crossmouseBundled
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .onChange(of: pluginsStore.crossMousePromo.showContextualModal) { _, shouldShow in
-            if !shouldShow {
-                didPresentModal = false
+        .padding(.top, topPadding)
+        .padding(.horizontal, CrossPasteUISize.medium)
+        .frame(maxWidth: 396)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: visible)
+        .allowsHitTesting(visible)
+    }
+
+    private func noticeCard(kind: CrossMousePromoKind, isBundled: Bool) -> some View {
+        let isOwned = kind == .ownedInstall
+        let titleKey = isOwned ? "crossmouse_notice_owned_title" : "crossmouse_notice_trial_title"
+        let descKey = if isOwned {
+            isBundled ? "crossmouse_notice_owned_bundled_desc" : "crossmouse_notice_owned_install_desc"
+        } else {
+            isBundled ? "crossmouse_notice_trial_bundled_desc" : "crossmouse_notice_trial_install_desc"
+        }
+        let ctaKey = if isOwned {
+            isBundled ? "crossmouse_owned_enable_cta" : "crossmouse_owned_install_cta"
+        } else {
+            isBundled ? "crossmouse_notice_try_cta" : "crossmouse_owned_install_cta"
+        }
+
+        return VStack(alignment: .leading, spacing: CrossPasteUISize.small2X) {
+            HStack(alignment: .top, spacing: CrossPasteUISize.small2X) {
+                SettingIconBadge(
+                    icon: .`extension`,
+                    iconColor: theme.iconColors.purple,
+                    isSmall: true
+                )
+                .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(localeStore.t(titleKey))
+                        .font(theme.font(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.onSurface)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text(localeStore.t(descKey))
+                        .font(theme.font(size: 12, weight: .regular))
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                NoticeCloseButton(tooltip: localeStore.t("close")) {
+                    pluginsStore.dismissCrossMouseNotice()
+                }
+                .padding(.top, -4)
+                .padding(.trailing, -4)
+            }
+
+            HStack {
+                Spacer(minLength: 0)
+                Button {
+                    pluginsStore.completeCrossMouseNoticeAction()
+                    router.navigate(to: .plugins)
+                    pluginsStore.activateOrInstallCrossMouse()
+                } label: {
+                    Text(localeStore.t(ctaKey))
+                        .font(theme.font(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.onPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(theme.primary))
+                }
+                .buttonStyle(.plain)
             }
         }
-        .onChange(of: isWindowVisible) { _, visible in
-            if !visible && didPresentModal {
-                didPresentModal = false
-                pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(theme.sectionCardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(isOwned ? theme.primary.opacity(0.32) : theme.outlineVariant, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(theme.isDark ? 0.45 : 0.14), radius: 12, x: 0, y: 4)
+    }
+}
+
+private struct NoticeCloseButton: View {
+    let tooltip: String
+    let action: () -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            CrossPasteIconView(.close, size: 14)
+                .foregroundStyle(isHovered ? theme.onSurface : theme.onSurfaceVariant)
+                .frame(width: 28, height: 28)
+                .background(
+                    Circle()
+                        .fill(isHovered ? theme.onSurface.opacity(0.08) : Color.clear)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(tooltip)
+        .accessibilityLabel(tooltip)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = hovering
             }
         }
     }
@@ -279,7 +303,7 @@ struct CrossMouseDevicesBannerCard: View {
                             if isOwned {
                                 pluginsStore.dismissCrossMouseOwnedPrompt()
                             } else {
-                                pluginsStore.dismissCrossMousePromo(dontShowAgain: true)
+                                pluginsStore.dismissCrossMouseNotice()
                             }
                         } label: {
                             CrossPasteIconView(.close, size: 15)
@@ -316,6 +340,7 @@ struct CrossMouseDevicesBannerCard: View {
                         }
                     } else {
                         Button {
+                            pluginsStore.completeCrossMouseNoticeAction()
                             router.navigate(to: .plugins)
                             pluginsStore.activateOrInstallCrossMouse()
                         } label: {

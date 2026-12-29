@@ -1622,7 +1622,7 @@ internal static class DevicesPagesBuilder
             }
             else
             {
-                ctx.PluginsStore.DismissCrossMousePromo(dontShowAgain: true);
+                ctx.PluginsStore.DismissCrossMouseNotice();
             }
         };
         Grid.SetColumn(closeBtn, 2);
@@ -1719,6 +1719,7 @@ internal static class DevicesPagesBuilder
             };
             ctaBtn.Click += (_, _) =>
             {
+                ctx.PluginsStore.CompleteCrossMouseNoticeAction();
                 ctx.Router.Navigate(MainWindowRoute.Plugins);
                 ctx.PluginsStore.ActivateOrInstallCrossMouse();
             };

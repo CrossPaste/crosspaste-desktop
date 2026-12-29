@@ -64,7 +64,9 @@ public final class PluginsStore: ObservableObject {
             crossmouseBundled: false,
             hasCrossmouseEntitlement: false,
             onlineDesktopCount: 1,
-            showContextualModal: false,
+            showExtensionsBadge: false,
+            showMainWindowNotice: false,
+            noticeKind: .none,
             devicesBannerKind: .none,
             pluginsCardKind: .none,
             installUrl: "https://crosspaste.com/en/crossmouse"
@@ -357,12 +359,12 @@ public final class PluginsStore: ObservableObject {
         }
     }
 
-    /// Records that the contextual CrossMouse discovery modal actually became visible on screen
-    /// for the current major release.
-    public func markCrossMousePromoShown() {
+    /// Marks the Plugins page as viewed once, permanently clearing the Extensions / Plugins
+    /// navigation red-dot badge off the main thread.
+    public func markCrossMousePluginsPageViewed() {
         guard let host else { return }
         managementQueue.async { [weak self] in
-            let snapshot = try? host.markCrossmousePromoShown()
+            let snapshot = try? host.markCrossmousePluginsPageViewed()
             Task { @MainActor [weak self] in
                 guard let self, let snapshot else { return }
                 self.applyPromo(snapshot: snapshot)
@@ -370,12 +372,25 @@ public final class PluginsStore: ObservableObject {
         }
     }
 
-    /// Dismisses the contextual CrossMouse discovery modal (for the current major release, or
-    /// permanently when `dontShowAgain` is true) off the main thread.
-    public func dismissCrossMousePromo(dontShowAgain: Bool) {
+    /// Permanently dismisses the once-in-a-lifetime Main Window top notice (and Devices banner)
+    /// off the main thread.
+    public func dismissCrossMouseNotice() {
         guard let host else { return }
         managementQueue.async { [weak self] in
-            let snapshot = try? host.dismissCrossmousePromo(dontShowAgain: dontShowAgain)
+            let snapshot = try? host.dismissCrossmouseNotice()
+            Task { @MainActor [weak self] in
+                guard let self, let snapshot else { return }
+                self.applyPromo(snapshot: snapshot)
+            }
+        }
+    }
+
+    /// Completes the once-in-a-lifetime Main Window top notice when its primary CTA is clicked
+    /// off the main thread.
+    public func completeCrossMouseNoticeAction() {
+        guard let host else { return }
+        managementQueue.async { [weak self] in
+            let snapshot = try? host.completeCrossmouseNoticeAction()
             Task { @MainActor [weak self] in
                 guard let self, let snapshot else { return }
                 self.applyPromo(snapshot: snapshot)

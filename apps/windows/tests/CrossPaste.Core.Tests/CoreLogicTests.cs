@@ -958,8 +958,9 @@ internal sealed class FakeHost : ICrossPasteHost
     public Action<string>? OnOpenServicePluginSettings { get; set; }
     public Func<string, PluginListSnapshot>? OnRestartServicePlugin { get; set; }
     public Func<CrossMousePromoSnapshot>? OnCurrentCrossmousePromo { get; set; }
-    public Func<CrossMousePromoSnapshot>? OnMarkCrossmousePromoShown { get; set; }
-    public Func<bool, CrossMousePromoSnapshot>? OnDismissCrossmousePromo { get; set; }
+    public Func<CrossMousePromoSnapshot>? OnMarkCrossmousePluginsPageViewed { get; set; }
+    public Func<CrossMousePromoSnapshot>? OnDismissCrossmouseNotice { get; set; }
+    public Func<CrossMousePromoSnapshot>? OnCompleteCrossmouseNoticeAction { get; set; }
     public Func<CrossMousePromoSnapshot>? OnDismissCrossmouseOwnedPrompt { get; set; }
     public Func<OfficialPluginsSnapshot>? OnCurrentOfficialPlugins { get; set; }
     public Func<bool, OfficialPluginsSnapshot>? OnRefreshOfficialPlugins { get; set; }
@@ -1016,14 +1017,19 @@ internal sealed class FakeHost : ICrossPasteHost
         return handle;
     }
 
-    public CrossMousePromoSnapshot MarkCrossmousePromoShown() =>
-        OnMarkCrossmousePromoShown is not null
-            ? OnMarkCrossmousePromoShown()
+    public CrossMousePromoSnapshot MarkCrossmousePluginsPageViewed() =>
+        OnMarkCrossmousePluginsPageViewed is not null
+            ? OnMarkCrossmousePluginsPageViewed()
             : CurrentCrossmousePromo();
 
-    public CrossMousePromoSnapshot DismissCrossmousePromo(bool dontShowAgain) =>
-        OnDismissCrossmousePromo is not null
-            ? OnDismissCrossmousePromo(dontShowAgain)
+    public CrossMousePromoSnapshot DismissCrossmouseNotice() =>
+        OnDismissCrossmouseNotice is not null
+            ? OnDismissCrossmouseNotice()
+            : CurrentCrossmousePromo();
+
+    public CrossMousePromoSnapshot CompleteCrossmouseNoticeAction() =>
+        OnCompleteCrossmouseNoticeAction is not null
+            ? OnCompleteCrossmouseNoticeAction()
             : CurrentCrossmousePromo();
 
     public CrossMousePromoSnapshot DismissCrossmouseOwnedPrompt() =>

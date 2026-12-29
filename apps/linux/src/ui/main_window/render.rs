@@ -20,6 +20,7 @@ impl MainWindowController {
         self.render_content();
         self.rebuild_devices_modal_for_appearance();
         self.render_token_overlay();
+        self.render_crossmouse_notice();
         if self
             .active_token_popup
             .borrow()
@@ -86,6 +87,12 @@ impl MainWindowController {
             ),
         ];
 
+        let show_extensions_badge = self
+            .stores
+            .plugins
+            .borrow()
+            .crossmouse_promo()
+            .show_extensions_badge;
         for (key, route, icon) in primary_items {
             let ctrl = self.clone();
             let btn = build_sidebar_button(
@@ -93,7 +100,7 @@ impl MainWindowController {
                 icon,
                 active_root == route,
                 false,
-                false,
+                route == MainWindowRoute::Extension && show_extensions_badge,
                 false,
                 Box::new(move || ctrl.navigate_and_clear_stack(route, None)),
             );
@@ -666,10 +673,6 @@ impl MainWindowController {
                 ActiveAppModal::AccountRemovedNotice => self.dismiss_account_removed_notice(),
                 _ => self.close_app_modal(),
             }
-            return;
-        }
-        if self.rendered_crossmouse_promo_modal.get() {
-            self.spawn_dismiss_crossmouse_promo(false);
         }
     }
 
@@ -707,7 +710,6 @@ impl MainWindowController {
         }
         *self.rendered_devices_dialog.borrow_mut() = None;
         self.rendered_app_modal_seq.set(None);
-        self.rendered_crossmouse_promo_modal.set(false);
         self.render_devices_modal();
     }
 
@@ -724,7 +726,6 @@ impl MainWindowController {
             // completion can still cleanly dismiss itself.
             *self.rendered_devices_dialog.borrow_mut() = None;
             self.rendered_app_modal_seq.set(None);
-            self.rendered_crossmouse_promo_modal.set(false);
             self.run_app_modal_cleanup();
             self.active_set_shortcut_modal.borrow_mut().take();
             *self.active_add_device_modal.borrow_mut() = None;
@@ -735,6 +736,7 @@ impl MainWindowController {
             {
                 modal.update_from_snapshot(self, dev);
                 self.set_devices_modal_visible(true);
+                self.render_crossmouse_notice();
                 return;
             }
 
@@ -744,6 +746,7 @@ impl MainWindowController {
             self.devices_modal_host.append(&widget);
             *self.active_pairing_modal.borrow_mut() = Some(modal);
             self.set_devices_modal_visible(true);
+            self.render_crossmouse_notice();
             return;
         }
 
@@ -752,13 +755,13 @@ impl MainWindowController {
 
         if let Some(dialog) = self.active_devices_dialog.borrow().clone() {
             self.rendered_app_modal_seq.set(None);
-            self.rendered_crossmouse_promo_modal.set(false);
             self.run_app_modal_cleanup();
             self.active_set_shortcut_modal.borrow_mut().take();
             if self.rendered_devices_dialog.borrow().as_ref() == Some(&dialog)
                 && self.devices_modal_host.first_child().is_some()
             {
                 self.set_devices_modal_visible(true);
+                self.render_crossmouse_notice();
                 return;
             }
 
@@ -776,6 +779,7 @@ impl MainWindowController {
                         .map(|s| s.local_device.clone())
                     else {
                         self.set_devices_modal_visible(false);
+                        self.render_crossmouse_notice();
                         return;
                     };
                     devices_pages::build_current_device_modal(self, &local)
@@ -795,6 +799,7 @@ impl MainWindowController {
 
             self.devices_modal_host.append(&card_widget);
             self.set_devices_modal_visible(true);
+            self.render_crossmouse_notice();
             return;
         }
 
@@ -803,12 +808,12 @@ impl MainWindowController {
 
         let app_modal = self.active_app_modal.borrow().clone();
         if let Some(app_modal) = app_modal {
-            self.rendered_crossmouse_promo_modal.set(false);
             let seq = self.app_modal_seq.get();
             if self.rendered_app_modal_seq.get() == Some(seq)
                 && self.devices_modal_host.first_child().is_some()
             {
                 self.set_devices_modal_visible(true);
+                self.render_crossmouse_notice();
                 return;
             }
 
@@ -862,6 +867,7 @@ impl MainWindowController {
             self.set_app_modal_cleanup(cleanup);
             self.devices_modal_host.append(&card_widget);
             self.set_devices_modal_visible(true);
+            self.render_crossmouse_notice();
             return;
         }
 
@@ -870,32 +876,33 @@ impl MainWindowController {
         self.active_account_sign_in_modal.borrow_mut().take();
         self.rendered_app_modal_seq.set(None);
 
-        let show_promo_modal = self.window.is_visible()
-            && self
-                .stores
-                .plugins
-                .borrow()
-                .crossmouse_promo()
-                .show_contextual_modal;
-        if show_promo_modal {
-            if self.rendered_crossmouse_promo_modal.get()
-                && self.devices_modal_host.first_child().is_some()
-            {
-                self.set_devices_modal_visible(true);
-                return;
-            }
-            clear_box(&self.devices_modal_host);
-            let card_widget = secondary_pages::build_crossmouse_promo_modal(self);
-            self.devices_modal_host.append(&card_widget);
-            self.rendered_crossmouse_promo_modal.set(true);
-            self.set_devices_modal_visible(true);
-            self.spawn_mark_crossmouse_promo_shown();
-            return;
-        }
-
-        self.rendered_crossmouse_promo_modal.set(false);
         clear_box(&self.devices_modal_host);
         self.set_devices_modal_visible(false);
+        self.render_crossmouse_notice();
+    }
+
+    pub fn render_crossmouse_notice(self: &Rc<Self>) {
+        use crosspaste_ui_core::CrossMousePromoKind;
+        let deferred = !self.window.is_visible()
+            || self.devices_modal_open.get()
+            || self.token_overlay_host.is_visible();
+        let promo = self.stores.plugins.borrow().crossmouse_promo().clone();
+        let should_show = !deferred
+            && promo.show_main_window_notice
+            && promo.notice_kind != CrossMousePromoKind::None;
+
+        clear_box(&self.crossmouse_notice_host);
+        if should_show {
+            let card = secondary_pages::build_crossmouse_top_notice(
+                self,
+                promo.notice_kind,
+                promo.crossmouse_bundled,
+            );
+            self.crossmouse_notice_host.append(&card);
+            self.crossmouse_notice_host.set_visible(true);
+        } else {
+            self.crossmouse_notice_host.set_visible(false);
+        }
     }
 
     pub fn render_token_overlay(self: &Rc<Self>) {
@@ -912,6 +919,7 @@ impl MainWindowController {
             clear_box(&self.token_overlay_host);
             *self.active_token_popup.borrow_mut() = None;
             self.token_overlay_host.set_visible(false);
+            self.render_crossmouse_notice();
             return;
         }
 
@@ -921,6 +929,7 @@ impl MainWindowController {
         {
             active.update_countdowns(self);
             self.token_overlay_host.set_visible(true);
+            self.render_crossmouse_notice();
             return;
         }
 
@@ -930,6 +939,7 @@ impl MainWindowController {
         self.token_overlay_host.append(&widget);
         *self.active_token_popup.borrow_mut() = Some(active);
         self.token_overlay_host.set_visible(true);
+        self.render_crossmouse_notice();
         if has_pin {
             self.ensure_pairing_countdown_timer();
         }

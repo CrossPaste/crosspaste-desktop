@@ -218,9 +218,6 @@ impl AppHost {
             pre_subscribed_plugin_notifications,
         );
         let crossmouse_promo = CrossMousePromoService::new(
-            &user_dir,
-            first_launch,
-            env!("CARGO_PKG_VERSION"),
             app.official_plugin_manager().is_store_managed(),
             devices.clone(),
             plugins.clone(),

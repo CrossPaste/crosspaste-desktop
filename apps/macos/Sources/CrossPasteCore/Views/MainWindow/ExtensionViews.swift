@@ -8,20 +8,24 @@ public struct ExtensionHubView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var notificationStore: NotificationStore
+    @ObservedObject public var pluginsStore: PluginsStore
     @ObservedObject public var router: MainWindowRouter
 
     @Environment(\.crossPasteTheme) private var theme
     @State private var isProxyExpanded = false
 
+    @MainActor
     public init(
         localeStore: LocaleStore,
         settingsStore: SettingsStore,
         notificationStore: NotificationStore,
+        pluginsStore: PluginsStore? = nil,
         router: MainWindowRouter
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
         self.notificationStore = notificationStore
+        self.pluginsStore = pluginsStore ?? PluginsStore()
         self.router = router
     }
 
@@ -72,7 +76,8 @@ public struct ExtensionHubView: View {
                         title: localeStore.t("plugins"),
                         subtitle: localeStore.t("plugins_desc"),
                         icon: .extension,
-                        iconColor: theme.iconColors.purple
+                        iconColor: theme.iconColors.purple,
+                        showBadge: pluginsStore.crossMousePromo.showExtensionsBadge
                     ) {
                         router.navigate(to: .plugins)
                     }
@@ -89,6 +94,7 @@ private struct ExtensionNavRow: View {
     let subtitle: String
     let icon: CrossPasteIcon
     let iconColor: IconColorPair
+    var showBadge: Bool = false
     let action: () -> Void
 
     @Environment(\.crossPasteTheme) private var theme
@@ -109,6 +115,11 @@ private struct ExtensionNavRow: View {
                         .lineLimit(2)
                 }
                 Spacer(minLength: CrossPasteUISize.tiny)
+                if showBadge {
+                    Circle()
+                        .fill(theme.error)
+                        .frame(width: 6, height: 6)
+                }
                 CrossPasteIconView(.chevronRight, size: 20)
                     .foregroundStyle(theme.onSurfaceVariant)
             }
@@ -1312,8 +1323,9 @@ public struct PluginsExtensionView: View {
             }
         }
         .onAppear {
-            // Opening the page picks up plugins copied in since the last scan (Kotlin PluginsContentView.kt)
-            // and checks official plugin release metadata (cached for 15 minutes unless Reload is clicked).
+            // Opening the page clears the Extensions/Plugins red-dot badge permanently, picks up
+            // plugins copied in since the last scan, and checks official plugin release metadata.
+            pluginsStore.markCrossMousePluginsPageViewed()
             pluginsStore.reload(refreshCatalogForce: false)
         }
         .onDisappear {

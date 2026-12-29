@@ -2625,12 +2625,14 @@ fn crossmouse_promo_host_tracks_dismissal_locale_url_and_releases_listener_on_sh
     let host = start_test_host(dir.path(), 0);
 
     // Without CrossMouse installed and with a single local desktop, Plugins shows TrialDiscovery
-    // while contextual modal and Devices banner remain off.
+    // and Extensions shows the red-dot badge while top notice and Devices banner remain off.
     let initial = host.current_crossmouse_promo().unwrap();
     assert!(!initial.crossmouse_installed);
     assert!(!initial.has_crossmouse_entitlement);
     assert_eq!(initial.online_desktop_count, 1);
-    assert!(!initial.show_contextual_modal);
+    assert!(initial.show_extensions_badge);
+    assert!(!initial.show_main_window_notice);
+    assert_eq!(initial.notice_kind, CrossMousePromoKind::None);
     assert_eq!(initial.devices_banner_kind, CrossMousePromoKind::None);
     assert_eq!(
         initial.plugins_card_kind,
@@ -2663,9 +2665,16 @@ fn crossmouse_promo_host_tracks_dismissal_locale_url_and_releases_listener_on_sh
         "https://crosspaste.com/crossmouse"
     );
 
+    // Visiting Plugins page clears the Extensions/Plugins red-dot badge permanently.
+    let initial = host.current_crossmouse_promo().unwrap();
+    assert!(initial.show_extensions_badge);
+    let after_view = host.mark_crossmouse_plugins_page_viewed().unwrap();
+    assert!(!after_view.show_extensions_badge);
+
     // Persisted dismissal updates `state.json` cleanly without breaking `CrossMousePromoSnapshot`.
-    let after_dismiss = host.dismiss_crossmouse_promo(true).unwrap();
-    assert!(!after_dismiss.show_contextual_modal);
+    let after_dismiss = host.dismiss_crossmouse_notice().unwrap();
+    assert!(!after_dismiss.show_main_window_notice);
+    assert_eq!(after_dismiss.notice_kind, CrossMousePromoKind::None);
     let after_owned_dismiss = host.dismiss_crossmouse_owned_prompt().unwrap();
     assert_eq!(
         after_owned_dismiss.devices_banner_kind,
@@ -2685,12 +2694,11 @@ fn crossmouse_promo_host_tracks_dismissal_locale_url_and_releases_listener_on_sh
     let promo_state = state
         .crossmouse_promo
         .expect("crossmouse_promo persisted to state.json");
+    assert!(promo_state.plugins_page_viewed);
     assert!(promo_state.permanently_dismissed);
     assert!(promo_state.owned_prompt_dismissed);
-    assert_eq!(
-        promo_state.last_shown_major_version,
-        parse_app_major_version(env!("CARGO_PKG_VERSION"))
-    );
+    assert!(promo_state.main_window_notice_completed);
+    assert!(!promo_state.main_window_notice_pending);
 
     host.shutdown();
     let drop_deadline = Instant::now() + Duration::from_secs(3);
@@ -2704,7 +2712,7 @@ fn crossmouse_promo_host_tracks_dismissal_locale_url_and_releases_listener_on_sh
 }
 
 #[test]
-fn crossmouse_promo_dismissal_and_mark_shown_succeed_even_when_state_persistence_fails() {
+fn crossmouse_promo_commands_succeed_even_when_state_persistence_fails() {
     let dir = tempfile::tempdir().unwrap();
     let host = start_test_host(dir.path(), 0);
 
@@ -2713,12 +2721,15 @@ fn crossmouse_promo_dismissal_and_mark_shown_succeed_even_when_state_persistence
     let _ = std::fs::remove_file(&state_path);
     std::fs::create_dir_all(&state_path).unwrap();
 
-    // All three commands must fall back cleanly to in-memory state instead of returning Err.
-    let marked = host.mark_crossmouse_promo_shown().unwrap();
-    assert!(!marked.show_contextual_modal);
+    // All commands must fall back cleanly to in-memory state instead of returning Err.
+    let viewed = host.mark_crossmouse_plugins_page_viewed().unwrap();
+    assert!(!viewed.show_extensions_badge);
 
-    let dismissed = host.dismiss_crossmouse_promo(true).unwrap();
-    assert!(!dismissed.show_contextual_modal);
+    let completed = host.complete_crossmouse_notice_action().unwrap();
+    assert!(!completed.show_main_window_notice);
+
+    let dismissed = host.dismiss_crossmouse_notice().unwrap();
+    assert!(!dismissed.show_main_window_notice);
     assert_eq!(dismissed.devices_banner_kind, CrossMousePromoKind::None);
 
     let owned_dismissed = host.dismiss_crossmouse_owned_prompt().unwrap();

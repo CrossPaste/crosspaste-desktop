@@ -155,6 +155,15 @@ impl MainWindowController {
         main_row.append(&right_col);
         overlay.set_child(Some(&main_row));
 
+        // Main-window-only manual-close lightweight CrossMouse notice overlay
+        // (anchored below 64px decoration bar, centered, strictly isolated from toast_stack)
+        let crossmouse_notice_host = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        crossmouse_notice_host.set_halign(gtk4::Align::Center);
+        crossmouse_notice_host.set_valign(gtk4::Align::Start);
+        crossmouse_notice_host.set_margin_top(MainWindowMetrics::WINDOW_DECORATION_HEIGHT + 6);
+        crossmouse_notice_host.set_visible(false);
+        overlay.add_overlay(&crossmouse_notice_host);
+
         // Toast overlay (below 64px decoration bar, centered, 280..400px)
         let toast_stack = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         toast_stack.set_halign(gtk4::Align::Center);
@@ -222,6 +231,7 @@ impl MainWindowController {
             content_container,
             content_bottom_bar_host,
             content_fab_host,
+            crossmouse_notice_host,
             toast_stack,
             persistent_toast_count: Rc::new(Cell::new(0)),
             drop_overlay,
@@ -258,7 +268,6 @@ impl MainWindowController {
             active_app_modal: RefCell::new(None),
             app_modal_seq: Cell::new(0),
             rendered_app_modal_seq: Cell::new(None),
-            rendered_crossmouse_promo_modal: Cell::new(false),
             app_modal_cleanup: RefCell::new(None),
             active_add_device_modal: RefCell::new(None),
             add_device_dialog_seq: Cell::new(0),
@@ -360,10 +369,6 @@ impl MainWindowController {
                             }
                             _ => ctrl.close_app_modal(),
                         }
-                        return glib::Propagation::Stop;
-                    }
-                    if ctrl.rendered_crossmouse_promo_modal.get() {
-                        ctrl.spawn_dismiss_crossmouse_promo(false);
                         return glib::Propagation::Stop;
                     }
                     if ctrl.router.borrow().can_navigate_back() {

@@ -167,7 +167,7 @@ public struct MainWindowView: View {
                 notificationStore: notificationStore
             )
 
-            CrossMousePromoModalOverlay(
+            CrossMouseTopNoticeOverlay(
                 localeStore: localeStore,
                 settingsStore: settingsStore,
                 shortcutsStore: shortcutsStore,
@@ -248,7 +248,12 @@ public struct MainWindowView: View {
                         sidebarButton(route: .devices, icon: .devices, compact: false)
                         sidebarButton(route: .pairingCode, icon: .vpnKey, compact: false)
                         sidebarButton(route: .settings, icon: .settings, compact: false)
-                        sidebarButton(route: .extension, icon: .extension, compact: false)
+                        sidebarButton(
+                            route: .extension,
+                            icon: .extension,
+                            compact: false,
+                            showBadge: pluginsStore.crossMousePromo.showExtensionsBadge
+                        )
                     }
                     .padding(.horizontal, 8)
 
@@ -564,6 +569,7 @@ public struct MainWindowView: View {
                 localeStore: localeStore,
                 settingsStore: settingsStore,
                 notificationStore: notificationStore,
+                pluginsStore: pluginsStore,
                 router: router
             )
         case .ocrSettings:

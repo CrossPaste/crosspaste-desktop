@@ -102,7 +102,9 @@ extension AppHostProtocol {
             crossmouseBundled: false,
             hasCrossmouseEntitlement: false,
             onlineDesktopCount: 1,
-            showContextualModal: false,
+            showExtensionsBadge: false,
+            showMainWindowNotice: false,
+            noticeKind: .none,
             devicesBannerKind: .none,
             pluginsCardKind: .none,
             installUrl: "https://crosspaste.com/en/crossmouse"
@@ -115,11 +117,15 @@ extension AppHostProtocol {
         throw NSError(domain: "CrossPasteTests", code: 0)
     }
 
-    public func markCrossmousePromoShown() throws -> CrossMousePromoSnapshot {
+    public func markCrossmousePluginsPageViewed() throws -> CrossMousePromoSnapshot {
         try currentCrossmousePromo()
     }
 
-    public func dismissCrossmousePromo(dontShowAgain: Bool) throws -> CrossMousePromoSnapshot {
+    public func dismissCrossmouseNotice() throws -> CrossMousePromoSnapshot {
+        try currentCrossmousePromo()
+    }
+
+    public func completeCrossmouseNoticeAction() throws -> CrossMousePromoSnapshot {
         try currentCrossmousePromo()
     }
 

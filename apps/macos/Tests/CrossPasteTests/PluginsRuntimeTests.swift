@@ -283,37 +283,69 @@ final class PluginsRuntimeTests: XCTestCase {
         store.detach()
     }
 
-    func testCrossMousePromoAttachDismissOwnedPromptAndOpenInstallUrl() async {
+    func testCrossMousePromoAttachBadgeNoticeDismissAndOwnedPrompt() async {
         let host = PluginsProbeHost()
         host.currentPromoSnapshot = CrossMousePromoSnapshot(
             revision: 2,
             crossmouseInstalled: false,
-            crossmouseBundled: false,
+            crossmouseBundled: true,
             hasCrossmouseEntitlement: false,
             onlineDesktopCount: 2,
-            showContextualModal: true,
+            showExtensionsBadge: true,
+            showMainWindowNotice: true,
+            noticeKind: .trialDiscovery,
             devicesBannerKind: .trialDiscovery,
             pluginsCardKind: .trialDiscovery,
             installUrl: "https://crosspaste.com/crossmouse"
         )
-        host.dismissedPromoSnapshot = CrossMousePromoSnapshot(
+        host.viewedPluginsPageSnapshot = CrossMousePromoSnapshot(
             revision: 3,
             crossmouseInstalled: false,
-            crossmouseBundled: false,
+            crossmouseBundled: true,
             hasCrossmouseEntitlement: false,
             onlineDesktopCount: 2,
-            showContextualModal: false,
+            showExtensionsBadge: false,
+            showMainWindowNotice: true,
+            noticeKind: .trialDiscovery,
+            devicesBannerKind: .trialDiscovery,
+            pluginsCardKind: .trialDiscovery,
+            installUrl: "https://crosspaste.com/crossmouse"
+        )
+        host.completedNoticeActionSnapshot = CrossMousePromoSnapshot(
+            revision: 4,
+            crossmouseInstalled: false,
+            crossmouseBundled: true,
+            hasCrossmouseEntitlement: false,
+            onlineDesktopCount: 2,
+            showExtensionsBadge: false,
+            showMainWindowNotice: false,
+            noticeKind: .none,
+            devicesBannerKind: .trialDiscovery,
+            pluginsCardKind: .trialDiscovery,
+            installUrl: "https://crosspaste.com/crossmouse"
+        )
+        host.dismissedNoticeSnapshot = CrossMousePromoSnapshot(
+            revision: 5,
+            crossmouseInstalled: false,
+            crossmouseBundled: true,
+            hasCrossmouseEntitlement: false,
+            onlineDesktopCount: 2,
+            showExtensionsBadge: false,
+            showMainWindowNotice: false,
+            noticeKind: .none,
             devicesBannerKind: .none,
             pluginsCardKind: .trialDiscovery,
             installUrl: "https://crosspaste.com/crossmouse"
         )
         host.dismissedOwnedSnapshot = CrossMousePromoSnapshot(
-            revision: 4,
+            revision: 6,
             crossmouseInstalled: false,
-            crossmouseBundled: false,
+            crossmouseBundled: true,
             hasCrossmouseEntitlement: true,
             onlineDesktopCount: 1,
-            showContextualModal: false,
+            showExtensionsBadge: false,
+            showMainWindowNotice: false,
+            noticeKind: .none,
             devicesBannerKind: .none,
             pluginsCardKind: .ownedInstall,
             installUrl: "https://crosspaste.com/crossmouse"
@@ -324,37 +356,47 @@ final class PluginsRuntimeTests: XCTestCase {
         store.urlOpener = { url in openedURLs.append(url) }
 
         store.attach(host: host)
-        XCTAssertTrue(store.crossMousePromo.showContextualModal)
+        XCTAssertTrue(store.crossMousePromo.showExtensionsBadge)
+        XCTAssertTrue(store.crossMousePromo.showMainWindowNotice)
+        XCTAssertEqual(store.crossMousePromo.noticeKind, .trialDiscovery)
         XCTAssertEqual(store.crossMousePromo.devicesBannerKind, .trialDiscovery)
         XCTAssertEqual(store.crossMousePromo.pluginsCardKind, .trialDiscovery)
 
         store.openCrossMouseInstallURL()
         XCTAssertEqual(openedURLs.map(\.absoluteString), ["https://crosspaste.com/crossmouse"])
 
-        store.markCrossMousePromoShown()
-        let shownDeadline = Date().addingTimeInterval(2.0)
-        while host.markPromoShownCallCount == 0 && Date() < shownDeadline {
+        store.markCrossMousePluginsPageViewed()
+        let viewDeadline = Date().addingTimeInterval(2.0)
+        while store.crossMousePromo.revision != 3 && Date() < viewDeadline {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        XCTAssertEqual(host.markPromoShownCallCount, 1)
-        XCTAssertTrue(store.crossMousePromo.showContextualModal)
+        XCTAssertEqual(host.markPluginsPageViewedCallCount, 1)
+        XCTAssertFalse(store.crossMousePromo.showExtensionsBadge)
+        XCTAssertTrue(store.crossMousePromo.showMainWindowNotice)
 
-        store.dismissCrossMousePromo(dontShowAgain: true)
-        let dismissDeadline = Date().addingTimeInterval(2.0)
-        while store.crossMousePromo.revision != 3 && Date() < dismissDeadline {
+        store.completeCrossMouseNoticeAction()
+        let actionDeadline = Date().addingTimeInterval(2.0)
+        while store.crossMousePromo.revision != 4 && Date() < actionDeadline {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        XCTAssertEqual(store.crossMousePromo.revision, 3)
-        XCTAssertEqual(host.lastDismissPromoDontShowAgain, true)
-        XCTAssertFalse(store.crossMousePromo.showContextualModal)
+        XCTAssertEqual(host.completeNoticeActionCallCount, 1)
+        XCTAssertFalse(store.crossMousePromo.showMainWindowNotice)
+        XCTAssertEqual(store.crossMousePromo.noticeKind, .none)
+
+        store.dismissCrossMouseNotice()
+        let dismissDeadline = Date().addingTimeInterval(2.0)
+        while store.crossMousePromo.revision != 5 && Date() < dismissDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(host.dismissNoticeCallCount, 1)
+        XCTAssertFalse(store.crossMousePromo.showMainWindowNotice)
         XCTAssertEqual(store.crossMousePromo.devicesBannerKind, .none)
 
         store.dismissCrossMouseOwnedPrompt()
         let ownedDeadline = Date().addingTimeInterval(2.0)
-        while store.crossMousePromo.revision != 4 && Date() < ownedDeadline {
+        while store.crossMousePromo.revision != 6 && Date() < ownedDeadline {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        XCTAssertEqual(store.crossMousePromo.revision, 4)
         XCTAssertEqual(host.dismissOwnedPromptCallCount, 1)
         XCTAssertEqual(store.crossMousePromo.pluginsCardKind, .ownedInstall)
         store.detach()
@@ -546,7 +588,9 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     var restartedSnapshot = PluginListSnapshot(revision: 4, pluginsDirectory: "/tmp/plugins", plugins: [])
     var runResult = PluginRunResult(openedUrl: nil)
     var currentPromoSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
-    var dismissedPromoSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
+    var viewedPluginsPageSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
+    var completedNoticeActionSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
+    var dismissedNoticeSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
     var dismissedOwnedSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
     var currentOfficialSnapshot = PluginsStore.defaultOfficialPluginsSnapshot()
     var installOutcome: OfficialPluginInstallOutcome?
@@ -559,11 +603,12 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     var lastRunPasteId: Int64?
     var lastRunActionId: String?
     var lastRestartedPath: String?
-    var lastDismissPromoDontShowAgain: Bool?
     var lastInstalledOfficialPluginId: String?
     var lastCancelledOfficialPluginId: String?
     var lastUninstalledOfficialPluginId: String?
-    var markPromoShownCallCount: Int = 0
+    var markPluginsPageViewedCallCount: Int = 0
+    var completeNoticeActionCallCount: Int = 0
+    var dismissNoticeCallCount: Int = 0
     var dismissOwnedPromptCallCount: Int = 0
     var onOpenServicePluginSettings: (@Sendable (String) -> Void)?
 
@@ -618,17 +663,23 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
         defer { lock.unlock() }
         return currentPromoSnapshot
     }
-    func markCrossmousePromoShown() throws -> CrossMousePromoSnapshot {
+    func markCrossmousePluginsPageViewed() throws -> CrossMousePromoSnapshot {
         lock.lock()
         defer { lock.unlock() }
-        markPromoShownCallCount += 1
-        return currentPromoSnapshot
+        markPluginsPageViewedCallCount += 1
+        return viewedPluginsPageSnapshot
     }
-    func dismissCrossmousePromo(dontShowAgain: Bool) throws -> CrossMousePromoSnapshot {
+    func dismissCrossmouseNotice() throws -> CrossMousePromoSnapshot {
         lock.lock()
         defer { lock.unlock() }
-        lastDismissPromoDontShowAgain = dontShowAgain
-        return dismissedPromoSnapshot
+        dismissNoticeCallCount += 1
+        return dismissedNoticeSnapshot
+    }
+    func completeCrossmouseNoticeAction() throws -> CrossMousePromoSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        completeNoticeActionCallCount += 1
+        return completedNoticeActionSnapshot
     }
     func dismissCrossmouseOwnedPrompt() throws -> CrossMousePromoSnapshot {
         lock.lock()

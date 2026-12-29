@@ -124,12 +124,12 @@ pub use color::{
     source_icon_trim_crop_rect, source_icon_trim_request_size,
 };
 pub use crossmouse_promo::{
-    CROSSMOUSE_ENTITLEMENT_V1, CROSSMOUSE_PLUGIN_ID, CROSSMOUSE_PROMO_MIN_INSTALL_AGE_MS,
-    CROSSMOUSE_PROMO_MIN_ONLINE_DESKTOPS, CrossMousePromoDecision, CrossMousePromoInput,
-    CrossMousePromoKind, CrossMousePromoListener, CrossMousePromoService, CrossMousePromoSnapshot,
-    CrossMousePromoSubscriptionHandle, crosspaste_crossmouse_url, evaluate_crossmouse_promo,
-    has_crossmouse_entitlement, is_crossmouse_bundled_disabled, is_crossmouse_installed,
-    is_desktop_platform_kind, online_desktop_device_count, parse_app_major_version,
+    CROSSMOUSE_ENTITLEMENT_V1, CROSSMOUSE_PLUGIN_ID, CROSSMOUSE_PROMO_MIN_ONLINE_DESKTOPS,
+    CrossMousePromoDecision, CrossMousePromoInput, CrossMousePromoKind, CrossMousePromoListener,
+    CrossMousePromoService, CrossMousePromoSnapshot, CrossMousePromoSubscriptionHandle,
+    crosspaste_crossmouse_url, evaluate_crossmouse_promo, has_crossmouse_entitlement,
+    is_crossmouse_bundled_disabled, is_crossmouse_enabled, is_crossmouse_installed,
+    is_desktop_platform_kind, online_desktop_device_count,
 };
 pub use crosspaste_app::paste::DroppedPastePayload;
 pub use crosspaste_app::plugin::PluginEnableApproval;
