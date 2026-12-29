@@ -240,6 +240,13 @@ if ($HasCertum) {
         if ($LASTEXITCODE -ne 0) {
             throw "signtool verify failed for $resolvedFile (exit code $LASTEXITCODE)."
         }
+        $ext = [System.IO.Path]::GetExtension($resolvedFile).ToLowerInvariant()
+        if ($ext -in @(".exe", ".dll")) {
+            $authSig = Get-AuthenticodeSignature -LiteralPath $resolvedFile
+            if ($authSig.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or $null -eq $authSig.TimeStamperCertificate) {
+                throw "Authenticode RFC3161 timestamp verification failed for $resolvedFile (status=$($authSig.Status), hasTimestamp=$($null -ne $authSig.TimeStamperCertificate))."
+            }
+        }
     }
 } else {
     if ($HasCertFile -and -not (Test-Path -LiteralPath $CertPath -PathType Leaf)) {
@@ -270,6 +277,13 @@ if ($HasCertum) {
         & $SignToolExe verify /pa $resolvedFile | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "signtool verify failed for $resolvedFile (exit code $LASTEXITCODE)."
+        }
+        $ext = [System.IO.Path]::GetExtension($resolvedFile).ToLowerInvariant()
+        if ($ext -in @(".exe", ".dll")) {
+            $authSig = Get-AuthenticodeSignature -LiteralPath $resolvedFile
+            if ($authSig.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or $null -eq $authSig.TimeStamperCertificate) {
+                throw "Authenticode RFC3161 timestamp verification failed for $resolvedFile (status=$($authSig.Status), hasTimestamp=$($null -ne $authSig.TimeStamperCertificate))."
+            }
         }
     }
 }

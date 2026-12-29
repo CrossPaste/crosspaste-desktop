@@ -38,6 +38,18 @@ on:
         required: false
         type: boolean
         default: true
+      crossmouse_release_tag:
+        description: "Optional CrossMouse GitHub Release tag to bundle (e.g. v0.1.0; empty = pure AGPL-3.0 build)"
+        required: false
+        default: ""
+      crossmouse_manifest_url:
+        description: "Optional HTTPS URL to CrossMouse release-manifest.json (mutually exclusive with crossmouse_release_tag)"
+        required: false
+        default: ""
+      crossmouse_repo:
+        description: "GitHub repository for crossmouse_release_tag"
+        required: false
+        default: "CrossPaste/crossmouse"
 
 jobs:
   prepare:
@@ -48,6 +60,10 @@ jobs:
       full_version: ${{ steps.meta.outputs.full_version }}
       download_base_url: ${{ steps.meta.outputs.download_base_url }}
       matrix: ${{ steps.meta.outputs.matrix }}
+      crossmouse_release_tag: ${{ steps.meta.outputs.crossmouse_release_tag }}
+      crossmouse_manifest_url: ${{ steps.meta.outputs.crossmouse_manifest_url }}
+      crossmouse_repo: ${{ steps.meta.outputs.crossmouse_repo }}
+      bundled_crossmouse: ${{ steps.meta.outputs.bundled_crossmouse }}
     steps:
       - uses: actions/checkout@v7
 
@@ -58,6 +74,9 @@ jobs:
           INPUT_REVISION: ${{ inputs.revision }}
           INPUT_ARCH_MODE: ${{ inputs.arch_mode }}
           INPUT_BASE_URL: ${{ inputs.download_base_url }}
+          INPUT_CM_TAG: ${{ inputs.crossmouse_release_tag }}
+          INPUT_CM_URL: ${{ inputs.crossmouse_manifest_url }}
+          INPUT_CM_REPO: ${{ inputs.crossmouse_repo }}
         run: |
           set -euo pipefail
           WORKSPACE_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
@@ -99,12 +118,43 @@ jobs:
               ;;
           esac
 
+          CM_TAG="${INPUT_CM_TAG:-}"
+          CM_URL="${INPUT_CM_URL:-}"
+          CM_REPO="${INPUT_CM_REPO:-CrossPaste/crossmouse}"
+          CM_REPO="${CM_REPO:-CrossPaste/crossmouse}"
+          if [[ -n "${CM_TAG}" && -n "${CM_URL}" ]]; then
+            echo "error: crossmouse_release_tag and crossmouse_manifest_url are mutually exclusive" >&2
+            exit 1
+          fi
+          BUNDLED_CM="false"
+          if [[ -n "${CM_TAG}" ]]; then
+            if [[ ! "${CM_TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ || "${CM_TAG}" == *".."* ]]; then
+              echo "error: invalid crossmouse_release_tag '${CM_TAG}'" >&2
+              exit 1
+            fi
+            if [[ ! "${CM_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo "error: invalid crossmouse_repo '${CM_REPO}'" >&2
+              exit 1
+            fi
+            BUNDLED_CM="true"
+          elif [[ -n "${CM_URL}" ]]; then
+            if [[ ! "${CM_URL}" =~ ^https://[^[:space:]]+$ ]]; then
+              echo "error: crossmouse_manifest_url must be a valid https:// URL (got '${CM_URL}')" >&2
+              exit 1
+            fi
+            BUNDLED_CM="true"
+          fi
+
           {
             echo "version=${WORKSPACE_VER}"
             echo "revision=${REV}"
             echo "full_version=${FULL_VER}"
             echo "download_base_url=${BASE_URL}"
             echo "matrix=${MATRIX}"
+            echo "crossmouse_release_tag=${CM_TAG}"
+            echo "crossmouse_manifest_url=${CM_URL}"
+            echo "crossmouse_repo=${CM_REPO}"
+            echo "bundled_crossmouse=${BUNDLED_CM}"
           } >> "${GITHUB_OUTPUT}"
 
   build-macos:
@@ -226,6 +276,11 @@ jobs:
           AUTH_KEY_FILE_PATH: ${{ steps.apple_creds.outputs.auth_key_path }}
           KEY_ID: ${{ secrets.KEY_ID }}
           ISSUER_ID: ${{ secrets.ISSUER_ID }}
+          CROSSMOUSE_GITHUB_TOKEN: ${{ secrets.CROSSMOUSE_RELEASE_TOKEN || secrets.RELEASE_TOKEN }}
+          CM_TAG: ${{ needs.prepare.outputs.crossmouse_release_tag }}
+          CM_URL: ${{ needs.prepare.outputs.crossmouse_manifest_url }}
+          CM_REPO: ${{ needs.prepare.outputs.crossmouse_repo }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
         run: |
           set -euo pipefail
           BUILD_ARGS=(
@@ -238,6 +293,15 @@ jobs:
           )
           if [[ -n "${SPARKLE_PUB}" ]]; then
             BUILD_ARGS+=(--sparkle-public-ed-key "${SPARKLE_PUB}")
+          fi
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            mkdir -p apps/macos/dist
+            BUILD_ARGS+=(--bundled-crossmouse-metadata-out "apps/macos/dist/bundled-plugins-${MATRIX_ARCH}.json")
+            if [[ -n "${CM_TAG}" ]]; then
+              BUILD_ARGS+=(--bundled-crossmouse-tag "${CM_TAG}" --bundled-crossmouse-repo "${CM_REPO}")
+            else
+              BUILD_ARGS+=(--bundled-crossmouse-manifest-url "${CM_URL}")
+            fi
           fi
           if [[ "${HAS_SIGNING}" == "true" ]]; then
             BUILD_ARGS+=(
@@ -264,6 +328,7 @@ jobs:
           HAS_KEY: ${{ steps.sparkle_key.outputs.has_key }}
           HAS_SIGNING: ${{ steps.apple_creds.outputs.has_signing }}
           HAS_NOTARY: ${{ steps.apple_creds.outputs.has_notary }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
         run: |
           set -euo pipefail
           VERIFY_ARGS=(
@@ -284,6 +349,11 @@ jobs:
           if [[ "${HAS_NOTARY}" == "true" ]]; then
             VERIFY_ARGS+=(--expect-notarized)
           fi
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            VERIFY_ARGS+=(--expect-bundled-crossmouse)
+          else
+            VERIFY_ARGS+=(--expect-pure-agpl)
+          fi
           ./apps/macos/scripts/verify-package.sh "${VERIFY_ARGS[@]}"
 
       - name: Cleanup ephemeral Apple signing credentials
@@ -301,6 +371,7 @@ jobs:
           path: |
             apps/macos/dist/CrossPaste-*-macos-${{ matrix.arch }}.dmg
             apps/macos/dist/CrossPaste-*-macos-${{ matrix.arch }}.zip
+            apps/macos/dist/bundled-plugins-*.json
           if-no-files-found: error
 
   appcast-and-metadata:
@@ -328,12 +399,28 @@ jobs:
           DOWNLOAD_BASE_URL: ${{ needs.prepare.outputs.download_base_url }}
           INPUT_ARCH_MODE: ${{ inputs.arch_mode }}
           INPUT_EMIT_LEGACY_RSS: ${{ inputs.emit_legacy_rss }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
           SPARKLE_PRIV: ${{ secrets.MACOS_SPARKLE_PRIVATE_ED_KEY }}
           LEGACY_SPARKLE_PRIV: ${{ secrets.LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY }}
           LEGACY_SPARKLE_PUB: ${{ vars.LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY || secrets.LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            CM_META_FILES=(dist/bundled-plugins-*.json)
+            if [[ "${#CM_META_FILES[@]}" -eq 0 ]]; then
+              echo "error: bundled_crossmouse=true but no per-arch bundled-plugins-*.json found in dist/" >&2
+              exit 1
+            fi
+            MERGE_ARGS=()
+            for mf in "${CM_META_FILES[@]}"; do
+              MERGE_ARGS+=(--input "${mf}")
+            done
+            python3 tools/release/bundle_crossmouse.py merge-metadata \
+              "${MERGE_ARGS[@]}" \
+              --output dist/bundled-plugins.json
+            rm -f "${CM_META_FILES[@]}"
+          fi
           ZIPS=(dist/CrossPaste-*-macos-*.zip)
           DMGS=(dist/CrossPaste-*-macos-*.dmg)
           if [[ "${#ZIPS[@]}" -eq 0 ]]; then

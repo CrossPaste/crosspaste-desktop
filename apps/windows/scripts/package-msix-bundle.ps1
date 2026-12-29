@@ -87,6 +87,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $ResolvedInputs = @()
 $SeenArchs = @{}
 $SeenFileNames = @{}
+$BundledCrossMouseState = $null
+$BundledCrossMouseVersion = $null
 
 foreach ($rawPath in $MsixPaths) {
     if (-not (Test-Path -LiteralPath $rawPath -PathType Leaf)) {
@@ -106,13 +108,52 @@ foreach ($rawPath in $MsixPaths) {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($resolvedPath)
     try {
         $entryNames = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-        foreach ($required in @("AppxManifest.xml", "resources.pri", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
+        foreach ($required in @("AppxManifest.xml", "resources.pri", "packaging-channel.txt", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
             if ($entryNames -notcontains $required) {
                 throw "Input MSIX '$leafName' is missing required entry '$required'."
             }
         }
         if ($entryNames -contains "NetSparkle_Ed25519.pub") {
             throw "Input MSIX '$leafName' must not contain NetSparkle_Ed25519.pub."
+        }
+        $chEntry = $zip.GetEntry("packaging-channel.txt")
+        $chReader = New-Object System.IO.StreamReader($chEntry.Open(), [System.Text.Encoding]::UTF8)
+        try {
+            $chVal = $chReader.ReadToEnd().Trim().ToLowerInvariant()
+        } finally {
+            $chReader.Dispose()
+        }
+        if ($chVal -ne "msstore") {
+            throw "Input MSIX '$leafName' packaging-channel.txt must equal 'msstore' (got '$chVal')."
+        }
+
+        $hasAnyCm = ($entryNames -contains "LICENSE-CrossMouse.txt") -or (@($entryNames | Where-Object { $_.StartsWith("plugins/com.crosspaste.mouse/", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0)
+        $cmVer = $null
+        if ($hasAnyCm) {
+            foreach ($cmReq in @("plugins/com.crosspaste.mouse/manifest.json", "plugins/com.crosspaste.mouse/crossmouse.exe", "plugins/com.crosspaste.mouse/crossmouse_ffi.dll", "LICENSE-CrossMouse.txt")) {
+                if ($entryNames -notcontains $cmReq) {
+                    throw "Input MSIX '$leafName' has incomplete bundled CrossMouse payload (missing '$cmReq')."
+                }
+            }
+            $cmManEntry = $zip.GetEntry("plugins/com.crosspaste.mouse/manifest.json")
+            if ($null -eq $cmManEntry) {
+                $cmManEntry = $zip.GetEntry("plugins\com.crosspaste.mouse\manifest.json")
+            }
+            $cmReader = New-Object System.IO.StreamReader($cmManEntry.Open(), [System.Text.Encoding]::UTF8)
+            try {
+                $cmJson = $cmReader.ReadToEnd() | ConvertFrom-Json
+                $cmVer = [string]$cmJson.version
+            } finally {
+                $cmReader.Dispose()
+            }
+        }
+        if ($null -eq $BundledCrossMouseState) {
+            $BundledCrossMouseState = $hasAnyCm
+            $BundledCrossMouseVersion = $cmVer
+        } elseif ($BundledCrossMouseState -ne $hasAnyCm) {
+            throw "Input MSIX '$leafName' disagrees with other architectures on bundled CrossMouse presence (expected bundled=$BundledCrossMouseState, got $hasAnyCm)."
+        } elseif ($hasAnyCm -and ($BundledCrossMouseVersion -ne $cmVer)) {
+            throw "Input MSIX '$leafName' bundled CrossMouse version '$cmVer' disagrees with other architectures ('$BundledCrossMouseVersion')."
         }
 
         $manifestEntry = $zip.GetEntry("AppxManifest.xml")

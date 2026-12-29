@@ -137,6 +137,11 @@ def verify_msix(path: str, expected_arch: str, label: str) -> None:
             raise SystemExit(f"{label} '{path}' is missing AppxManifest.xml.")
         if "resources.pri" not in entry_map:
             raise SystemExit(f"{label} '{path}' is missing resources.pri (required for packaged WinUI 3 startup).")
+        if "packaging-channel.txt" not in entry_map:
+            raise SystemExit(f"{label} '{path}' is missing packaging-channel.txt (required Store channel marker).")
+        ch_val = zf.read(entry_map["packaging-channel.txt"]).decode("utf-8").strip().lower()
+        if ch_val != "msstore":
+            raise SystemExit(f"{label} '{path}' packaging-channel.txt is '{ch_val}', expected 'msstore'.")
         if "netsparkle_ed25519.pub" in entry_map:
             raise SystemExit(f"{label} '{path}' must not contain NetSparkle_Ed25519.pub.")
 
@@ -293,6 +298,11 @@ verify_store_package_powershell() {
         $manifestEntry = $map["appxmanifest.xml"]
         if ($null -eq $manifestEntry) { throw "$Label is missing AppxManifest.xml." }
         if (-not $map.ContainsKey("resources.pri")) { throw "$Label is missing resources.pri (required for packaged WinUI 3 startup)." }
+        $chEntry = $map["packaging-channel.txt"]
+        if ($null -eq $chEntry) { throw "$Label is missing packaging-channel.txt (required Store channel marker)." }
+        $chr = New-Object System.IO.StreamReader($chEntry.Open(), [System.Text.Encoding]::UTF8)
+        try { $chVal = $chr.ReadToEnd().Trim().ToLowerInvariant() } finally { $chr.Dispose() }
+        if ($chVal -ne "msstore") { throw "$Label packaging-channel.txt is $chVal, expected msstore." }
         if ($map.ContainsKey("netsparkle_ed25519.pub")) { throw "$Label must not contain NetSparkle_Ed25519.pub." }
 
         $r = New-Object System.IO.StreamReader($manifestEntry.Open(), [System.Text.Encoding]::UTF8)
@@ -424,6 +434,16 @@ verify_single_msix_unzip() {
   }
   find_zip_entry_unzip "$msix_path" "resources.pri" >/dev/null || {
     echo "$label is missing resources.pri (required for packaged WinUI 3 startup)." >&2
+    return 1
+  }
+  local channel_entry channel_val
+  channel_entry="$(find_zip_entry_unzip "$msix_path" "packaging-channel.txt")" || {
+    echo "$label is missing packaging-channel.txt (required Store channel marker)." >&2
+    return 1
+  }
+  channel_val="$(unzip -p "$msix_path" "$channel_entry" | tr -d '\r\n ' | tr '[:upper:]' '[:lower:]')"
+  [[ "$channel_val" == "msstore" ]] || {
+    echo "$label packaging-channel.txt is '$channel_val', expected 'msstore'." >&2
     return 1
   }
   if find_zip_entry_unzip "$msix_path" "netsparkle_ed25519.pub" >/dev/null 2>&1; then

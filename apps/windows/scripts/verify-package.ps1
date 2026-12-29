@@ -27,6 +27,10 @@ param(
 
     [switch]$ExpectSparklePublicKey,
 
+    [switch]$ExpectBundledCrossMouse,
+
+    [switch]$ExpectPureAgpl,
+
     [switch]$RunSmoke,
 
     [switch]$TestInstallerLifecycle,
@@ -39,8 +43,14 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$WindowsDir = Split-Path -Parent $ScriptDir
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $WindowsDir)
 $ArchTag = if ($Platform -eq "ARM64") { "arm64" } else { "x64" }
 $ZipArchTag = if ($Platform -eq "ARM64") { "arm64" } else { "amd64" }
+
+if ($ExpectBundledCrossMouse -and $ExpectPureAgpl) {
+    throw "-ExpectBundledCrossMouse and -ExpectPureAgpl are mutually exclusive."
+}
 
 function Assert-Condition {
     param(
@@ -207,6 +217,76 @@ function Invoke-RuntimeSmoke {
     }
 }
 
+function Resolve-PythonExe {
+    foreach ($candidate in @("python3", "python")) {
+        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+        if ($cmd) {
+            return $cmd.Source
+        }
+    }
+    throw "Python 3 (python3 or python) was not found on PATH."
+}
+
+function Assert-BundledCrossMouseState {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RootDir,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ExpectedArch,
+
+        [string]$ExpectedAppVersion = "",
+
+        [string]$Label = "Windows",
+
+        [switch]$RequireSigned,
+
+        [switch]$ForbidChannelMarker
+    )
+
+    if ($ForbidChannelMarker) {
+        $markerPath = Join-Path $RootDir "packaging-channel.txt"
+        Assert-Condition (-not (Test-Path -LiteralPath $markerPath)) "[$Label] non-MSIX distribution must not contain packaging-channel.txt"
+    }
+
+    $pluginDir = Join-Path $RootDir "plugins\com.crosspaste.mouse"
+    $licenseFile = Join-Path $RootDir "LICENSE-CrossMouse.txt"
+    $hasAnyCm = (Test-Path -LiteralPath $pluginDir) -or (Test-Path -LiteralPath $licenseFile)
+
+    if ($ExpectPureAgpl) {
+        Assert-Condition (-not $hasAnyCm) "[$Label] -ExpectPureAgpl set, but bundled CrossMouse artifacts exist under '$RootDir'"
+        return
+    }
+
+    if ($ExpectBundledCrossMouse -or $hasAnyCm) {
+        $pythonExe = Resolve-PythonExe
+        $bundlerScript = Join-Path $RepoRoot "tools\release\bundle_crossmouse.py"
+        $verArgs = @(
+            $bundlerScript,
+            "verify-staged",
+            "--platform", "windows",
+            "--arch", $ExpectedArch,
+            "--plugin-dir", $pluginDir,
+            "--license-file", $licenseFile
+        )
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedAppVersion)) {
+            $verArgs += @("--app-version", $ExpectedAppVersion)
+        }
+        & $pythonExe @verArgs
+        Assert-Condition ($LASTEXITCODE -eq 0) "[$Label] bundle_crossmouse.py verify-staged failed for '$pluginDir'"
+
+        if ($RequireSigned) {
+            foreach ($binName in @("crossmouse.exe", "crossmouse_ffi.dll")) {
+                $binPath = Join-Path $pluginDir $binName
+                $binSig = Get-AuthenticodeSignature -LiteralPath $binPath
+                Assert-Condition ($binSig.Status -eq [System.Management.Automation.SignatureStatus]::Valid) "[$Label] bundled CrossMouse '$binName' Authenticode status is '$($binSig.Status)', expected Valid"
+                Assert-Condition ($null -ne $binSig.TimeStamperCertificate) "[$Label] bundled CrossMouse '$binName' is missing an RFC3161 timestamp"
+            }
+            Write-Host "    [$Label] Bundled CrossMouse Authenticode + RFC3161 timestamp verified"
+        }
+    }
+}
+
 function Assert-MsixArchive {
     param(
         [Parameter(Mandatory = $true)]
@@ -227,10 +307,43 @@ function Assert-MsixArchive {
     $msix = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
         $entries = @($msix.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-        foreach ($req in @("AppxManifest.xml", "resources.pri", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
+        foreach ($req in @("AppxManifest.xml", "resources.pri", "packaging-channel.txt", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
             Assert-Condition ($entries -contains $req) "$Label missing '$req'"
         }
         Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "Store $Label must not contain NetSparkle_Ed25519.pub"
+
+        $chEntry = $msix.GetEntry("packaging-channel.txt")
+        Assert-Condition ($null -ne $chEntry) "$Label missing packaging-channel.txt"
+        $chReader = New-Object System.IO.StreamReader($chEntry.Open(), [System.Text.Encoding]::UTF8)
+        try {
+            $chVal = $chReader.ReadToEnd().Trim().ToLowerInvariant()
+        } finally {
+            $chReader.Dispose()
+        }
+        Assert-Condition ($chVal -eq "msstore") "$Label packaging-channel.txt must equal 'msstore', got '$chVal'"
+
+        $hasAnyCm = ($entries -contains "LICENSE-CrossMouse.txt") -or (@($entries | Where-Object { $_.StartsWith("plugins/com.crosspaste.mouse/", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0)
+        if ($ExpectPureAgpl) {
+            Assert-Condition (-not $hasAnyCm) "$Label -ExpectPureAgpl set, but bundled CrossMouse entries were found"
+        } elseif ($ExpectBundledCrossMouse -or $hasAnyCm) {
+            $cmTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-msix-cm-verify-" + [Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Force -Path (Join-Path $cmTempDir "plugins\com.crosspaste.mouse") | Out-Null
+            try {
+                foreach ($reqCm in @("plugins/com.crosspaste.mouse/manifest.json", "plugins/com.crosspaste.mouse/crossmouse.exe", "plugins/com.crosspaste.mouse/crossmouse_ffi.dll", "LICENSE-CrossMouse.txt")) {
+                    Assert-Condition ($entries -contains $reqCm) "$Label missing bundled CrossMouse entry '$reqCm'"
+                    $entryObj = $msix.Entries | Where-Object { ($_.FullName -replace '\\', '/').Equals($reqCm, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+                    Assert-Condition ($null -ne $entryObj) "$Label failed to locate '$reqCm'"
+                    $destFile = Join-Path $cmTempDir ($reqCm -replace '/', '\')
+                    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entryObj, $destFile, $true)
+                }
+                $expectedAppVer = if (-not [string]::IsNullOrWhiteSpace($Version)) { $Version } else { "" }
+                Assert-BundledCrossMouseState -RootDir $cmTempDir -ExpectedArch $ExpectedArch -ExpectedAppVersion $expectedAppVer -Label $Label
+            } finally {
+                if (Test-Path -LiteralPath $cmTempDir) {
+                    Remove-Item -LiteralPath $cmTempDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
 
         $manifestEntry = $msix.GetEntry("AppxManifest.xml")
         $reader = New-Object System.IO.StreamReader($manifestEntry.Open(), [System.Text.Encoding]::UTF8)
@@ -350,6 +463,16 @@ if ($HasPublishDir) {
         Assert-Condition ($keyBytes.Length -eq 32) "NetSparkle_Ed25519.pub must decode to 32 bytes, got $($keyBytes.Length)"
         Write-Host "    NetSparkle key:      valid 32-byte Ed25519 public key"
     }
+
+    $exeSig = Get-AuthenticodeSignature -LiteralPath $ExePath
+    $isPublishSigned = $exeSig.Status -eq [System.Management.Automation.SignatureStatus]::Valid
+    Assert-BundledCrossMouseState `
+        -RootDir $ResolvedPublishDir `
+        -ExpectedArch $ArchTag `
+        -ExpectedAppVersion $Version `
+        -Label "PublishDir" `
+        -RequireSigned:$isPublishSigned `
+        -ForbidChannelMarker
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -383,6 +506,15 @@ if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
         Assert-Condition (-not ($entries -contains "CrossPaste.exe")) "portable ZIP must place CrossPaste.exe under bin/ (not archive root) to match Kotlin WindowsZipUpdater layout"
         Assert-Condition (-not ($entries -contains "bin/bin/crosspaste-cli.exe")) "portable ZIP must stage crosspaste-cli.exe under app/bin/ (not duplicated under bin/bin/) to preserve Kotlin PATH entries"
         Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "portable ZIP must not place NetSparkle_Ed25519.pub at archive root"
+        Assert-Condition (-not ($entries -contains "packaging-channel.txt") -and -not ($entries -contains "bin/packaging-channel.txt")) "portable ZIP must not contain MSIX packaging-channel.txt"
+        $zipHasAnyCm = ($entries -contains "bin/LICENSE-CrossMouse.txt") -or (@($entries | Where-Object { $_.StartsWith("bin/plugins/com.crosspaste.mouse/", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0)
+        if ($ExpectPureAgpl) {
+            Assert-Condition (-not $zipHasAnyCm) "portable ZIP -ExpectPureAgpl set, but bundled CrossMouse entries were found"
+        } elseif ($ExpectBundledCrossMouse -or $zipHasAnyCm) {
+            foreach ($reqCm in @("bin/plugins/com.crosspaste.mouse/manifest.json", "bin/plugins/com.crosspaste.mouse/crossmouse.exe", "bin/plugins/com.crosspaste.mouse/crossmouse_ffi.dll", "bin/LICENSE-CrossMouse.txt")) {
+                Assert-Condition ($entries -contains $reqCm) "portable ZIP missing bundled CrossMouse entry '$reqCm'"
+            }
+        }
         if ($ExpectSparklePublicKey) {
             Assert-Condition ($entries -contains "bin/NetSparkle_Ed25519.pub") "portable ZIP missing bin/NetSparkle_Ed25519.pub required for signed in-place self-update"
             $pubEntry = $zip.GetEntry("bin/NetSparkle_Ed25519.pub")
@@ -550,8 +682,42 @@ if ($RunSmoke) {
     }
     if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
         $tempZipExtract = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-zip-e2e-" + [Guid]::NewGuid().ToString("N"))
+        $tempUpgradeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-zip-upgrade-e2e-" + [Guid]::NewGuid().ToString("N"))
         try {
             [System.IO.Compression.ZipFile]::ExtractToDirectory($ResolvedPortableZipPath, $tempZipExtract)
+            $zipExeSig = Get-AuthenticodeSignature -LiteralPath (Join-Path $tempZipExtract "bin\CrossPaste.exe")
+            $zipIsSigned = $zipExeSig.Status -eq [System.Management.Automation.SignatureStatus]::Valid
+            Assert-BundledCrossMouseState `
+                -RootDir (Join-Path $tempZipExtract "bin") `
+                -ExpectedArch $ArchTag `
+                -ExpectedAppVersion $Version `
+                -Label "PortableZip" `
+                -RequireSigned:$zipIsSigned `
+                -ForbidChannelMarker
+
+            # Verify in-place Portable ZIP upgrade replacement mirrors bin/ and app/bin/ cleanly
+            # (purging stale bundled plugin files) without touching sibling user data directory.
+            New-Item -ItemType Directory -Force -Path (Join-Path $tempUpgradeRoot "data"), (Join-Path $tempUpgradeRoot "bin\plugins\com.crosspaste.mouse"), (Join-Path $tempUpgradeRoot "app\bin") | Out-Null
+            $userSentinel = Join-Path $tempUpgradeRoot "data\user-data-sentinel.txt"
+            $stalePluginFile = Join-Path $tempUpgradeRoot "bin\plugins\com.crosspaste.mouse\stale-old-plugin-file.tmp"
+            Set-Content -LiteralPath $userSentinel -Value "keep-user-data" -Encoding UTF8
+            Set-Content -LiteralPath $stalePluginFile -Value "stale" -Encoding UTF8
+            & robocopy.exe (Join-Path $tempZipExtract "bin") (Join-Path $tempUpgradeRoot "bin") /MIR /R:2 /W:1 /NP /NFL /NDL | Out-Null
+            Assert-Condition ($LASTEXITCODE -lt 8) "[PortableZipUpgrade] robocopy bin/ failed (exit code $LASTEXITCODE)"
+            & robocopy.exe (Join-Path $tempZipExtract "app\bin") (Join-Path $tempUpgradeRoot "app\bin") /MIR /R:2 /W:1 /NP /NFL /NDL | Out-Null
+            Assert-Condition ($LASTEXITCODE -lt 8) "[PortableZipUpgrade] robocopy app/bin/ failed (exit code $LASTEXITCODE)"
+            Copy-Item -LiteralPath (Join-Path $tempZipExtract "LICENSE") -Destination (Join-Path $tempUpgradeRoot "LICENSE") -Force
+            Assert-Condition ((Get-Content -LiteralPath $userSentinel -Raw -Encoding UTF8).Trim() -eq "keep-user-data") "[PortableZipUpgrade] user data directory was modified or deleted during portable upgrade!"
+            Assert-Condition (-not (Test-Path -LiteralPath $stalePluginFile)) "[PortableZipUpgrade] stale bundled plugin file was not replaced during portable upgrade!"
+            Assert-BundledCrossMouseState `
+                -RootDir (Join-Path $tempUpgradeRoot "bin") `
+                -ExpectedArch $ArchTag `
+                -ExpectedAppVersion $Version `
+                -Label "PortableZipUpgraded" `
+                -RequireSigned:$zipIsSigned `
+                -ForbidChannelMarker
+            Write-Host "==> [PortableZipUpgrade] In-place replacement & user-data preservation PASSED"
+
             Invoke-RuntimeSmoke `
                 -InstallRoot $tempZipExtract `
                 -Label "PortableZip" `
@@ -561,6 +727,9 @@ if ($RunSmoke) {
         } finally {
             if (Test-Path -LiteralPath $tempZipExtract) {
                 Remove-Item -LiteralPath $tempZipExtract -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $tempUpgradeRoot) {
+                Remove-Item -LiteralPath $tempUpgradeRoot -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
     }
@@ -619,6 +788,38 @@ if ($TestInstallerLifecycle) {
             Write-Host "==> Signed uninstaller (unins000.exe) Authenticode verification PASSED"
         }
 
+        Assert-BundledCrossMouseState `
+            -RootDir $tempInstallDir `
+            -ExpectedArch $ArchTag `
+            -ExpectedAppVersion $Version `
+            -Label "Installed" `
+            -RequireSigned:$expectSignedInstall `
+            -ForbidChannelMarker
+
+        # Verify silent overwrite upgrade cleanly purges stale bundled plugin files via [InstallDelete].
+        $staleUpgradeMarker = Join-Path $tempInstallDir "plugins\com.crosspaste.mouse\stale-upgrade-sentinel.tmp"
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $staleUpgradeMarker) | Out-Null
+        Set-Content -LiteralPath $staleUpgradeMarker -Value "stale-before-upgrade" -Encoding UTF8
+        Write-Host "==> Running silent Inno Setup overwrite-upgrade test -> $tempInstallDir"
+        $upgradeProc = Start-Process -FilePath $ResolvedInstallerPath -ArgumentList @(
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CURRENTUSER",
+            "/DIR=`"$tempInstallDir`"",
+            "/TASKS="
+        ) -PassThru -Wait
+        Assert-Condition ($upgradeProc.ExitCode -eq 0) "silent overwrite upgrade exited with code $($upgradeProc.ExitCode)"
+        Assert-Condition (-not (Test-Path -LiteralPath $staleUpgradeMarker)) "stale bundled plugin file survived overwrite upgrade"
+        Assert-BundledCrossMouseState `
+            -RootDir $tempInstallDir `
+            -ExpectedArch $ArchTag `
+            -ExpectedAppVersion $Version `
+            -Label "InstalledAfterUpgrade" `
+            -RequireSigned:$expectSignedInstall `
+            -ForbidChannelMarker
+        Write-Host "==> Installer silent overwrite-upgrade verification PASSED"
+
         if ($RunSmoke) {
             Invoke-RuntimeSmoke -InstallRoot $tempInstallDir -Label "Installed" -TimeoutSeconds $SmokeTimeoutSeconds
         }
@@ -637,7 +838,9 @@ if ($TestInstallerLifecycle) {
             Start-Sleep -Milliseconds 200
         }
         Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $tempInstallDir "CrossPaste.exe"))) "CrossPaste.exe remained after uninstall"
-        Write-Host "==> Installer silent install/uninstall lifecycle PASSED"
+        Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $tempInstallDir "plugins\com.crosspaste.mouse"))) "bundled CrossMouse directory remained after uninstall"
+        Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $tempInstallDir "LICENSE-CrossMouse.txt"))) "LICENSE-CrossMouse.txt remained after uninstall"
+        Write-Host "==> Installer silent install/upgrade/uninstall lifecycle PASSED"
     } finally {
         if (Test-Path -LiteralPath $tempInstallDir) {
             Remove-Item -LiteralPath $tempInstallDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -715,10 +918,17 @@ if ($TestMsixSideload) {
         $expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")
         Assert-Condition (($installedLangs -join ",") -eq ($expectedLangs -join ",")) "Sideloaded MSIX manifest <Resources> '$($installedLangs -join ', ')' do not match expected '$($expectedLangs -join ', ')'"
 
-        foreach ($relFile in @("CrossPaste.exe", "crosspaste_ffi.dll", "bin\crosspaste-cli.exe", "resources.pri")) {
+        foreach ($relFile in @("CrossPaste.exe", "crosspaste_ffi.dll", "bin\crosspaste-cli.exe", "resources.pri", "packaging-channel.txt")) {
             $fullFile = Join-Path $pkg.InstallLocation $relFile
             Assert-Condition (Test-Path -LiteralPath $fullFile -PathType Leaf) "Sideloaded MSIX missing '$relFile' under '$($pkg.InstallLocation)'"
         }
+        $sideloadChannel = (Get-Content -LiteralPath (Join-Path $pkg.InstallLocation "packaging-channel.txt") -Raw -Encoding UTF8).Trim().ToLowerInvariant()
+        Assert-Condition ($sideloadChannel -eq "msstore") "Sideloaded MSIX packaging-channel.txt must equal 'msstore', got '$sideloadChannel'"
+        Assert-BundledCrossMouseState `
+            -RootDir $pkg.InstallLocation `
+            -ExpectedArch $expectedHostArch `
+            -ExpectedAppVersion $Version `
+            -Label "MsixSideload"
 
         $null = & (Join-Path $pkg.InstallLocation "bin\crosspaste-cli.exe") --help
         Assert-Condition ($LASTEXITCODE -eq 0) "Sideloaded crosspaste-cli.exe --help failed with exit code $LASTEXITCODE"

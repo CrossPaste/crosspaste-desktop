@@ -35,6 +35,18 @@ on:
         required: false
         type: boolean
         default: true
+      crossmouse_release_tag:
+        description: "Optional CrossMouse GitHub Release tag to bundle (e.g. v0.1.0; empty = pure AGPL-3.0 build)"
+        required: false
+        default: ""
+      crossmouse_manifest_url:
+        description: "Optional HTTPS URL to CrossMouse release-manifest.json (mutually exclusive with crossmouse_release_tag)"
+        required: false
+        default: ""
+      crossmouse_repo:
+        description: "GitHub repository for crossmouse_release_tag"
+        required: false
+        default: "CrossPaste/crossmouse"
 
 jobs:
   prepare:
@@ -45,6 +57,10 @@ jobs:
       full_version: ${{ steps.meta.outputs.full_version }}
       build_arm64: ${{ steps.meta.outputs.build_arm64 }}
       matrix: ${{ steps.meta.outputs.matrix }}
+      crossmouse_release_tag: ${{ steps.meta.outputs.crossmouse_release_tag }}
+      crossmouse_manifest_url: ${{ steps.meta.outputs.crossmouse_manifest_url }}
+      crossmouse_repo: ${{ steps.meta.outputs.crossmouse_repo }}
+      bundled_crossmouse: ${{ steps.meta.outputs.bundled_crossmouse }}
     steps:
       - uses: actions/checkout@v7
 
@@ -54,6 +70,9 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_REVISION: ${{ inputs.revision }}
           INPUT_BUILD_ARM64: ${{ inputs.build_arm64 }}
+          INPUT_CM_TAG: ${{ inputs.crossmouse_release_tag }}
+          INPUT_CM_URL: ${{ inputs.crossmouse_manifest_url }}
+          INPUT_CM_REPO: ${{ inputs.crossmouse_repo }}
         run: |
           set -euo pipefail
           WORKSPACE_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
@@ -82,12 +101,43 @@ jobs:
             MATRIX="{\"include\":[${X64_ENTRY}]}"
           fi
 
+          CM_TAG="${INPUT_CM_TAG:-}"
+          CM_URL="${INPUT_CM_URL:-}"
+          CM_REPO="${INPUT_CM_REPO:-CrossPaste/crossmouse}"
+          CM_REPO="${CM_REPO:-CrossPaste/crossmouse}"
+          if [[ -n "$CM_TAG" && -n "$CM_URL" ]]; then
+            echo "crossmouse_release_tag and crossmouse_manifest_url are mutually exclusive." >&2
+            exit 1
+          fi
+          BUNDLED_CM="false"
+          if [[ -n "$CM_TAG" ]]; then
+            if [[ ! "$CM_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ || "$CM_TAG" == *".."* ]]; then
+              echo "Invalid crossmouse_release_tag '$CM_TAG'." >&2
+              exit 1
+            fi
+            if [[ ! "$CM_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo "Invalid crossmouse_repo '$CM_REPO'." >&2
+              exit 1
+            fi
+            BUNDLED_CM="true"
+          elif [[ -n "$CM_URL" ]]; then
+            if [[ ! "$CM_URL" =~ ^https://[^[:space:]]+$ ]]; then
+              echo "crossmouse_manifest_url must be a valid https:// URL (got '$CM_URL')." >&2
+              exit 1
+            fi
+            BUNDLED_CM="true"
+          fi
+
           {
             echo "version=${WORKSPACE_VER}"
             echo "revision=${REV}"
             echo "full_version=${WORKSPACE_VER}.${REV}"
             echo "build_arm64=${INPUT_BUILD_ARM64}"
             echo "matrix=${MATRIX}"
+            echo "crossmouse_release_tag=${CM_TAG}"
+            echo "crossmouse_manifest_url=${CM_URL}"
+            echo "crossmouse_repo=${CM_REPO}"
+            echo "bundled_crossmouse=${BUNDLED_CM}"
           } >> "$GITHUB_OUTPUT"
 
   build-windows:
@@ -256,19 +306,37 @@ jobs:
           CROSSPASTE_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
           META_VERSION: ${{ needs.prepare.outputs.version }}
           META_REVISION: ${{ needs.prepare.outputs.revision }}
+          MATRIX_ARCH: ${{ matrix.arch }}
           MATRIX_PLATFORM: ${{ matrix.platform }}
           MATRIX_FORMATS: ${{ matrix.formats }}
           INPUT_PUBLISH_MODE: ${{ inputs.publish_mode }}
+          CROSSMOUSE_GITHUB_TOKEN: ${{ secrets.CROSSMOUSE_RELEASE_TOKEN || secrets.RELEASE_TOKEN }}
+          CM_TAG: ${{ needs.prepare.outputs.crossmouse_release_tag }}
+          CM_URL: ${{ needs.prepare.outputs.crossmouse_manifest_url }}
+          CM_REPO: ${{ needs.prepare.outputs.crossmouse_repo }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
         run: |
           $formats = $env:MATRIX_FORMATS.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
-          .\apps\windows\scripts\build.ps1 `
-            -Configuration Release `
-            -Platform $env:MATRIX_PLATFORM `
-            -PublishMode $env:INPUT_PUBLISH_MODE `
-            -Formats $formats `
-            -AppVersion $env:META_VERSION `
-            -Revision $env:META_REVISION `
-            -InstallBindgen
+          $buildArgs = @{
+            Configuration  = "Release"
+            Platform       = $env:MATRIX_PLATFORM
+            PublishMode    = $env:INPUT_PUBLISH_MODE
+            Formats        = $formats
+            AppVersion     = $env:META_VERSION
+            Revision       = $env:META_REVISION
+            InstallBindgen = $true
+          }
+          if ($env:BUNDLED_CM -eq "true") {
+            New-Item -ItemType Directory -Force -Path "apps\windows\dist" | Out-Null
+            $buildArgs.BundledCrossMouseMetadataOut = "apps\windows\dist\bundled-plugins-$($env:MATRIX_ARCH).json"
+            if (-not [string]::IsNullOrWhiteSpace($env:CM_TAG)) {
+              $buildArgs.BundledCrossMouseTag = $env:CM_TAG
+              $buildArgs.BundledCrossMouseRepo = $env:CM_REPO
+            } else {
+              $buildArgs.BundledCrossMouseManifestUrl = $env:CM_URL
+            }
+          }
+          .\apps\windows\scripts\build.ps1 @buildArgs
 
       - name: Verify packaged artifacts (${{ matrix.platform }})
         env:
@@ -282,6 +350,7 @@ jobs:
           MATRIX_RUN_NATIVE_E2E: ${{ matrix.run_native_e2e }}
           INPUT_PUBLISH_MODE: ${{ inputs.publish_mode }}
           INPUT_RUN_INSTALLER_E2E: ${{ inputs.run_installer_e2e }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
         run: |
           $ver = $env:META_VERSION
           $rev = $env:META_REVISION
@@ -301,6 +370,11 @@ jobs:
           }
           if (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SPARKLE_PUBLIC_ED_KEY)) {
             $verifyArgs.ExpectSparklePublicKey = $true
+          }
+          if ($env:BUNDLED_CM -eq "true") {
+            $verifyArgs.ExpectBundledCrossMouse = $true
+          } else {
+            $verifyArgs.ExpectPureAgpl = $true
           }
           if ($env:MATRIX_RUN_NATIVE_E2E -eq "true" -and $env:INPUT_RUN_INSTALLER_E2E -eq "true") {
             $verifyArgs.RunSmoke = $true
@@ -332,6 +406,7 @@ jobs:
             apps/windows/dist/CrossPaste-*-windows-${{ matrix.arch }}-setup.exe
             apps/windows/dist/crosspaste-*-windows-${{ matrix.zip_arch }}.zip
             apps/windows/dist/crosspaste-*-store.${{ matrix.arch }}.msix
+            apps/windows/dist/bundled-plugins-*.json
           if-no-files-found: error
 
   bundle-msix:
@@ -344,6 +419,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
       - name: Download per-arch Windows release artifacts
         uses: actions/download-artifact@v8
         with:
@@ -355,6 +434,7 @@ jobs:
         env:
           META_VERSION: ${{ needs.prepare.outputs.version }}
           INPUT_RUN_INSTALLER_E2E: ${{ inputs.run_installer_e2e }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
         run: |
           $ver = $env:META_VERSION
           $x64Msix = "dist-incoming\crosspaste-$ver-store.x64.msix"
@@ -368,6 +448,11 @@ jobs:
           $bundleVerifyArgs = @{
             Version        = $ver
             MsixBundlePath = $bundlePath
+          }
+          if ($env:BUNDLED_CM -eq "true") {
+            $bundleVerifyArgs.ExpectBundledCrossMouse = $true
+          } else {
+            $bundleVerifyArgs.ExpectPureAgpl = $true
           }
           if ($env:INPUT_RUN_INSTALLER_E2E -eq "true") {
             $bundleVerifyArgs.TestMsixSideload = $true
@@ -411,6 +496,7 @@ jobs:
           META_REVISION: ${{ needs.prepare.outputs.revision }}
           META_FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
           META_BUILD_ARM64: ${{ needs.prepare.outputs.build_arm64 }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
           INPUT_DOWNLOAD_BASE_URL: ${{ inputs.download_base_url }}
         run: |
           set -euo pipefail
@@ -420,6 +506,22 @@ jobs:
           FULL_VER="${META_FULL_VERSION}"
           BASE_URL="${INPUT_DOWNLOAD_BASE_URL:-https://oss.crosspaste.com/${FULL_VER}}"
           BASE_URL="${BASE_URL:-https://oss.crosspaste.com/${FULL_VER}}"
+
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            CM_META_FILES=(dist-windows/bundled-plugins-*.json)
+            if [[ "${#CM_META_FILES[@]}" -eq 0 ]]; then
+              echo "bundled_crossmouse=true but no per-arch bundled-plugins-*.json found in dist-windows/" >&2
+              exit 1
+            fi
+            MERGE_ARGS=()
+            for mf in "${CM_META_FILES[@]}"; do
+              MERGE_ARGS+=(--input "${mf}")
+            done
+            python3 tools/release/bundle_crossmouse.py merge-metadata \
+              "${MERGE_ARGS[@]}" \
+              --output dist-windows/bundled-plugins.json
+            rm -f "${CM_META_FILES[@]}"
+          fi
 
           if [[ -n "${CROSSPASTE_SPARKLE_PRIVATE_ED_KEY:-}" ]]; then
             INSTALLER_ARGS=()

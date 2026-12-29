@@ -17,8 +17,16 @@ param(
 
     [string]$PublisherDisplayName = "Shenzhen Compile Future Technology Co., Ltd",
 
-    [int]$StoreRevision = 0
+    [int]$StoreRevision = 0,
+
+    [switch]$ExpectBundledCrossMouse,
+
+    [switch]$ExpectPureAgpl
 )
+
+if ($ExpectBundledCrossMouse -and $ExpectPureAgpl) {
+    throw "-ExpectBundledCrossMouse and -ExpectPureAgpl are mutually exclusive."
+}
 
 $ErrorActionPreference = "Stop"
 
@@ -145,6 +153,12 @@ try {
         Remove-Item -LiteralPath $SparklePub -Force
     }
 
+    # Inject read-only Store channel marker so runtime (both Rust PackagingChannel and C#
+    # WindowsPackageIdentityDetector) reliably identifies Microsoft Store MSIX builds and
+    # disables remote overwrite updates alongside Win32 GetCurrentPackageFullName.
+    $ChannelMarkerPath = Join-Path $StageDir "packaging-channel.txt"
+    [System.IO.File]::WriteAllText($ChannelMarkerPath, "msstore`n", (New-Object System.Text.UTF8Encoding($false)))
+
     # Unpackaged WinUI 3 publish emits CrossPaste.pri, whereas packaged MSIX activation loads
     # resources.pri at the package root (otherwise Microsoft.UI.Xaml.dll crashes on startup with 0xc000027b).
     $ResourcesPri = Join-Path $StageDir "resources.pri"
@@ -184,13 +198,41 @@ try {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($OutputPath)
     try {
         $entryNames = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-        foreach ($required in @("AppxManifest.xml", "resources.pri", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
+        foreach ($required in @("AppxManifest.xml", "resources.pri", "packaging-channel.txt", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
             if ($entryNames -notcontains $required) {
                 throw "MSIX verification failed: missing required entry '$required'."
             }
         }
         if ($entryNames -contains "NetSparkle_Ed25519.pub") {
             throw "MSIX verification failed: Store MSIX must not contain NetSparkle_Ed25519.pub."
+        }
+        $channelEntry = $zip.GetEntry("packaging-channel.txt")
+        $chReader = New-Object System.IO.StreamReader($channelEntry.Open(), [System.Text.Encoding]::UTF8)
+        try {
+            $channelVal = $chReader.ReadToEnd().Trim().ToLowerInvariant()
+        } finally {
+            $chReader.Dispose()
+        }
+        if ($channelVal -ne "msstore") {
+            throw "MSIX verification failed: packaging-channel.txt must equal 'msstore' (got '$channelVal')."
+        }
+
+        $cmRequired = @(
+            "plugins/com.crosspaste.mouse/manifest.json",
+            "plugins/com.crosspaste.mouse/crossmouse.exe",
+            "plugins/com.crosspaste.mouse/crossmouse_ffi.dll",
+            "LICENSE-CrossMouse.txt"
+        )
+        $hasAnyCm = ($entryNames -contains "LICENSE-CrossMouse.txt") -or (@($entryNames | Where-Object { $_.StartsWith("plugins/com.crosspaste.mouse/", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0)
+        if ($ExpectPureAgpl -and $hasAnyCm) {
+            throw "MSIX verification failed: -ExpectPureAgpl set, but bundled CrossMouse files were found."
+        }
+        if ($ExpectBundledCrossMouse -or $hasAnyCm) {
+            foreach ($cmReq in $cmRequired) {
+                if ($entryNames -notcontains $cmReq) {
+                    throw "MSIX verification failed: bundled CrossMouse missing required entry '$cmReq'."
+                }
+            }
         }
 
         $manifestEntry = $zip.GetEntry("AppxManifest.xml")

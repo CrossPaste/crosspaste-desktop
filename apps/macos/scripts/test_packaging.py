@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 import plistlib
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -707,6 +709,345 @@ class TestMacosBundleMetadataAndWorkflowPolicy(unittest.TestCase):
 
         build_sh = (SCRIPT_DIR / "build.sh").read_text(encoding="utf-8")
         self.assertIn("^(0|[1-9][0-9]*)$", build_sh)
+        self.assertIn("--bundled-crossmouse-dir", build_sh)
+        self.assertIn("--bundled-crossmouse-tag", build_sh)
+        self.assertIn("--bundled-crossmouse-manifest-url", build_sh)
+        self.assertIn("Contents/Helpers/CrossMouse.app", build_sh)
+        self.assertIn("Contents/Resources/plugins/com.crosspaste.mouse/manifest.json", build_sh)
+        self.assertIn("Contents/Resources/LICENSE-CrossMouse.txt", build_sh)
+
+        sign_sh = (SCRIPT_DIR / "sign-and-notarize.sh").read_text(encoding="utf-8")
+        self.assertIn("sign_bundled_helpers", sign_sh)
+        self.assertIn("sign_nested_helper_app", sign_sh)
+        self.assertIn("Contents/Helpers", sign_sh)
+
+        verify_sh = (SCRIPT_DIR / "verify-package.sh").read_text(encoding="utf-8")
+        self.assertIn("--expect-bundled-crossmouse", verify_sh)
+        self.assertIn("--expect-pure-agpl", verify_sh)
+        self.assertIn("bundle_crossmouse.py", verify_sh)
+
+        self.assertIn("crossmouse_release_tag:", text)
+        self.assertIn("crossmouse_manifest_url:", text)
+        self.assertIn("CROSSMOUSE_GITHUB_TOKEN:", text)
+        self.assertIn("bundled-plugins.json", text)
+
+    def test_macos_shell_scripts_syntax(self) -> None:
+        for script_name in ("build.sh", "sign-and-notarize.sh", "verify-package.sh"):
+            proc = subprocess.run(
+                ["bash", "-n", str(SCRIPT_DIR / script_name)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"bash -n failed for {script_name}: {proc.stderr}")
+
+    def test_macos_build_cleanup_trap_preserves_exit_status_with_empty_temp_dirs(self) -> None:
+        """Ensure macOS Bash 3.2 EXIT trap keeps exit code 0 when TEMP_DIRS is empty (pure AGPL app/zip)."""
+        build_sh = (SCRIPT_DIR / "build.sh").read_text(encoding="utf-8")
+        start = build_sh.index("TEMP_DIRS=()")
+        end = build_sh.index("trap cleanup_build_temps EXIT") + len("trap cleanup_build_temps EXIT")
+        snippet = build_sh[start:end]
+
+        bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
+        # Pure AGPL app/zip build leaves TEMP_DIRS empty and must exit 0.
+        proc_ok = subprocess.run(
+            [bash_bin, "-c", f"set -euo pipefail\n{snippet}\nFORMATS=app\nif [[ \"${{FORMATS}}\" == \"dmg\" ]]; then :; fi\n"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_ok.returncode, 0, f"stderr={proc_ok.stderr}")
+
+        # Non-empty TEMP_DIRS must be cleaned up while preserving non-zero failure exit codes.
+        with tempfile.TemporaryDirectory(prefix="cp-mac-trap-") as tmp_str:
+            victim = Path(tmp_str) / "stage"
+            victim.mkdir()
+            proc_fail = subprocess.run(
+                [bash_bin, "-c", f"set -euo pipefail\n{snippet}\nTEMP_DIRS+=({str(victim)!r})\nexit 42\n"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_fail.returncode, 42, f"stderr={proc_fail.stderr}")
+            self.assertFalse(victim.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS codesign/lipo/otool checks require Darwin")
+    def test_dual_mode_pure_agpl_and_bundled_crossmouse_sign_and_verify(self) -> None:
+        """Exercise sign-and-notarize.sh + verify-package.sh in both pure AGPL and bundled CrossMouse modes."""
+        sys.path.insert(0, str(REPO_ROOT / "tools" / "release"))
+        import bundle_crossmouse as bc  # noqa: E402
+        import test_bundle_crossmouse as tbc  # noqa: E402
+
+        # Use a real universal system Mach-O binary (/usr/bin/true) for codesign/lipo compatibility.
+        host_bin = Path("/usr/bin/true")
+        if not host_bin.is_file():
+            self.skipTest("/usr/bin/true not found")
+
+        lipo_out = subprocess.check_output(["lipo", "-archs", str(host_bin)], text=True).strip()
+        expected_arch = "universal" if ("arm64" in lipo_out and "x86_64" in lipo_out) else lipo_out.split()[0]
+
+        # Compile a tiny dummy Mach-O with @executable_path/../Frameworks RPATH so verify-package.sh passes.
+        if not shutil.which("cc"):
+            self.skipTest("cc compiler required to build synthetic Mach-O for macOS bundle test")
+
+        with tempfile.TemporaryDirectory(prefix="cp-mac-dual-") as tmp_str:
+            tmp = Path(tmp_str)
+            src_c = tmp / "stub.c"
+            src_c.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+
+            def build_stub_binary(dest: Path, *, with_rpath: bool = False) -> None:
+                flags = ["-Wl,-rpath,@executable_path/../Frameworks"] if with_rpath else []
+                if expected_arch == "universal":
+                    b_arm = tmp / f"{dest.name}.arm64"
+                    b_x64 = tmp / f"{dest.name}.x86_64"
+                    subprocess.run(
+                        ["cc", "-arch", "arm64", *flags, str(src_c), "-o", str(b_arm)],
+                        check=True,
+                    )
+                    subprocess.run(
+                        ["cc", "-arch", "x86_64", *flags, str(src_c), "-o", str(b_x64)],
+                        check=True,
+                    )
+                    subprocess.run(["lipo", "-create", str(b_arm), str(b_x64), "-output", str(dest)], check=True)
+                else:
+                    subprocess.run(["cc", *flags, str(src_c), "-o", str(dest)], check=True)
+                dest.chmod(0o755)
+
+            main_bin = tmp / "CrossPaste"
+            cli_bin = tmp / "crosspaste-cli"
+            sparkle_bin = tmp / "Sparkle"
+            cm_bin = tmp / "crossmouse"
+            build_stub_binary(main_bin, with_rpath=True)
+            build_stub_binary(cli_bin)
+            build_stub_binary(sparkle_bin)
+            build_stub_binary(cm_bin)
+
+            ws_version = ga.read_workspace_version(REPO_ROOT / "Cargo.toml")
+            full_version = f"{ws_version}.1"
+
+            def write_min_plist(dest: Path, bundle_id: str, executable: str, pkg_type: str = "APPL") -> None:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with dest.open("wb") as fh:
+                    plistlib.dump(
+                        {
+                            "CFBundleIdentifier": bundle_id,
+                            "CFBundleExecutable": executable,
+                            "CFBundlePackageType": pkg_type,
+                            "CFBundleShortVersionString": "1.0.0",
+                            "CFBundleVersion": "1",
+                        },
+                        fh,
+                    )
+
+            def create_synthetic_app(app_path: Path) -> None:
+                (app_path / "Contents/MacOS").mkdir(parents=True)
+                (app_path / "Contents/Resources/bin").mkdir(parents=True)
+                fw = app_path / "Contents/Frameworks/Sparkle.framework"
+                ver_b = fw / "Versions/B"
+                (ver_b / "Resources").mkdir(parents=True)
+                shutil.copy2(sparkle_bin, ver_b / "Sparkle")
+                shutil.copy2(cli_bin, ver_b / "Autoupdate")
+                write_min_plist(ver_b / "Resources/Info.plist", "org.sparkle-project.Sparkle", "Sparkle", "FMWK")
+                for xpc_name in ("Downloader.xpc", "Installer.xpc"):
+                    xpc = ver_b / "XPCServices" / xpc_name
+                    (xpc / "Contents/MacOS").mkdir(parents=True)
+                    exe_name = xpc_name.replace(".xpc", "")
+                    shutil.copy2(cli_bin, xpc / "Contents/MacOS" / exe_name)
+                    write_min_plist(xpc / "Contents/Info.plist", f"org.sparkle-project.{exe_name}", exe_name, "XPC!")
+                updater = ver_b / "Updater.app"
+                (updater / "Contents/MacOS").mkdir(parents=True)
+                shutil.copy2(cli_bin, updater / "Contents/MacOS/Updater")
+                write_min_plist(updater / "Contents/Info.plist", "org.sparkle-project.Updater", "Updater", "APPL")
+                (fw / "Versions/Current").symlink_to("B")
+                (fw / "Sparkle").symlink_to("Versions/Current/Sparkle")
+                (fw / "Resources").symlink_to("Versions/Current/Resources")
+                shutil.copy2(main_bin, app_path / "Contents/MacOS/CrossPaste")
+                shutil.copy2(cli_bin, app_path / "Contents/Resources/bin/crosspaste-cli")
+                (app_path / "Contents/Resources/AppIcon.icns").write_bytes(b"icns")
+                (app_path / "Contents/Resources/LICENSE").write_text("AGPL-3.0\n", encoding="utf-8")
+                (app_path / "Contents/Resources/LICENSE-material-symbols.txt").write_text("Apache-2.0\n", encoding="utf-8")
+                with (MACOS_DIR / "Resources/Info.plist").open("rb") as fh:
+                    plist_data = plistlib.load(fh)
+                plist_data["CFBundleShortVersionString"] = ws_version
+                plist_data["CFBundleVersion"] = full_version
+                with (app_path / "Contents/Info.plist").open("wb") as fh:
+                    plistlib.dump(plist_data, fh)
+
+            # 1. Pure AGPL-3.0 mode: passes --expect-pure-agpl and rejects --expect-bundled-crossmouse.
+            pure_app = tmp / "pure" / "CrossPaste.app"
+            create_synthetic_app(pure_app)
+            subprocess.run(
+                [str(SCRIPT_DIR / "sign-and-notarize.sh"), "app", str(pure_app), "--identity", "-"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [
+                    str(SCRIPT_DIR / "verify-package.sh"),
+                    "--app",
+                    str(pure_app),
+                    "--version",
+                    ws_version,
+                    "--full-version",
+                    full_version,
+                    "--arch",
+                    expected_arch,
+                    "--expect-pure-agpl",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            fail_pure = subprocess.run(
+                [
+                    str(SCRIPT_DIR / "verify-package.sh"),
+                    "--app",
+                    str(pure_app),
+                    "--version",
+                    ws_version,
+                    "--full-version",
+                    full_version,
+                    "--arch",
+                    expected_arch,
+                    "--expect-bundled-crossmouse",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(fail_pure.returncode, 0)
+
+            # 2. Bundled CrossMouse mode (TN2206): prepare from synthetic CrossMouse release, inject,
+            #    sign inside-out with sign-and-notarize.sh, and verify with --expect-bundled-crossmouse.
+            cm_rel_dir = tmp / "cm-rel"
+            cm_rel_dir.mkdir()
+            cm_zip = cm_rel_dir / "crossmouse-0.1.0-macos-universal.zip"
+            cm_manifest = json.dumps(
+                tbc.make_plugin_manifest(version="0.1.0", min_app_version=ws_version), indent=2
+            ).encode("utf-8")
+            cm_plist = plistlib.dumps(
+                {
+                    "CFBundleIdentifier": bc.CROSSMOUSE_PLUGIN_ID,
+                    "CFBundleExecutable": "crossmouse",
+                    "CFBundlePackageType": "APPL",
+                    "CFBundleShortVersionString": "0.1.0",
+                    "CFBundleVersion": "0.1.0",
+                    "LSUIElement": True,
+                }
+            )
+            import zipfile
+
+            with zipfile.ZipFile(cm_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for name, data, mode in (
+                    ("CrossMouse.app/Contents/Info.plist", cm_plist, 0o100644),
+                    ("CrossMouse.app/Contents/MacOS/crossmouse", cm_bin.read_bytes(), 0o100755),
+                    ("CrossMouse.app/Contents/PkgInfo", b"APPL????", 0o100644),
+                    # Simulate stale upstream stapled ticket that sign-and-notarize.sh must strip before re-signing.
+                    ("CrossMouse.app/Contents/CodeResources", b"stale-ticket", 0o100644),
+                    ("manifest.json", cm_manifest, 0o100644),
+                ):
+                    zi = zipfile.ZipInfo(name)
+                    zi.external_attr = mode << 16
+                    zf.writestr(zi, data)
+            cm_zip_sha = bc.sha256_file(cm_zip)
+            rel_manifest_bytes = (
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "pluginId": bc.CROSSMOUSE_PLUGIN_ID,
+                        "version": "0.1.0",
+                        "minAppVersion": ws_version,
+                        "runtime": "service",
+                        "checksumsFile": "SHA256SUMS.txt",
+                        "artifacts": [
+                            {
+                                "os": "macos",
+                                "arch": ["arm64", "x64"],
+                                "filename": cm_zip.name,
+                                "archiveFormat": "zip",
+                                "sizeBytes": cm_zip.stat().st_size,
+                                "sha256": cm_zip_sha,
+                                "command": ["./CrossMouse.app/Contents/MacOS/crossmouse"],
+                                "signed": True,
+                                "notarized": True,
+                            }
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n"
+            ).encode("utf-8")
+            (cm_rel_dir / "release-manifest.json").write_bytes(rel_manifest_bytes)
+            (cm_rel_dir / "SHA256SUMS.txt").write_text(
+                f"{cm_zip_sha}  {cm_zip.name}\n{bc.sha256_bytes(rel_manifest_bytes)}  release-manifest.json\n",
+                encoding="utf-8",
+            )
+
+            cm_stage = tmp / "cm-stage"
+            bc.prepare_bundled_crossmouse(
+                platform="macos",
+                arch=expected_arch,
+                app_version=ws_version,
+                source_dir=cm_rel_dir,
+                output_dir=cm_stage,
+            )
+
+            bundled_app = tmp / "bundled" / "CrossPaste.app"
+            create_synthetic_app(bundled_app)
+            shutil.copytree(cm_stage / "Helpers/CrossMouse.app", bundled_app / "Contents/Helpers/CrossMouse.app")
+            (bundled_app / "Contents/Resources/plugins/com.crosspaste.mouse").mkdir(parents=True)
+            shutil.copy2(
+                cm_stage / "Resources/plugins/com.crosspaste.mouse/manifest.json",
+                bundled_app / "Contents/Resources/plugins/com.crosspaste.mouse/manifest.json",
+            )
+            shutil.copy2(
+                cm_stage / "Resources/LICENSE-CrossMouse.txt",
+                bundled_app / "Contents/Resources/LICENSE-CrossMouse.txt",
+            )
+
+            subprocess.run(
+                [str(SCRIPT_DIR / "sign-and-notarize.sh"), "app", str(bundled_app), "--identity", "-"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            # Stale upstream Contents/CodeResources must be cleared during inside-out re-signing.
+            self.assertFalse((bundled_app / "Contents/Helpers/CrossMouse.app/Contents/CodeResources").exists())
+            subprocess.run(
+                [
+                    str(SCRIPT_DIR / "verify-package.sh"),
+                    "--app",
+                    str(bundled_app),
+                    "--version",
+                    ws_version,
+                    "--full-version",
+                    full_version,
+                    "--arch",
+                    expected_arch,
+                    "--expect-bundled-crossmouse",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            # Bundled app must fail --expect-pure-agpl.
+            fail_agpl = subprocess.run(
+                [
+                    str(SCRIPT_DIR / "verify-package.sh"),
+                    "--app",
+                    str(bundled_app),
+                    "--version",
+                    ws_version,
+                    "--full-version",
+                    full_version,
+                    "--arch",
+                    expected_arch,
+                    "--expect-pure-agpl",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(fail_agpl.returncode, 0)
 
 
 if __name__ == "__main__":

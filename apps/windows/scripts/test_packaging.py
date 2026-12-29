@@ -342,6 +342,11 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("SignedUninstaller=yes", iss_text)
         self.assertIn("SignToolRetryCount=0", iss_text)
         self.assertIn('#define MySourceDir "..\\dist\\nativeaot-win-x64"', iss_text)
+        self.assertIn("#ifdef MyBundledCrossMouse", iss_text)
+        self.assertIn('InfoBeforeFile={#MySourceDir}\\LICENSE-CrossMouse.txt', iss_text)
+        self.assertIn("[InstallDelete]", iss_text)
+        self.assertIn('Name: "{app}\\plugins\\com.crosspaste.mouse"', iss_text)
+        self.assertIn('Name: "{app}\\LICENSE-CrossMouse.txt"', iss_text)
 
         lang_dir = WINDOWS_DIR / "packaging" / "Languages"
         self.assertTrue((lang_dir / "LICENSE.txt").is_file())
@@ -400,8 +405,21 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn('"/Scrosspaste=$SignToolCmd"', build_ps1)
         self.assertIn("Get-AuthenticodeSignature -LiteralPath $InstallerPath", build_ps1)
         self.assertIn('[string]$PublishMode = "NativeAot"', build_ps1)
+        self.assertIn("$BundledCrossMouseDir", build_ps1)
+        self.assertIn("$BundledCrossMouseTag", build_ps1)
+        self.assertIn("$BundledCrossMouseManifestUrl", build_ps1)
+        self.assertIn("bundle_crossmouse.py", build_ps1)
+        self.assertIn('"/DMyBundledCrossMouse=1"', build_ps1)
+        self.assertIn("Test-ValidTimestampedAuthenticode", build_ps1)
+        self.assertIn("LICENSE-CrossMouse.txt", build_ps1)
 
         verify_ps1 = (SCRIPTS_DIR / "verify-package.ps1").read_text(encoding="utf-8")
+        self.assertIn("[switch]$ExpectBundledCrossMouse", verify_ps1)
+        self.assertIn("[switch]$ExpectPureAgpl", verify_ps1)
+        self.assertIn("Assert-BundledCrossMouseState", verify_ps1)
+        self.assertIn('"packaging-channel.txt"', verify_ps1)
+        self.assertIn("stale-upgrade-sentinel.tmp", verify_ps1)
+        self.assertIn("user-data-sentinel.txt", verify_ps1)
         self.assertIn("Refusing to run -TestInstallerLifecycle", verify_ps1)
         self.assertIn("{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}_is1", verify_ps1)
         self.assertIn("$ResolvedPortableZipPath = (Resolve-Path -LiteralPath $PortableZipPath).Path", verify_ps1)
@@ -430,6 +448,10 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         package_msix_ps1 = (SCRIPTS_DIR / "package-msix.ps1").read_text(encoding="utf-8")
         self.assertIn("GetUnresolvedProviderPathFromPSPath($OutputPath)", package_msix_ps1)
         self.assertIn('Join-Path $StageDir "resources.pri"', package_msix_ps1)
+        self.assertIn('Join-Path $StageDir "packaging-channel.txt"', package_msix_ps1)
+        self.assertIn('"packaging-channel.txt"', package_msix_ps1)
+        self.assertIn("[switch]$ExpectBundledCrossMouse", package_msix_ps1)
+        self.assertIn("[switch]$ExpectPureAgpl", package_msix_ps1)
         self.assertIn('Copy-Item -LiteralPath $AppPri -Destination $ResourcesPri -Force', package_msix_ps1)
         self.assertIn('"resources.pri"', package_msix_ps1)
         self.assertIn('$expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")', package_msix_ps1)
@@ -439,11 +461,14 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("& $MakeAppxExe bundle /d $StageDir /p $OutputPath /bv $QuadVersion /o", package_bundle_ps1)
         self.assertIn('"appxmetadata/appxbundlemanifest.xml"', package_bundle_ps1)
         self.assertIn('"NetSparkle_Ed25519.pub"', package_bundle_ps1)
+        self.assertIn('"packaging-channel.txt"', package_bundle_ps1)
+        self.assertIn("$BundledCrossMouseState", package_bundle_ps1)
         self.assertIn('"resources.pri"', package_bundle_ps1)
         self.assertIn('RequiredArchitectures = @("x64", "arm64")', package_bundle_ps1)
         self.assertIn('$expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")', package_bundle_ps1)
 
         sign_ps1 = (SCRIPTS_DIR / "sign-binaries.ps1").read_text(encoding="utf-8")
+        self.assertIn("TimeStamperCertificate", sign_ps1)
         self.assertIn("CROSSPASTE_CERTUM_MAX_ATTEMPTS", sign_ps1)
         self.assertIn("CROSSPASTE_CERTUM_RETRY_BASE_SEC", sign_ps1)
         self.assertIn("Get-Random -Minimum 0 -Maximum 8", sign_ps1)
@@ -479,6 +504,12 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("default: NativeAot", win_release_wf)
         self.assertIn("- SelfContained", win_release_wf)
         self.assertIn("$verifyArgs.RunSmoke = $true", win_release_wf)
+        self.assertIn("crossmouse_release_tag:", win_release_wf)
+        self.assertIn("crossmouse_manifest_url:", win_release_wf)
+        self.assertIn("CROSSMOUSE_GITHUB_TOKEN:", win_release_wf)
+        self.assertIn("bundled-plugins.json", win_release_wf)
+        self.assertIn("$verifyArgs.ExpectBundledCrossMouse = $true", win_release_wf)
+        self.assertIn("$verifyArgs.ExpectPureAgpl = $true", win_release_wf)
 
         msstore_wf = (workflows_dir / "windows-msstore-publish.yml").read_text(encoding="utf-8")
         self.assertIn("version: v0.4.4", msstore_wf)
@@ -515,6 +546,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             arch: str,
             crlf: bool = False,
             include_resources_pri: bool = True,
+            include_channel_marker: bool = True,
             include_sparkle_pub: bool = False,
             extra_entries: int = 0,
         ) -> Path:
@@ -531,6 +563,8 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                 zf.writestr("AppxManifest.xml", manifest)
                 if include_resources_pri:
                     zf.writestr("resources.pri", b"PRI-DATA")
+                if include_channel_marker:
+                    zf.writestr("packaging-channel.txt", "msstore\n")
                 if include_sparkle_pub:
                     zf.writestr("NetSparkle_Ed25519.pub", "AAAA\n")
                 for i in range(extra_entries):
@@ -932,6 +966,39 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             self.assertNotEqual(leaked_proc.returncode, 0)
             self.assertIn("NetSparkle_Ed25519.pub", leaked_proc.stderr)
 
+            # Missing Store packaging-channel.txt marker must be rejected.
+            no_ch_arm64 = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-nochannel.arm64.msix",
+                manifest_version=f"{base_ver}.0",
+                arch="arm64",
+                include_channel_marker=False,
+            )
+            no_ch_bundle = make_bundle(
+                tmp_dir / f"crosspaste-{base_ver}-nochannel.msixbundle",
+                bundle_version=f"{base_ver}.0",
+                packages=[
+                    ("x64", f"{base_ver}.0", x64_msix),
+                    ("arm64", f"{base_ver}.0", no_ch_arm64),
+                ],
+            )
+            no_ch_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(no_ch_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(no_ch_proc.returncode, 0)
+            self.assertIn("packaging-channel.txt", no_ch_proc.stderr)
+
             # Non-zero 4th version component must be rejected for Store bundles.
             bad_rev_x64 = make_msix(
                 tmp_dir / f"crosspaste-{base_ver}-badrev.x64.msix",
@@ -1206,6 +1273,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             with zipfile.ZipFile(path, "w") as zf:
                 zf.writestr("AppxManifest.xml", manifest)
                 zf.writestr("resources.pri", b"PRI-DATA")
+                zf.writestr("packaging-channel.txt", "msstore\n")
             return path
 
         with tempfile.TemporaryDirectory(prefix="cp-msstore-locales-") as tmp:

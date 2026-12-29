@@ -1160,6 +1160,244 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ar.extract_changelog_section(repo_changelog.read_text(encoding="utf-8"), "9.9.9")
 
+    def test_dual_mode_pure_agpl_and_bundled_crossmouse_staging_and_release_notes(self) -> None:
+        def write_bundled_sidecar(platform_dir: Path, os_name: str, version: str = "0.1.0") -> None:
+            sidecar = {
+                "schema_version": 1,
+                "plugins": [
+                    {
+                        "id": "com.crosspaste.mouse",
+                        "name": "CrossMouse",
+                        "version": version,
+                        "license": "LicenseRef-CrossMouse-Proprietary",
+                        "license_file": "LICENSE-CrossMouse.txt",
+                        "artifacts": [
+                            {
+                                "os": os_name,
+                                "arch": ["x64"],
+                                "filename": f"crossmouse-{version}-{os_name}.zip",
+                                "sha256": "a" * 64,
+                            }
+                        ],
+                    }
+                ],
+            }
+            (platform_dir / "bundled-plugins.json").write_text(
+                json.dumps(sidecar, indent=2) + "\n", encoding="utf-8"
+            )
+
+        bundled_zip_entries = {
+            "bin/CrossPaste.exe": b"MZ-gui",
+            "bin/crosspaste_ffi.dll": b"MZ-ffi",
+            "bin/LICENSE": b"AGPL-3.0",
+            "bin/LICENSE-CrossMouse.txt": b"CrossMouse AGPL-3.0 Section 5 Notice",
+            "bin/Assets/Icons/crosspaste.ico": b"ICO",
+            "bin/NetSparkle_Ed25519.pub": (DUMMY_ED25519_PUB_B64 + "\n").encode("utf-8"),
+            "bin/plugins/com.crosspaste.mouse/manifest.json": b'{"id":"com.crosspaste.mouse"}',
+            "bin/plugins/com.crosspaste.mouse/crossmouse.exe": b"MZ-cm",
+            "bin/plugins/com.crosspaste.mouse/crossmouse_ffi.dll": b"MZ-cm-ffi",
+            "app/bin/crosspaste-cli.exe": b"MZ-cli",
+            "LICENSE": b"AGPL-3.0",
+        }
+
+        with tempfile.TemporaryDirectory(prefix="cp-ar-dual-") as tmp_str:
+            tmp = Path(tmp_str)
+            base_url = "https://oss.crosspaste.com/native-releases/3.0.1.1"
+            mac = _make_macos_bundle(tmp / "mac", version="3.0.1", revision=1, base_url=base_url)
+            win = _make_windows_bundle(
+                tmp / "win",
+                version="3.0.1",
+                revision=1,
+                base_url=base_url,
+                zip_entries=bundled_zip_entries,
+            )
+            lin = _make_linux_bundle(tmp / "lin", version="3.0.1", revision=1)
+            write_bundled_sidecar(mac, "macos")
+            write_bundled_sidecar(win, "windows")
+            write_bundled_sidecar(lin, "linux")
+
+            staged = tmp / "staged-bundled"
+            self.assertEqual(
+                ar.main(
+                    [
+                        "stage",
+                        "--version",
+                        "3.0.1",
+                        "--revision",
+                        "1",
+                        "--channel",
+                        "native-preview",
+                        "--macos-dir",
+                        str(mac),
+                        "--windows-dir",
+                        str(win),
+                        "--linux-dir",
+                        str(lin),
+                        "--require-all-platforms",
+                        "--output-dir",
+                        str(staged),
+                    ]
+                ),
+                0,
+            )
+            # bundled-plugins.json must NOT leak into flat downloadable release/ dir.
+            self.assertFalse((staged / "release" / "bundled-plugins.json").exists())
+            manifest_path = staged / "site-staging" / "meta" / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["bundled_plugins"]), 1)
+            self.assertEqual(manifest["bundled_plugins"][0]["id"], "com.crosspaste.mouse")
+            self.assertEqual(manifest["bundled_plugins"][0]["version"], "0.1.0")
+            self.assertEqual(len(manifest["bundled_plugins"][0]["artifacts"]), 3)
+
+            # verify-staging and verify-release-downloads (OSS -> GitHub Release mirror) pass cleanly.
+            self.assertEqual(
+                ar.main(
+                    [
+                        "verify-staging",
+                        "--staging-dir",
+                        str(staged / "site-staging"),
+                        "--release-dir",
+                        str(staged / "release"),
+                        "--version",
+                        "3.0.1",
+                        "--revision",
+                        "1",
+                        "--channel",
+                        "native-preview",
+                        "--require-all-platforms",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                ar.main(
+                    [
+                        "verify-release-downloads",
+                        "--release-dir",
+                        str(staged / "release"),
+                        "--manifest",
+                        str(manifest_path),
+                        "--full-version",
+                        "3.0.1.1",
+                        "--channel",
+                        "native-preview",
+                        "--require-all-platforms",
+                    ]
+                ),
+                0,
+            )
+
+            # Release notes must include AGPL-3.0 Section 5 Mere Aggregation disclosure when bundled.
+            changelog = tmp / "CHANGELOG.md"
+            changelog.write_text("# [3.0.1] - 2026-12-29\n\n- Bundled CrossMouse support.\n", encoding="utf-8")
+            bundled_notes = ar.render_github_release_notes(
+                changelog_path=changelog,
+                version="3.0.1",
+                full_version="3.0.1.1",
+                channel="native-preview",
+                prerelease=True,
+                manifest_path=manifest_path,
+            )
+            self.assertIn("AGPL-3.0 Section 5 Mere Aggregation", bundled_notes)
+            self.assertIn("com.crosspaste.mouse", bundled_notes)
+            self.assertIn("LICENSE-CrossMouse.txt", bundled_notes)
+            self.assertIn("disabled by default", bundled_notes)
+
+            # Pure AGPL release notes must NOT emit the CrossMouse aggregation disclosure.
+            pure_manifest = tmp / "pure-manifest.json"
+            pure_manifest.write_text(
+                json.dumps({"platforms": ["macos", "windows", "linux"], "release": {"checksum.txt": {}}}),
+                encoding="utf-8",
+            )
+            pure_notes = ar.render_github_release_notes(
+                changelog_path=changelog,
+                version="3.0.1",
+                full_version="3.0.1.1",
+                channel="production",
+                prerelease=False,
+                manifest_path=pure_manifest,
+            )
+            self.assertNotIn("AGPL-3.0 Section 5 Mere Aggregation", pure_notes)
+            self.assertNotIn("LICENSE-CrossMouse.txt", pure_notes)
+
+            # Cross-platform inconsistency (Linux missing bundled-plugins.json) must fail closed.
+            (lin / "bundled-plugins.json").unlink()
+            self.assertNotEqual(
+                ar.main(
+                    [
+                        "stage",
+                        "--version",
+                        "3.0.1",
+                        "--revision",
+                        "1",
+                        "--channel",
+                        "native-preview",
+                        "--macos-dir",
+                        str(mac),
+                        "--windows-dir",
+                        str(win),
+                        "--linux-dir",
+                        str(lin),
+                        "--output-dir",
+                        str(tmp / "staged-mismatch-state"),
+                    ]
+                ),
+                0,
+            )
+
+            # Cross-platform CrossMouse version mismatch (Linux 0.2.0 vs macOS/Windows 0.1.0) must fail closed.
+            write_bundled_sidecar(lin, "linux", version="0.2.0")
+            self.assertNotEqual(
+                ar.main(
+                    [
+                        "stage",
+                        "--version",
+                        "3.0.1",
+                        "--revision",
+                        "1",
+                        "--channel",
+                        "native-preview",
+                        "--macos-dir",
+                        str(mac),
+                        "--windows-dir",
+                        str(win),
+                        "--linux-dir",
+                        str(lin),
+                        "--output-dir",
+                        str(tmp / "staged-mismatch-ver"),
+                    ]
+                ),
+                0,
+            )
+
+            # Portable ZIP carrying MSIX packaging-channel.txt must fail closed.
+            bad_win = _make_windows_bundle(
+                tmp / "win-bad-channel",
+                version="3.0.1",
+                revision=1,
+                base_url=base_url,
+                zip_entries={**bundled_zip_entries, "bin/packaging-channel.txt": b"msstore\n"},
+            )
+            write_bundled_sidecar(bad_win, "windows")
+            self.assertNotEqual(
+                ar.main(
+                    [
+                        "stage",
+                        "--version",
+                        "3.0.1",
+                        "--revision",
+                        "1",
+                        "--channel",
+                        "native-preview",
+                        "--windows-dir",
+                        str(bad_win),
+                        "--output-dir",
+                        str(tmp / "staged-bad-channel"),
+                    ]
+                ),
+                0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

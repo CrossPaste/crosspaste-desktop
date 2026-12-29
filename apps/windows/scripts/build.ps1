@@ -24,6 +24,17 @@ param(
 
     [string]$MsixSignCertSha1 = $env:CROSSPASTE_MSIX_SIGN_CERT_SHA1,
 
+    [string]$BundledCrossMouseDir = $env:CROSSPASTE_BUNDLED_CROSSMOUSE_DIR,
+
+    [string]$BundledCrossMouseTag = $env:CROSSPASTE_BUNDLED_CROSSMOUSE_TAG,
+
+    [string]$BundledCrossMouseManifestUrl = $env:CROSSPASTE_BUNDLED_CROSSMOUSE_MANIFEST_URL,
+
+    [string]$BundledCrossMouseRepo = $(if ([string]::IsNullOrWhiteSpace($env:CROSSPASTE_BUNDLED_CROSSMOUSE_REPO)) { "CrossPaste/crossmouse" } else { $env:CROSSPASTE_BUNDLED_CROSSMOUSE_REPO }),
+
+    [string]$BundledCrossMouseMetadataOut = "",
+
+    [switch]$AllowUnsignedCrossMouse,
     [switch]$Sign,
     [switch]$InstallBindgen,
     [switch]$SkipTests,
@@ -58,6 +69,22 @@ function Test-ValidEd25519PublicKey {
     } catch {
         return $false
     }
+}
+
+function Resolve-PythonExe {
+    foreach ($candidate in @("python3", "python")) {
+        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+        if ($cmd) {
+            return $cmd.Source
+        }
+    }
+    throw "Python 3 (python3 or python) was not found on PATH; it is required for bundled CrossMouse verification."
+}
+
+function Test-ValidTimestampedAuthenticode {
+    param([string]$FilePath)
+    $sig = Get-AuthenticodeSignature -LiteralPath $FilePath
+    return ($sig.Status -eq [System.Management.Automation.SignatureStatus]::Valid) -and ($null -ne $sig.TimeStamperCertificate)
 }
 
 function Resolve-InnoSetupCompiler {
@@ -131,6 +158,57 @@ if ($PublishMode -eq "None" -and ($WantZip -or $WantInstaller -or $WantMsix)) {
 $WinProj = Join-Path $WindowsDir "src\CrossPaste.Windows\CrossPaste.Windows.csproj"
 $DistDir = Join-Path $WindowsDir "dist"
 $OutDir = Join-Path $DistDir "$($PublishMode.ToLowerInvariant())-$Rid"
+
+$CrossMouseSourceCount = 0
+if (-not [string]::IsNullOrWhiteSpace($BundledCrossMouseDir)) { $CrossMouseSourceCount++ }
+if (-not [string]::IsNullOrWhiteSpace($BundledCrossMouseTag)) { $CrossMouseSourceCount++ }
+if (-not [string]::IsNullOrWhiteSpace($BundledCrossMouseManifestUrl)) { $CrossMouseSourceCount++ }
+if ($CrossMouseSourceCount -gt 1) {
+    throw "Specify at most one of -BundledCrossMouseDir, -BundledCrossMouseTag, or -BundledCrossMouseManifestUrl."
+}
+$HasBundledCrossMouse = ($CrossMouseSourceCount -eq 1)
+$CrossMouseStageDir = $null
+
+# Fail-closed before running Cargo/dotnet if optional CrossMouse bundling is configured and invalid.
+if ($HasBundledCrossMouse) {
+    $PythonExe = Resolve-PythonExe
+    $BundlerScript = Join-Path $RepoRoot "tools\release\bundle_crossmouse.py"
+    if (-not (Test-Path -LiteralPath $BundlerScript -PathType Leaf)) {
+        throw "CrossMouse bundler script not found: $BundlerScript"
+    }
+    $CrossMouseStageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-crossmouse-stage-" + [Guid]::NewGuid().ToString("N"))
+    $CmArgs = @(
+        $BundlerScript,
+        "prepare",
+        "--platform", "windows",
+        "--arch", $ArchTag,
+        "--app-version", $AppVersion,
+        "--output-dir", $CrossMouseStageDir
+    )
+    if (-not [string]::IsNullOrWhiteSpace($BundledCrossMouseDir)) {
+        $CmArgs += @("--source-dir", $BundledCrossMouseDir.Trim())
+    } elseif (-not [string]::IsNullOrWhiteSpace($BundledCrossMouseTag)) {
+        $CmArgs += @("--release-tag", $BundledCrossMouseTag.Trim(), "--repo", $BundledCrossMouseRepo.Trim())
+    } else {
+        $CmArgs += @("--manifest-url", $BundledCrossMouseManifestUrl.Trim())
+    }
+    if (-not $AllowUnsignedCrossMouse) {
+        $CmArgs += "--require-signed"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($BundledCrossMouseMetadataOut)) {
+        $CmArgs += @("--metadata-out", $BundledCrossMouseMetadataOut.Trim())
+    }
+    Write-Host "==> Preparing verified bundled CrossMouse plugin ($ArchTag)..."
+    & $PythonExe @CmArgs
+    if ($LASTEXITCODE -ne 0) {
+        if (Test-Path -LiteralPath $CrossMouseStageDir) {
+            Remove-Item -LiteralPath $CrossMouseStageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        throw "bundle_crossmouse.py failed with exit code $LASTEXITCODE."
+    }
+}
+
+try {
 
 if (-not $SkipBuild) {
     $GenScript = Join-Path $ScriptDir "gen-bindings.ps1"
@@ -234,11 +312,54 @@ if ($null -ne $NormalizedSparkleKey) {
     Remove-Item -LiteralPath $SparklePubPath -Force
 }
 
+# Remove any stale bundled CrossMouse artifacts (important when -SkipBuild reuses $OutDir)
+# before optionally injecting the freshly verified CrossMouse payload.
+$BundledPluginDest = Join-Path $OutDir "plugins\com.crosspaste.mouse"
+$BundledLicenseDest = Join-Path $OutDir "LICENSE-CrossMouse.txt"
+if (Test-Path -LiteralPath $BundledPluginDest) {
+    Remove-Item -LiteralPath $BundledPluginDest -Recurse -Force
+}
+if (Test-Path -LiteralPath $BundledLicenseDest -PathType Leaf) {
+    Remove-Item -LiteralPath $BundledLicenseDest -Force
+}
+$PluginsRootDir = Join-Path $OutDir "plugins"
+if ((Test-Path -LiteralPath $PluginsRootDir -PathType Container) -and ((Get-ChildItem -LiteralPath $PluginsRootDir -Force | Measure-Object).Count -eq 0)) {
+    Remove-Item -LiteralPath $PluginsRootDir -Force
+}
+
 $HasCertumEnv = (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_EMAIL)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_TOTP_SECRET)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_CARD)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_ALIAS))
 $ShouldSign = $Sign.IsPresent -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SIGN_CERT_PATH)) -or (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SIGN_CERT_SHA1)) -or $HasCertumEnv
 $SignScript = Join-Path $ScriptDir "sign-binaries.ps1"
+
+$CrossMouseFilesToSign = @()
+if ($HasBundledCrossMouse) {
+    Write-Host "==> Injecting bundled CrossMouse plugin ($ArchTag) -> $BundledPluginDest"
+    New-Item -ItemType Directory -Force -Path $BundledPluginDest | Out-Null
+    Copy-Item -Path (Join-Path $CrossMouseStageDir "plugins\com.crosspaste.mouse\*") -Destination $BundledPluginDest -Recurse -Force
+    Copy-Item -LiteralPath (Join-Path $CrossMouseStageDir "LICENSE-CrossMouse.txt") -Destination $BundledLicenseDest -Force
+
+    foreach ($cmRel in @("crossmouse.exe", "crossmouse_ffi.dll")) {
+        $cmBin = Join-Path $BundledPluginDest $cmRel
+        if (-not (Test-Path -LiteralPath $cmBin -PathType Leaf)) {
+            throw "Bundled CrossMouse binary missing after staging: $cmBin"
+        }
+        $cmSig = Get-AuthenticodeSignature -LiteralPath $cmBin
+        if (Test-ValidTimestampedAuthenticode -FilePath $cmBin) {
+            Write-Host "    Verified Authenticode + RFC3161 timestamp on $cmRel (Signer: $($cmSig.SignerCertificate.Subject))"
+        } elseif ($ShouldSign) {
+            Write-Host "    $cmRel lacks a valid timestamped Authenticode signature (status=$($cmSig.Status)); queuing for RFC3161 re-signing..."
+            $CrossMouseFilesToSign += $cmBin
+        } elseif (-not $AllowUnsignedCrossMouse) {
+            throw "Bundled CrossMouse binary '$cmRel' does not have a valid timestamped Authenticode signature (status=$($cmSig.Status)) and no Windows signing credentials are configured (pass -AllowUnsignedCrossMouse only for unsigned local dev builds)."
+        } else {
+            Write-Warning "Bundled CrossMouse binary '$cmRel' is unsigned (status=$($cmSig.Status)); continuing because -AllowUnsignedCrossMouse was specified."
+        }
+    }
+}
+
 if ($ShouldSign) {
-    & $SignScript -Files @($ExePath, $DllPath, $CliPath)
+    $FilesToSign = @($ExePath, $DllPath, $CliPath) + $CrossMouseFilesToSign
+    & $SignScript -Files $FilesToSign
 }
 
 $TotalBytes = (Get-ChildItem -LiteralPath $OutDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
@@ -322,6 +443,9 @@ if ($WantInstaller) {
         "/DMyOutputBaseFilename=$BaseName",
         "/DMyRepoRoot=$RepoRoot"
     )
+    if ($HasBundledCrossMouse) {
+        $IsccArgs += "/DMyBundledCrossMouse=1"
+    }
     if ($ShouldSign) {
         $PowerShellExe = (Get-Process -Id $PID).Path
         $EscapedPwsh = $PowerShellExe.Replace('$', '$$')
@@ -352,12 +476,19 @@ if ($WantInstaller) {
 if ($WantMsix) {
     $MsixScript = Join-Path $ScriptDir "package-msix.ps1"
     $MsixPath = Join-Path $DistDir "crosspaste-$AppVersion-store.$ArchTag.msix"
-    & $MsixScript `
-        -PublishDir $OutDir `
-        -Version $AppVersion `
-        -Platform $Platform `
-        -OutputPath $MsixPath `
-        -StoreRevision 0
+    $MsixParams = @{
+        PublishDir    = $OutDir
+        Version       = $AppVersion
+        Platform      = $Platform
+        OutputPath    = $MsixPath
+        StoreRevision = 0
+    }
+    if ($HasBundledCrossMouse) {
+        $MsixParams.ExpectBundledCrossMouse = $true
+    } else {
+        $MsixParams.ExpectPureAgpl = $true
+    }
+    & $MsixScript @MsixParams
     # Store MSIX packages are signed by Microsoft Store; never reuse the desktop Authenticode cert
     # because MSIX requires the certificate Subject to match AppxManifest Publisher exactly.
     # Only sign when a dedicated sideload/MSIX certificate is explicitly provided.
@@ -389,5 +520,10 @@ if ($WantMsix) {
         & $SignScript @msixSignArgs
     } else {
         Write-Host "==> Leaving Store MSIX unsigned for Microsoft Store signing (set CROSSPASTE_MSIX_SIGN_CERT_PATH or -MsixSignCertPath only for sideload testing)."
+    }
+}
+} finally {
+    if (-not [string]::IsNullOrWhiteSpace($CrossMouseStageDir) -and (Test-Path -LiteralPath $CrossMouseStageDir)) {
+        Remove-Item -LiteralPath $CrossMouseStageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

@@ -127,18 +127,91 @@ public interface INetSparkleUpdateDriver : IDisposable
 }
 
 /// <summary>
-/// Detects whether the current process is running with an MSIX / Microsoft Store package identity.
+/// Detects whether the current process is running with an MSIX / Microsoft Store package identity
+/// or from a Microsoft Store MSIX package carrying the read-only <c>packaging-channel.txt</c> marker.
 /// </summary>
 public static class WindowsPackageIdentityDetector
 {
+    public const string PackagingChannelMarkerFileName = "packaging-channel.txt";
+
     private const int ErrorSuccess = 0;
     private const int ErrorInsufficientBuffer = 122;
+    private const int MaxChannelMarkerBytes = 64;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int GetCurrentPackageFullName(ref uint packageFullNameLength, char[]? packageFullName);
 
-    public static bool IsPackagedStoreApp()
+    public static bool HasStoreChannelMarker(string? baseDirectory)
     {
+        if (string.IsNullOrWhiteSpace(baseDirectory))
+        {
+            return false;
+        }
+
+        string fullBase;
+        try
+        {
+            fullBase = Path.GetFullPath(baseDirectory.Trim())
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (ReadsStoreChannelMarker(Path.Combine(fullBase, PackagingChannelMarkerFileName)))
+        {
+            return true;
+        }
+
+        if (string.Equals(Path.GetFileName(fullBase), "bin", StringComparison.OrdinalIgnoreCase))
+        {
+            var parent = Path.GetDirectoryName(fullBase);
+            if (!string.IsNullOrWhiteSpace(parent)
+                && ReadsStoreChannelMarker(Path.Combine(parent, PackagingChannelMarkerFileName)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ReadsStoreChannelMarker(string markerPath)
+    {
+        try
+        {
+            if (!File.Exists(markerPath))
+            {
+                return false;
+            }
+
+            using var stream = new FileStream(markerPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var buffer = new byte[MaxChannelMarkerBytes];
+            var read = stream.Read(buffer, 0, buffer.Length);
+            if (read <= 0)
+            {
+                return false;
+            }
+
+            var value = Encoding.UTF8.GetString(buffer, 0, read).Trim();
+            return string.Equals(value, "msstore", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "msix", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "store", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool IsPackagedStoreApp(string? baseDirectory = null)
+    {
+        if (HasStoreChannelMarker(baseDirectory ?? AppContext.BaseDirectory))
+        {
+            return true;
+        }
+
         if (!OperatingSystem.IsWindows())
         {
             return false;
@@ -1138,7 +1211,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             : downloadDirectory;
         _checkTimeout = checkTimeout ?? TimeSpan.FromSeconds(15);
 
-        var isStore = isPackagedStoreAppOverride ?? WindowsPackageIdentityDetector.IsPackagedStoreApp();
+        var isStore = isPackagedStoreAppOverride ?? WindowsPackageIdentityDetector.IsPackagedStoreApp(effectiveBaseDir);
         var hasValidKey = StrictEd25519SoftwareDownloadVerifier.IsValidBase64Ed25519PublicKey(_publicEd25519Key);
         var portableLayout = isStore
             ? default

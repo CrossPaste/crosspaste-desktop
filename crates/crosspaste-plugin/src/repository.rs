@@ -65,7 +65,18 @@ impl PackagingChannel {
     pub fn detect() -> Self {
         Self::detect_with(
             std::env::var(PACKAGING_CHANNEL_ENV).ok().as_deref(),
-            crosspaste_platform::packaging::is_windows_packaged_msix(),
+            crosspaste_platform::packaging::is_windows_msstore_distribution(),
+        )
+    }
+
+    pub fn detect_with_exe(
+        env_override: Option<&str>,
+        is_msix: bool,
+        current_exe: Option<&Path>,
+    ) -> Self {
+        Self::detect_with(
+            env_override,
+            is_msix || crosspaste_platform::packaging::has_msstore_channel_marker_at(current_exe),
         )
     }
 
@@ -1751,6 +1762,39 @@ mod tests {
         );
         assert!(PackagingChannel::Direct.allows_remote_plugin_downloads());
         assert!(!PackagingChannel::MicrosoftStore.allows_remote_plugin_downloads());
+
+        // In-package `packaging-channel.txt` marker injected by package-msix.ps1 must also force
+        // MicrosoftStore channel for both `CrossPaste.exe` and `bin/crosspaste-cli.exe`.
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_root = tmp.path().join("msix-root");
+        let cli_dir = pkg_root.join("bin");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let gui_exe = pkg_root.join("CrossPaste.exe");
+        let cli_exe = cli_dir.join("crosspaste-cli.exe");
+        std::fs::write(&gui_exe, b"").unwrap();
+        std::fs::write(&cli_exe, b"").unwrap();
+        assert_eq!(
+            PackagingChannel::detect_with_exe(None, false, Some(&gui_exe)),
+            PackagingChannel::Direct
+        );
+        std::fs::write(
+            pkg_root.join(crosspaste_platform::packaging::PACKAGING_CHANNEL_MARKER_FILE),
+            "msstore\n",
+        )
+        .unwrap();
+        assert_eq!(
+            PackagingChannel::detect_with_exe(None, false, Some(&gui_exe)),
+            PackagingChannel::MicrosoftStore
+        );
+        assert_eq!(
+            PackagingChannel::detect_with_exe(None, false, Some(&cli_exe)),
+            PackagingChannel::MicrosoftStore
+        );
+        // Explicit `direct` env override still works for local diagnostics.
+        assert_eq!(
+            PackagingChannel::detect_with_exe(Some("direct"), false, Some(&gui_exe)),
+            PackagingChannel::Direct
+        );
     }
 
     fn write_service_plugin(

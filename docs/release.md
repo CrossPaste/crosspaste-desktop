@@ -38,6 +38,12 @@ Run the three manual platform packaging workflows for the same `version` (matchi
    - Preview: set `rpm_repo_url: https://oss.crosspaste.com/site-native/rpm/` and `apt_repo_url: https://oss.crosspaste.com/site-native/debian`
    - Production: leave defaults (`https://oss.crosspaste.com/site/rpm/` and `https://oss.crosspaste.com/site/debian`)
 
+**Optional official CrossMouse bundling (AGPL-3.0 Section 5 Mere Aggregation)**:
+- All build scripts (`apps/macos/scripts/build.sh`, `apps/windows/scripts/build.ps1`, `apps/linux/scripts/build.sh`) and platform release workflows default to **pure AGPL-3.0 builds** with zero proprietary plugins.
+- To aggregate an official signed CrossMouse release into prebuilt distribution packages, explicitly pass `crossmouse_release_tag` (e.g. `v0.1.0`, authenticated via `CROSSMOUSE_RELEASE_TOKEN` / `RELEASE_TOKEN` for private `CrossPaste/crossmouse`) or `crossmouse_manifest_url` (HTTPS `release-manifest.json`) to all three platform workflows (or `--bundled-crossmouse-dir` / `-BundledCrossMouseDir` locally).
+- `tools/release/bundle_crossmouse.py` fails closed on `SHA256SUMS.txt` / archive SHA-256 / `minAppVersion` / binary architecture mismatches, stages platform-native layouts (Apple TN2206 `Contents/Helpers/CrossMouse.app` on macOS, `plugins\com.crosspaste.mouse\` on Windows, `/usr/lib/crosspaste/plugins/com.crosspaste.mouse/` on Linux), injects `LICENSE-CrossMouse.txt` (plus RPM `License:` and DEB `copyright` disclosures), and writes `bundled-plugins.json`.
+- `stage-release.yml` enforces cross-platform bundling consistency across macOS, Windows, and Linux and records `bundled_plugins` inside `site-staging/meta/manifest.json`; `github-release.yml` mirrors the exact same verified OSS binaries onto GitHub Releases and automatically renders the AGPL-3.0 Section 5 Mere Aggregation disclosure in the Release Notes.
+
 Record the three GitHub Actions Run IDs.
 
 ### 2. Stage Unified Release (Dry-Run or Upload to OSS)

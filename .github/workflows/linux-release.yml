@@ -25,6 +25,18 @@ on:
         description: "Optional URIs override for embedded crosspaste.sources (default: https://oss.crosspaste.com/site/debian)"
         required: false
         default: ""
+      crossmouse_release_tag:
+        description: "Optional CrossMouse GitHub Release tag to bundle (e.g. v0.1.0; empty = pure AGPL-3.0 build)"
+        required: false
+        default: ""
+      crossmouse_manifest_url:
+        description: "Optional HTTPS URL to CrossMouse release-manifest.json (mutually exclusive with crossmouse_release_tag)"
+        required: false
+        default: ""
+      crossmouse_repo:
+        description: "GitHub repository for crossmouse_release_tag"
+        required: false
+        default: "CrossPaste/crossmouse"
 
 jobs:
   prepare:
@@ -34,6 +46,10 @@ jobs:
       revision: ${{ steps.meta.outputs.revision }}
       full_version: ${{ steps.meta.outputs.full_version }}
       matrix: ${{ steps.meta.outputs.matrix }}
+      crossmouse_release_tag: ${{ steps.meta.outputs.crossmouse_release_tag }}
+      crossmouse_manifest_url: ${{ steps.meta.outputs.crossmouse_manifest_url }}
+      crossmouse_repo: ${{ steps.meta.outputs.crossmouse_repo }}
+      bundled_crossmouse: ${{ steps.meta.outputs.bundled_crossmouse }}
     steps:
       - uses: actions/checkout@v7
 
@@ -43,6 +59,9 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_REVISION: ${{ inputs.revision }}
           INPUT_BUILD_ARM64: ${{ inputs.build_arm64 }}
+          INPUT_CM_TAG: ${{ inputs.crossmouse_release_tag }}
+          INPUT_CM_URL: ${{ inputs.crossmouse_manifest_url }}
+          INPUT_CM_REPO: ${{ inputs.crossmouse_repo }}
         run: |
           set -euo pipefail
           WORKSPACE_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
@@ -78,11 +97,42 @@ jobs:
             MATRIX="{\"include\":[${X64_ENTRY}]}"
           fi
 
+          CM_TAG="${INPUT_CM_TAG:-}"
+          CM_URL="${INPUT_CM_URL:-}"
+          CM_REPO="${INPUT_CM_REPO:-CrossPaste/crossmouse}"
+          CM_REPO="${CM_REPO:-CrossPaste/crossmouse}"
+          if [[ -n "$CM_TAG" && -n "$CM_URL" ]]; then
+            echo "crossmouse_release_tag and crossmouse_manifest_url are mutually exclusive." >&2
+            exit 1
+          fi
+          BUNDLED_CM="false"
+          if [[ -n "$CM_TAG" ]]; then
+            if [[ ! "$CM_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ || "$CM_TAG" == *".."* ]]; then
+              echo "Invalid crossmouse_release_tag '$CM_TAG'." >&2
+              exit 1
+            fi
+            if [[ ! "$CM_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo "Invalid crossmouse_repo '$CM_REPO'." >&2
+              exit 1
+            fi
+            BUNDLED_CM="true"
+          elif [[ -n "$CM_URL" ]]; then
+            if [[ ! "$CM_URL" =~ ^https://[^[:space:]]+$ ]]; then
+              echo "crossmouse_manifest_url must be a valid https:// URL (got '$CM_URL')." >&2
+              exit 1
+            fi
+            BUNDLED_CM="true"
+          fi
+
           {
             echo "version=${WORKSPACE_VER}"
             echo "revision=${REV_DEC}"
             echo "full_version=${WORKSPACE_VER}.${REV_DEC}"
             echo "matrix=${MATRIX}"
+            echo "crossmouse_release_tag=${CM_TAG}"
+            echo "crossmouse_manifest_url=${CM_URL}"
+            echo "crossmouse_repo=${CM_REPO}"
+            echo "bundled_crossmouse=${BUNDLED_CM}"
           } >> "$GITHUB_OUTPUT"
 
   build-linux:
@@ -147,16 +197,54 @@ jobs:
           restore-keys: |
             el9-linux-release-${{ matrix.arch }}-
 
+      - name: Fetch and verify optional CrossMouse release assets (${{ matrix.arch }})
+        if: needs.prepare.outputs.bundled_crossmouse == 'true'
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          CM_TAG: ${{ needs.prepare.outputs.crossmouse_release_tag }}
+          CM_URL: ${{ needs.prepare.outputs.crossmouse_manifest_url }}
+          CM_REPO: ${{ needs.prepare.outputs.crossmouse_repo }}
+          CROSSMOUSE_GITHUB_TOKEN: ${{ secrets.CROSSMOUSE_RELEASE_TOKEN || secrets.RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          CM_SRC_DIR="$(mktemp -d "${RUNNER_TEMP}/crossmouse-src-${MATRIX_ARCH}.XXXXXX")"
+          FETCH_ARGS=(
+            fetch
+            --platform linux
+            --arch "${MATRIX_ARCH}"
+            --app-version "${META_VERSION}"
+            --output-dir "${CM_SRC_DIR}"
+          )
+          if [[ -n "${CM_TAG}" ]]; then
+            FETCH_ARGS+=(--release-tag "${CM_TAG}" --repo "${CM_REPO}")
+          else
+            FETCH_ARGS+=(--manifest-url "${CM_URL}")
+          fi
+          python3 tools/release/bundle_crossmouse.py "${FETCH_ARGS[@]}"
+          echo "CROSSMOUSE_SRC_DIR=${CM_SRC_DIR}" >> "$GITHUB_ENV"
+
       - name: Build, test, and package EL9 tarball and AppImage (${{ matrix.arch }})
         env:
           META_VERSION: ${{ needs.prepare.outputs.version }}
           META_REVISION: ${{ needs.prepare.outputs.revision }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
+          CROSSMOUSE_SRC_DIR: ${{ env.CROSSMOUSE_SRC_DIR }}
           APPIMAGETOOL_PATH: ${{ env.APPIMAGETOOL_PATH }}
         run: |
           set -euo pipefail
           mkdir -p .el9-cargo target-el9 apps/linux/dist
-          # Deliberately omit RPM_SIGNING_KEY from the build/test/AppImage container so
-          # build scripts, tests, and third-party appimagetool cannot access release keys.
+          # Deliberately omit RPM_SIGNING_KEY and CROSSMOUSE_GITHUB_TOKEN from the build/test/AppImage
+          # container so build scripts, tests, and third-party appimagetool cannot access release keys.
+          DOCKER_EXTRA_ARGS=()
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            DOCKER_EXTRA_ARGS+=(
+              -e CROSSPASTE_BUNDLED_CROSSMOUSE_DIR=/crossmouse-src
+              -e CROSSPASTE_BUNDLED_CROSSMOUSE_METADATA_OUT="/workspace/apps/linux/dist/bundled-plugins-${MATRIX_ARCH}.json"
+              -v "${CROSSMOUSE_SRC_DIR}:/crossmouse-src:ro"
+            )
+          fi
           docker run --rm \
             -e CARGO_HOME=/workspace/.el9-cargo \
             -e CARGO_TARGET_DIR=/workspace/target-el9 \
@@ -164,6 +252,8 @@ jobs:
             -e CROSSPASTE_APP_REVISION="${META_REVISION}" \
             -e CROSSPASTE_APPIMAGE_MAX_GLIBC=2.34 \
             -e APPIMAGETOOL=/appimagetool \
+            -e BUNDLED_CM="${BUNDLED_CM}" \
+            "${DOCKER_EXTRA_ARGS[@]}" \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -v "${APPIMAGETOOL_PATH}:/appimagetool:ro" \
             crosspaste-el9-builder \
@@ -171,8 +261,12 @@ jobs:
               cargo clippy -p crosspaste-linux --all-targets -- -D warnings
               cargo test -p crosspaste-linux
               apps/linux/scripts/build.sh release --tarball --appimage
-              apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste-*-linux-*.tar.gz
-              apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste-*.AppImage
+              CM_VERIFY_FLAG="--expect-pure-agpl"
+              if [[ "${BUNDLED_CM}" == "true" ]]; then
+                CM_VERIFY_FLAG="--expect-bundled-crossmouse"
+              fi
+              apps/linux/scripts/verify-package.sh "${CM_VERIFY_FLAG}" apps/linux/dist/crosspaste-*-linux-*.tar.gz
+              apps/linux/scripts/verify-package.sh "${CM_VERIFY_FLAG}" apps/linux/dist/crosspaste-*.AppImage
             '
           sudo chown -R "$(id -u):$(id -g)" apps/linux/dist target-el9 .el9-cargo
 
@@ -180,27 +274,43 @@ jobs:
         env:
           META_VERSION: ${{ needs.prepare.outputs.version }}
           META_REVISION: ${{ needs.prepare.outputs.revision }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
+          CROSSMOUSE_SRC_DIR: ${{ env.CROSSMOUSE_SRC_DIR }}
           RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
           CROSSPASTE_RPM_REPO_URL: ${{ inputs.rpm_repo_url }}
         run: |
           set -euo pipefail
           # Isolated RPM packaging/signing step: receives RPM_SIGNING_KEY only, without
           # running cargo builds/tests or mounting appimagetool.
+          DOCKER_EXTRA_ARGS=()
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            DOCKER_EXTRA_ARGS+=(
+              -e CROSSPASTE_BUNDLED_CROSSMOUSE_DIR=/crossmouse-src
+              -v "${CROSSMOUSE_SRC_DIR}:/crossmouse-src:ro"
+            )
+          fi
           docker run --rm \
             -e CARGO_TARGET_DIR=/workspace/target-el9 \
             -e CROSSPASTE_APP_VERSION="${META_VERSION}" \
             -e CROSSPASTE_APP_REVISION="${META_REVISION}" \
+            -e BUNDLED_CM="${BUNDLED_CM}" \
             -e RPM_SIGNING_KEY \
             -e CROSSPASTE_RPM_REPO_URL \
+            "${DOCKER_EXTRA_ARGS[@]}" \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             crosspaste-el9-builder \
             bash -euo pipefail -c '
               apps/linux/scripts/build.sh release --rpm --skip-build
+              VERIFY_FLAGS=()
               if [[ -n "${RPM_SIGNING_KEY:-}" ]]; then
-                apps/linux/scripts/verify-package.sh --expect-repo-config apps/linux/dist/crosspaste-*.rpm
-              else
-                apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste-*.rpm
+                VERIFY_FLAGS+=(--expect-repo-config)
               fi
+              if [[ "${BUNDLED_CM}" == "true" ]]; then
+                VERIFY_FLAGS+=(--expect-bundled-crossmouse)
+              else
+                VERIFY_FLAGS+=(--expect-pure-agpl)
+              fi
+              apps/linux/scripts/verify-package.sh "${VERIFY_FLAGS[@]}" apps/linux/dist/crosspaste-*.rpm
             '
           sudo chown -R "$(id -u):$(id -g)" apps/linux/dist
 
@@ -208,20 +318,29 @@ jobs:
         env:
           META_VERSION: ${{ needs.prepare.outputs.version }}
           META_REVISION: ${{ needs.prepare.outputs.revision }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
+          CROSSMOUSE_SRC_DIR: ${{ env.CROSSMOUSE_SRC_DIR }}
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
           CROSSPASTE_APT_REPO_URL: ${{ inputs.apt_repo_url }}
         run: |
           set -euo pipefail
+          BUILD_ARGS=(release --deb --skip-build)
+          VERIFY_FLAGS=()
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            BUILD_ARGS+=(--bundled-crossmouse-dir "${CROSSMOUSE_SRC_DIR}")
+            VERIFY_FLAGS+=(--expect-bundled-crossmouse)
+          else
+            VERIFY_FLAGS+=(--expect-pure-agpl)
+          fi
+          if [[ -n "${APT_SIGNING_KEY:-}" ]]; then
+            VERIFY_FLAGS+=(--expect-repo-config)
+          fi
           CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target-el9" \
             CROSSPASTE_APP_VERSION="${META_VERSION}" \
             CROSSPASTE_APP_REVISION="${META_REVISION}" \
-            apps/linux/scripts/build.sh release --deb --skip-build
+            apps/linux/scripts/build.sh "${BUILD_ARGS[@]}"
 
-          if [[ -n "${APT_SIGNING_KEY:-}" ]]; then
-            apps/linux/scripts/verify-package.sh --expect-repo-config apps/linux/dist/crosspaste_*.deb
-          else
-            apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste_*.deb
-          fi
+          apps/linux/scripts/verify-package.sh "${VERIFY_FLAGS[@]}" apps/linux/dist/crosspaste_*.deb
 
       - name: Upload ${{ matrix.arch }} Linux artifacts
         uses: actions/upload-artifact@v7
@@ -232,6 +351,7 @@ jobs:
             apps/linux/dist/crosspaste_*_${{ matrix.deb_arch }}.deb
             apps/linux/dist/crosspaste-*.${{ matrix.rpm_arch }}.rpm
             apps/linux/dist/crosspaste-*-linux-${{ matrix.arch }}.AppImage
+            apps/linux/dist/bundled-plugins-*.json
           if-no-files-found: error
 
   repos-and-metadata:
@@ -250,6 +370,7 @@ jobs:
       - name: Build and verify signed DNF repository (Rocky 9 + Fedora 44)
         env:
           RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
         run: |
           set -euo pipefail
           if [[ -z "${RPM_SIGNING_KEY:-}" ]]; then
@@ -271,19 +392,26 @@ jobs:
             bash -euo pipefail -c 'apps/linux/scripts/build-rpm-repo.sh dist-linux dist-linux/site/rpm'
           sudo chown -R "$(id -u):$(id -g)" dist-linux/site
 
+          CM_VERIFY_FLAG="--expect-pure-agpl"
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            CM_VERIFY_FLAG="--expect-bundled-crossmouse"
+          fi
+
           for image in \
             quay.io/rockylinux/rockylinux:9.8@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f \
             registry.fedoraproject.org/fedora:44@sha256:1b8544582f974533fb8d9a5d6bf6dc2caf0d977ea54979d5e864a6ffd345c32e; do
             echo "==> Verifying signed DNF repo installation on ${image}..."
             docker run --rm \
+              -e CM_VERIFY_FLAG="${CM_VERIFY_FLAG}" \
               -v "${GITHUB_WORKSPACE}:/workspace:ro" \
               -w /workspace \
               "${image}" \
               bash -euo pipefail -c '
-                dnf -y install desktop-file-utils xorg-x11-server-Xvfb dbus-daemon
+                dnf -y install desktop-file-utils xorg-x11-server-Xvfb dbus-daemon python3
                 apps/linux/scripts/verify-package.sh \
                   --install \
                   --expect-repo-config \
+                  "${CM_VERIFY_FLAG}" \
                   --repo-dir dist-linux/site/rpm \
                   dist-linux/crosspaste-*.x86_64.rpm
               '
@@ -294,6 +422,7 @@ jobs:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
           LEGACY_CONVEYOR_APT_SIGNING_KEY: ${{ secrets.LEGACY_CONVEYOR_APT_SIGNING_KEY }}
           LEGACY_CONVEYOR_APT_KEY_FINGERPRINT: ${{ vars.LEGACY_CONVEYOR_APT_KEY_FINGERPRINT || secrets.LEGACY_CONVEYOR_APT_KEY_FINGERPRINT }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
         run: |
           set -euo pipefail
           if [[ -z "${APT_SIGNING_KEY:-}" ]]; then
@@ -323,17 +452,24 @@ jobs:
 
           python3 apps/linux/scripts/build_apt_repo.py "${APT_REPO_ARGS[@]}"
 
+          CM_VERIFY_FLAG="--expect-pure-agpl"
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            CM_VERIFY_FLAG="--expect-bundled-crossmouse"
+          fi
+
           docker run --rm \
+            -e CM_VERIFY_FLAG="${CM_VERIFY_FLAG}" \
             -v "${GITHUB_WORKSPACE}:/workspace:ro" \
             -w /workspace \
             debian:bookworm-slim \
             bash -euo pipefail -c '
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                libgtk-4-1 hicolor-icon-theme curl desktop-file-utils xvfb dbus
+                libgtk-4-1 hicolor-icon-theme curl desktop-file-utils xvfb dbus python3
               apps/linux/scripts/verify-package.sh \
                 --install \
                 --expect-repo-config \
+                "${CM_VERIFY_FLAG}" \
                 --repo-dir dist-linux/site/debian \
                 dist-linux/crosspaste_*_amd64.deb
             '
@@ -439,8 +575,25 @@ jobs:
         env:
           META_VERSION: ${{ needs.prepare.outputs.version }}
           META_REVISION: ${{ needs.prepare.outputs.revision }}
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            CM_META_FILES=(dist-linux/bundled-plugins-*.json)
+            if [[ "${#CM_META_FILES[@]}" -eq 0 ]]; then
+              echo "bundled_crossmouse=true but no per-arch bundled-plugins-*.json found in dist-linux/" >&2
+              exit 1
+            fi
+            MERGE_ARGS=()
+            for mf in "${CM_META_FILES[@]}"; do
+              MERGE_ARGS+=(--input "${mf}")
+            done
+            python3 tools/release/bundle_crossmouse.py merge-metadata \
+              "${MERGE_ARGS[@]}" \
+              --output dist-linux/bundled-plugins.json
+            rm -f "${CM_META_FILES[@]}"
+          fi
           python3 apps/linux/scripts/generate_release_metadata.py generate \
             --version "${META_VERSION}" \
             --revision "${META_REVISION}" \

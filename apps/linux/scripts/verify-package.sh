@@ -16,9 +16,14 @@ set -euo pipefail
 # system install and uninstall check as well. Pass `--repo-dir <dir>` together with `--install`
 # to install through a locally generated signed APT or DNF repository (enforcing full GPG checks).
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+
 DO_INSTALL=0
 SKIP_XVFB=0
 EXPECT_REPO_CONFIG=0
+EXPECT_BUNDLED_CROSSMOUSE=0
+EXPECT_PURE_AGPL=0
 REPO_DIR=""
 PKG_PATH=""
 
@@ -35,6 +40,14 @@ while [[ "$#" -gt 0 ]]; do
             ;;
         --expect-repo-config)
             EXPECT_REPO_CONFIG=1
+            shift
+            ;;
+        --expect-bundled-crossmouse)
+            EXPECT_BUNDLED_CROSSMOUSE=1
+            shift
+            ;;
+        --expect-pure-agpl)
+            EXPECT_PURE_AGPL=1
             shift
             ;;
         --repo-dir)
@@ -62,6 +75,10 @@ done
 
 if [[ -z "${PKG_PATH}" || ! -f "${PKG_PATH}" ]]; then
     echo "error: package file not found: ${PKG_PATH:-<missing>}" >&2
+    exit 1
+fi
+if [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 && "${EXPECT_PURE_AGPL}" -eq 1 ]]; then
+    echo "error: --expect-bundled-crossmouse and --expect-pure-agpl are mutually exclusive" >&2
     exit 1
 fi
 if [[ -n "${REPO_DIR}" ]]; then
@@ -124,6 +141,119 @@ cleanup() {
     rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
+
+resolve_expected_linux_arch() {
+    local pkg_name
+    pkg_name="$(basename "${PKG_PATH}")"
+    case "${pkg_name}" in
+        *aarch64*|*arm64*) printf 'aarch64\n' ;;
+        *x86_64*|*amd64*) printf 'x86_64\n' ;;
+        *)
+            case "$(uname -m)" in
+                aarch64|arm64) printf 'aarch64\n' ;;
+                *) printf 'x86_64\n' ;;
+            esac
+            ;;
+    esac
+}
+
+assert_no_uinput_or_group_mutation() {
+    local script_text="$1"
+    local label="$2"
+    if printf '%s\n' "${script_text}" | grep -Eq '(/dev/uinput|\buinput\b|\busermod\b|\bgpasswd\b|\bgroupadd\b|udev/rules\.d)'; then
+        echo "error: ${label} must not modify /dev/uinput, udev rules, or user groups during install" >&2
+        exit 1
+    fi
+}
+
+verify_linux_bundled_crossmouse() {
+    local plugin_dir="$1"
+    local license_file="$2"
+    local label="$3"
+    local has_any=0
+    if [[ -e "${plugin_dir}" || -e "${license_file}" ]]; then
+        has_any=1
+    fi
+    if [[ "${EXPECT_PURE_AGPL}" -eq 1 && "${has_any}" -eq 1 ]]; then
+        echo "error: [${label}] --expect-pure-agpl set, but bundled CrossMouse files exist (${plugin_dir} / ${license_file})" >&2
+        exit 1
+    fi
+    if [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 || "${has_any}" -eq 1 ]]; then
+        test -x "${plugin_dir}/crossmouse" || {
+            echo "error: [${label}] missing executable ${plugin_dir}/crossmouse" >&2
+            exit 1
+        }
+        test -f "${plugin_dir}/manifest.json" || {
+            echo "error: [${label}] missing ${plugin_dir}/manifest.json" >&2
+            exit 1
+        }
+        test -f "${license_file}" || {
+            echo "error: [${label}] missing ${license_file}" >&2
+            exit 1
+        }
+        if ! command -v python3 >/dev/null 2>&1; then
+            echo "error: [${label}] python3 is required to verify bundled CrossMouse ELF/manifest/license" >&2
+            exit 1
+        fi
+        local expected_arch
+        expected_arch="$(resolve_expected_linux_arch)"
+        python3 "${REPO_ROOT}/tools/release/bundle_crossmouse.py" verify-staged \
+            --platform linux \
+            --arch "${expected_arch}" \
+            --plugin-dir "${plugin_dir}" \
+            --license-file "${license_file}"
+    fi
+}
+
+verify_appimage_bundled_crossmouse_runtime() {
+    local squash_root="$1"
+    local cm_bin="${squash_root}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse"
+    local lib_dir="${squash_root}/usr/lib"
+    [[ -f "${cm_bin}" ]] || return 0
+    [[ -f "${lib_dir}/.rpath-patched" ]] || return 0
+
+    if ! command -v readelf >/dev/null 2>&1; then
+        echo "error: [AppImage] readelf is required to verify bundled CrossMouse RUNPATH and DT_NEEDED" >&2
+        exit 1
+    fi
+
+    local dyn_out
+    dyn_out="$(LC_ALL=C readelf -d "${cm_bin}")"
+    local runpath_val
+    runpath_val="$(
+        printf '%s\n' "${dyn_out}" \
+            | sed -En 's/.*\((RUNPATH|RPATH)\)[[:space:]]*Library (runpath|rpath): \[([^]]*)\].*/\3/p' \
+            | head -n 1 || true
+    )"
+    if [[ ":${runpath_val}:" != *':$ORIGIN/../../..:'* ]]; then
+        echo "error: [AppImage] bundled CrossMouse missing '\$ORIGIN/../../..' in RUNPATH/RPATH (got '${runpath_val}')" >&2
+        exit 1
+    fi
+
+    local soname
+    while IFS= read -r soname; do
+        [[ -n "${soname}" ]] || continue
+        case "${soname}" in
+            ld-linux*.so*|\
+            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|\
+            libresolv.so.*|libutil.so.*|libanl.so.*|libcrypt.so.*|libnsl.so.*|libnss_*.so.*|\
+            libgcc_s.so.*|libstdc++.so.*|\
+            libGL.so.*|libGLX.so.*|libGLdispatch.so.*|libEGL.so.*|\
+            libGLESv1_CM.so.*|libGLESv2.so.*|libOpenGL.so.*|\
+            libdrm.so.*|libgbm.so.*|libvulkan.so.*)
+                continue
+                ;;
+        esac
+        if [[ ! -f "${lib_dir}/${soname}" ]]; then
+            echo "error: [AppImage] bundled CrossMouse DT_NEEDED '${soname}' is missing from AppImage usr/lib" >&2
+            exit 1
+        fi
+    done < <(
+        printf '%s\n' "${dyn_out}" \
+            | sed -n 's/.*(NEEDED)[[:space:]]*Shared library: \[\([^]]*\)\].*/\1/p'
+    )
+    echo "PASS: [AppImage] bundled CrossMouse RUNPATH (\$ORIGIN/../../..) and bundled usr/lib DT_NEEDED verified"
+}
 
 validate_xml() {
     local xml_file="$1"
@@ -384,6 +514,10 @@ case "${PKG_PATH}" in
         test -f "${BUNDLE_ROOT}/LICENSE"
         test -f "${BUNDLE_ROOT}/LICENSE-material-symbols.txt"
         test -f "${BUNDLE_ROOT}/LICENSE-gtk4-layer-shell.txt"
+        verify_linux_bundled_crossmouse \
+            "${BUNDLE_ROOT}/plugins/com.crosspaste.mouse" \
+            "${BUNDLE_ROOT}/LICENSE-CrossMouse.txt" \
+            "tar.gz"
         validate_desktop "${BUNDLE_ROOT}/share/applications/com.crosspaste.desktop.desktop"
         validate_xml "${BUNDLE_ROOT}/share/metainfo/com.crosspaste.desktop.metainfo.xml"
 
@@ -431,6 +565,35 @@ case "${PKG_PATH}" in
                 echo "error: .deb missing required entry: ${required}" >&2
                 exit 1
             }
+        done
+
+        HAS_DEB_CM=0
+        if printf '%s\n' "${CONTENTS}" | grep -Fq "./usr/lib/crosspaste/plugins/com.crosspaste.mouse/" \
+            || printf '%s\n' "${CONTENTS}" | grep -Fq "./usr/share/doc/crosspaste/LICENSE-CrossMouse.txt"; then
+            HAS_DEB_CM=1
+        fi
+        if [[ "${EXPECT_PURE_AGPL}" -eq 1 && "${HAS_DEB_CM}" -eq 1 ]]; then
+            echo "error: --expect-pure-agpl set, but .deb contains bundled CrossMouse entries" >&2
+            exit 1
+        fi
+        if [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 || "${HAS_DEB_CM}" -eq 1 ]]; then
+            for cm_req in \
+                "./usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse" \
+                "./usr/lib/crosspaste/plugins/com.crosspaste.mouse/manifest.json" \
+                "./usr/share/doc/crosspaste/LICENSE-CrossMouse.txt"; do
+                printf '%s\n' "${CONTENTS}" | grep -Fq "${cm_req}" || {
+                    echo "error: .deb missing bundled CrossMouse entry: ${cm_req}" >&2
+                    exit 1
+                }
+            done
+        fi
+
+        # Verify Debian maintainer scripts never mutate /dev/uinput or user groups.
+        for maint_script in preinst postinst prerm postrm; do
+            SCRIPT_BODY="$(dpkg-deb --info "${PKG_PATH}" "${maint_script}" 2>/dev/null || true)"
+            if [[ -n "${SCRIPT_BODY}" ]]; then
+                assert_no_uinput_or_group_mutation "${SCRIPT_BODY}" ".deb ${maint_script}"
+            fi
         done
 
         HAS_APT_REPO=0
@@ -486,6 +649,35 @@ EOF
 
             validate_desktop /usr/share/applications/com.crosspaste.desktop.desktop
             validate_xml /usr/share/metainfo/com.crosspaste.desktop.metainfo.xml
+            DEB_INSTALLED_CM_LICENSE="/usr/share/doc/crosspaste/LICENSE-CrossMouse.txt"
+            if [[ ! -f "${DEB_INSTALLED_CM_LICENSE}" ]] \
+                && [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 || "${HAS_DEB_CM}" -eq 1 ]] \
+                && grep -RqsE '^[[:space:]]*path-exclude([[:space:]]+|=)/usr/share/doc/\*' /etc/dpkg/dpkg.cfg /etc/dpkg/dpkg.cfg.d 2>/dev/null; then
+                # Minimal Debian container images (e.g. debian:bookworm-slim) configure dpkg
+                # `path-exclude=/usr/share/doc/*` (keeping only `/usr/share/doc/*/copyright`).
+                # The .deb entry itself was already verified via `dpkg-deb -c` above; extract it
+                # from the package archive so `verify-staged` still validates its full notice text.
+                DEB_INSTALLED_CM_LICENSE="${WORK_DIR}/deb-installed-license/LICENSE-CrossMouse.txt"
+                mkdir -p "$(dirname "${DEB_INSTALLED_CM_LICENSE}")"
+                dpkg-deb --fsys-tarfile "${PKG_PATH}" \
+                    | tar -xOf - ./usr/share/doc/crosspaste/LICENSE-CrossMouse.txt \
+                    > "${DEB_INSTALLED_CM_LICENSE}"
+            fi
+            verify_linux_bundled_crossmouse \
+                /usr/lib/crosspaste/plugins/com.crosspaste.mouse \
+                "${DEB_INSTALLED_CM_LICENSE}" \
+                "deb-installed"
+            if [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 || "${HAS_DEB_CM}" -eq 1 ]]; then
+                grep -Fq "LicenseRef-CrossMouse-Proprietary" /usr/share/doc/crosspaste/copyright || {
+                    echo "error: installed .deb copyright missing LicenseRef-CrossMouse-Proprietary disclosure" >&2
+                    exit 1
+                }
+            elif [[ "${EXPECT_PURE_AGPL}" -eq 1 ]]; then
+                if grep -Fq "LicenseRef-CrossMouse-Proprietary" /usr/share/doc/crosspaste/copyright; then
+                    echo "error: pure AGPL .deb copyright must not reference CrossMouse" >&2
+                    exit 1
+                fi
+            fi
             if [[ "${HAS_APT_REPO}" -eq 1 ]]; then
                 grep -Fxq 'Types: deb' /etc/apt/sources.list.d/crosspaste.sources
                 grep -Fxq 'Suites: stable' /etc/apt/sources.list.d/crosspaste.sources
@@ -515,6 +707,21 @@ EOF
             dpkg-deb -x "${PKG_PATH}" "${UNPACK}"
             validate_desktop "${UNPACK}/usr/share/applications/com.crosspaste.desktop.desktop"
             validate_xml "${UNPACK}/usr/share/metainfo/com.crosspaste.desktop.metainfo.xml"
+            verify_linux_bundled_crossmouse \
+                "${UNPACK}/usr/lib/crosspaste/plugins/com.crosspaste.mouse" \
+                "${UNPACK}/usr/share/doc/crosspaste/LICENSE-CrossMouse.txt" \
+                "deb-unpacked"
+            if [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 || "${HAS_DEB_CM}" -eq 1 ]]; then
+                grep -Fq "LicenseRef-CrossMouse-Proprietary" "${UNPACK}/usr/share/doc/crosspaste/copyright" || {
+                    echo "error: unpacked .deb copyright missing LicenseRef-CrossMouse-Proprietary disclosure" >&2
+                    exit 1
+                }
+            elif [[ "${EXPECT_PURE_AGPL}" -eq 1 ]]; then
+                if grep -Fq "LicenseRef-CrossMouse-Proprietary" "${UNPACK}/usr/share/doc/crosspaste/copyright"; then
+                    echo "error: pure AGPL .deb copyright must not reference CrossMouse" >&2
+                    exit 1
+                fi
+            fi
             if [[ "${HAS_APT_REPO}" -eq 1 ]]; then
                 grep -Fxq 'Types: deb' "${UNPACK}/etc/apt/sources.list.d/crosspaste.sources"
                 grep -Fxq 'Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg' \
@@ -534,6 +741,9 @@ EOF
         RPM_VERSION="$(rpm -qp --qf '%{VERSION}' "${PKG_PATH}")"
         RPM_RELEASE="$(rpm -qp --qf '%{RELEASE}' "${PKG_PATH}")"
         RPM_ARCH="$(rpm -qp --qf '%{ARCH}' "${PKG_PATH}")"
+        RPM_LICENSE="$(rpm -qp --qf '%{LICENSE}' "${PKG_PATH}")"
+        RPM_SCRIPTS="$(rpm -qp --scripts "${PKG_PATH}" 2>/dev/null || true)"
+        assert_no_uinput_or_group_mutation "${RPM_SCRIPTS}" ".rpm scripts"
         RPM_REQUIRES="$(rpm -qp --requires "${PKG_PATH}")"
         printf '%s\n' "${RPM_REQUIRES}"
         if ! printf '%s\n' "${RPM_REQUIRES}" | grep -Fxq "curl"; then
@@ -563,6 +773,61 @@ EOF
                 exit 1
             }
         done
+
+        HAS_RPM_CM=0
+        if printf '%s\n' "${RPM_FILES}" | grep -Fq "/usr/lib/crosspaste/plugins/com.crosspaste.mouse/" \
+            || printf '%s\n' "${RPM_FILES}" | grep -Fq "/LICENSE-CrossMouse.txt"; then
+            HAS_RPM_CM=1
+        fi
+        if [[ "${EXPECT_PURE_AGPL}" -eq 1 ]]; then
+            if [[ "${HAS_RPM_CM}" -eq 1 ]]; then
+                echo "error: --expect-pure-agpl set, but .rpm contains bundled CrossMouse files" >&2
+                exit 1
+            fi
+            if [[ "${RPM_LICENSE}" != "AGPL-3.0-only" ]]; then
+                echo "error: pure AGPL .rpm License must be 'AGPL-3.0-only', got '${RPM_LICENSE}'" >&2
+                exit 1
+            fi
+        fi
+        if [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 || "${HAS_RPM_CM}" -eq 1 ]]; then
+            if [[ "${RPM_LICENSE}" != "AGPL-3.0-only AND LicenseRef-CrossMouse-Proprietary" ]]; then
+                echo "error: bundled .rpm License must be 'AGPL-3.0-only AND LicenseRef-CrossMouse-Proprietary', got '${RPM_LICENSE}'" >&2
+                exit 1
+            fi
+            for cm_req in \
+                "/usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse" \
+                "/usr/lib/crosspaste/plugins/com.crosspaste.mouse/manifest.json"; do
+                printf '%s\n' "${RPM_FILES}" | grep -Fxq "${cm_req}" || {
+                    echo "error: .rpm missing bundled CrossMouse entry: ${cm_req}" >&2
+                    exit 1
+                }
+            done
+            RPM_CM_LICENSE_PATH="$(printf '%s\n' "${RPM_FILES}" | grep -E '/LICENSE-CrossMouse\.txt$' | head -n 1 || true)"
+            if [[ -z "${RPM_CM_LICENSE_PATH}" ]]; then
+                echo "error: .rpm missing LICENSE-CrossMouse.txt license file" >&2
+                exit 1
+            fi
+            if [[ "${DO_INSTALL}" -eq 0 ]]; then
+                RPM_CM_EXTRACT="${WORK_DIR}/rpm-cm-extract"
+                mkdir -p "${RPM_CM_EXTRACT}"
+                if command -v cpio >/dev/null 2>&1; then
+                    (cd "${RPM_CM_EXTRACT}" && rpm2cpio "${PKG_PATH}" | cpio -idm --quiet \
+                        "./usr/lib/crosspaste/plugins/com.crosspaste.mouse/*" \
+                        ".${RPM_CM_LICENSE_PATH}")
+                elif command -v bsdtar >/dev/null 2>&1; then
+                    (cd "${RPM_CM_EXTRACT}" && rpm2cpio "${PKG_PATH}" | bsdtar -xf - \
+                        ./usr/lib/crosspaste/plugins/com.crosspaste.mouse \
+                        ".${RPM_CM_LICENSE_PATH}")
+                else
+                    echo "error: cpio or bsdtar is required for offline RPM CrossMouse verification" >&2
+                    exit 1
+                fi
+                verify_linux_bundled_crossmouse \
+                    "${RPM_CM_EXTRACT}/usr/lib/crosspaste/plugins/com.crosspaste.mouse" \
+                    "${RPM_CM_EXTRACT}${RPM_CM_LICENSE_PATH}" \
+                    "rpm-offline"
+            fi
+        fi
 
         HAS_RPM_REPO=0
         if printf '%s\n' "${RPM_FILES}" | grep -Fxq "/etc/yum.repos.d/crosspaste.repo"; then
@@ -641,6 +906,14 @@ EOF
             fi
             validate_desktop /usr/share/applications/com.crosspaste.desktop.desktop
             validate_xml /usr/share/metainfo/com.crosspaste.desktop.metainfo.xml
+            if [[ "${EXPECT_BUNDLED_CROSSMOUSE}" -eq 1 || "${HAS_RPM_CM}" -eq 1 ]]; then
+                verify_linux_bundled_crossmouse \
+                    /usr/lib/crosspaste/plugins/com.crosspaste.mouse \
+                    "${RPM_CM_LICENSE_PATH}" \
+                    "rpm-installed"
+            elif [[ "${EXPECT_PURE_AGPL}" -eq 1 ]]; then
+                test ! -e /usr/lib/crosspaste/plugins
+            fi
             run_cli_smoke /usr/bin/crosspaste
             run_session_probes /usr/bin/crosspaste-linux
             run_xvfb_gui_cli_e2e /usr/bin/crosspaste-linux /usr/bin/crosspaste
@@ -663,6 +936,16 @@ EOF
     *.AppImage)
         echo "==> Verifying AppImage: ${PKG_PATH}"
         test -x "${PKG_PATH}"
+        APPIMAGE_INSPECT_DIR="${WORK_DIR}/appimage-inspect"
+        mkdir -p "${APPIMAGE_INSPECT_DIR}"
+        (cd "${APPIMAGE_INSPECT_DIR}" && "${PKG_PATH}" --appimage-extract >/dev/null)
+        verify_linux_bundled_crossmouse \
+            "${APPIMAGE_INSPECT_DIR}/squashfs-root/usr/lib/crosspaste/plugins/com.crosspaste.mouse" \
+            "${APPIMAGE_INSPECT_DIR}/squashfs-root/usr/share/licenses/crosspaste/LICENSE-CrossMouse.txt" \
+            "AppImage"
+        verify_appimage_bundled_crossmouse_runtime "${APPIMAGE_INSPECT_DIR}/squashfs-root"
+        rm -rf "${APPIMAGE_INSPECT_DIR}"
+
         CLI_LINK_DIR="${WORK_DIR}/appimage-cli"
         mkdir -p "${CLI_LINK_DIR}"
         ln -s "${PKG_PATH}" "${CLI_LINK_DIR}/crosspaste"
