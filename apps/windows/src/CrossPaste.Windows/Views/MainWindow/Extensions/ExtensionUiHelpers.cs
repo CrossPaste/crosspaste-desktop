@@ -95,7 +95,8 @@ internal static class ExtensionUiHelpers
         IconColorPair iconColor,
         Action onClick,
         int subtitleMaxLines = 2,
-        bool showBadge = false)
+        bool showBadge = false,
+        Action<Ellipse>? onBadgeCreated = null)
     {
         var chevron = new CrossPasteIconView
         {
@@ -106,7 +107,7 @@ internal static class ExtensionUiHelpers
         };
 
         FrameworkElement trailing = chevron;
-        if (showBadge)
+        if (showBadge || onBadgeCreated is not null)
         {
             var trailingRow = new StackPanel
             {
@@ -114,13 +115,16 @@ internal static class ExtensionUiHelpers
                 Spacing = 8,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            trailingRow.Children.Add(new Ellipse
+            var dot = new Ellipse
             {
                 Width = 6,
                 Height = 6,
                 Fill = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Error),
                 VerticalAlignment = VerticalAlignment.Center,
-            });
+                Visibility = showBadge ? Visibility.Visible : Visibility.Collapsed,
+            };
+            onBadgeCreated?.Invoke(dot);
+            trailingRow.Children.Add(dot);
             trailingRow.Children.Add(chevron);
             trailing = trailingRow;
         }

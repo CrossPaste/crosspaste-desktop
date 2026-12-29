@@ -511,6 +511,7 @@ public struct AccountView: View {
             }
         }
         .onAppear {
+            accountStore.hasActiveConfirmationDialog = devicePendingRemove != nil || confirmingDeleteAccount
             if accountStore.snapshot.signedIn {
                 accountStore.onAccountPageAppear()
             } else {
@@ -518,12 +519,20 @@ public struct AccountView: View {
             }
         }
         .onDisappear {
+            accountStore.hasActiveConfirmationDialog = false
             accountStore.onAccountPageDisappear()
+        }
+        .onChange(of: devicePendingRemove != nil) { _, _ in
+            accountStore.hasActiveConfirmationDialog = devicePendingRemove != nil || confirmingDeleteAccount
+        }
+        .onChange(of: confirmingDeleteAccount) { _, _ in
+            accountStore.hasActiveConfirmationDialog = devicePendingRemove != nil || confirmingDeleteAccount
         }
         .onChange(of: accountStore.snapshot.signedIn) { _, signedIn in
             if !signedIn {
                 devicePendingRemove = nil
                 confirmingDeleteAccount = false
+                accountStore.hasActiveConfirmationDialog = false
                 leaveAccountPageIfSignedOut()
             }
         }

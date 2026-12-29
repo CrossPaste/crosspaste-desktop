@@ -59,6 +59,10 @@ public sealed partial class CrossPasteMainWindow
     private void OnNotificationStateChanged()
     {
         UpdateNotificationBellVisualState();
+        if (!_allowClose)
+        {
+            _crossMouseNoticeOverlay.Refresh();
+        }
     }
 
     private void OnAccountStateChanged()

@@ -227,7 +227,8 @@ public sealed partial class CrossPasteMainWindow : Window
                 !_isVisible
                 || _isMinimized
                 || HasActiveModal
-                || _tokenPopupOverlay.HasVisibleCards,
+                || _tokenPopupOverlay.HasVisibleCards
+                || _notificationStore.ActiveToasts.Count > 0,
             onNavigateToPlugins: () => _router.Navigate(MainWindowRoute.Plugins),
             topPadding: 68.0);
         CrossMouseNoticeOverlayHost.Children.Add(_crossMouseNoticeOverlay);

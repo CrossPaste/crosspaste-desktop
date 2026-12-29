@@ -7,7 +7,6 @@ public struct NotificationCenterView: View {
     @ObservedObject public var notificationStore: NotificationStore
 
     @Environment(\.crossPasteTheme) private var theme
-    @State private var confirmClear = false
     @State private var refreshTask: Task<Void, Never>?
 
     public init(localeStore: LocaleStore, notificationStore: NotificationStore) {
@@ -29,7 +28,7 @@ public struct NotificationCenterView: View {
                             .foregroundStyle(theme.sectionTitleColor)
                         Spacer()
                         Button {
-                            confirmClear = true
+                            notificationStore.showClearConfirmDialog = true
                         } label: {
                             Text(localeStore.t("notification_center_clear_all"))
                                 .font(theme.font(size: 13, weight: .medium))
@@ -98,7 +97,7 @@ public struct NotificationCenterView: View {
                 .padding(.bottom, CrossPasteUISize.medium)
             }
 
-            if confirmClear {
+            if notificationStore.showClearConfirmDialog {
                 clearConfirmOverlay
             }
         }
@@ -107,6 +106,7 @@ public struct NotificationCenterView: View {
             startRelativeTimeTimer()
         }
         .onDisappear {
+            notificationStore.showClearConfirmDialog = false
             refreshTask?.cancel()
             refreshTask = nil
         }
@@ -184,7 +184,7 @@ public struct NotificationCenterView: View {
             Color.black.opacity(theme.isDark ? 0.45 : 0.25)
                 .ignoresSafeArea()
                 .onTapGesture {
-                    confirmClear = false
+                    notificationStore.showClearConfirmDialog = false
                 }
 
             VStack(alignment: .leading, spacing: CrossPasteUISize.medium) {
@@ -203,13 +203,13 @@ public struct NotificationCenterView: View {
                         title: localeStore.t("cancel"),
                         type: .text
                     ) {
-                        confirmClear = false
+                        notificationStore.showClearConfirmDialog = false
                     }
                     CrossPasteDialogButton(
                         title: localeStore.t("notification_center_clear_all"),
                         type: .error
                     ) {
-                        confirmClear = false
+                        notificationStore.showClearConfirmDialog = false
                         notificationStore.clearSavedNotifications()
                     }
                 }

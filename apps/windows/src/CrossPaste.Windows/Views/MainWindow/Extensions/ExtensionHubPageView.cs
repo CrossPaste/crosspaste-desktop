@@ -32,6 +32,7 @@ internal sealed partial class ExtensionHubPageView : Grid
     private string _proxyHost;
     private string _proxyPort;
     private AnimatedSegmentedControl? _protocolSegmentedControl;
+    private Ellipse? _pluginsBadgeDot;
     private bool _detached;
 
     public ExtensionHubPageView(
@@ -90,6 +91,7 @@ internal sealed partial class ExtensionHubPageView : Grid
         _detached = true;
         _protocolSegmentedControl?.Detach();
         _protocolSegmentedControl = null;
+        _pluginsBadgeDot = null;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
         _pluginsStore.CrossMousePromoChanged -= OnCrossMousePromoChanged;
     }
@@ -101,7 +103,12 @@ internal sealed partial class ExtensionHubPageView : Grid
             return;
         }
 
-        RebuildLayout();
+        if (_pluginsBadgeDot is not null)
+        {
+            _pluginsBadgeDot.Visibility = _pluginsStore.CrossMousePromo.ShowExtensionsBadge
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
     }
 
     private void OnSettingsChanged(SettingsSnapshot snap)
@@ -125,6 +132,7 @@ internal sealed partial class ExtensionHubPageView : Grid
 
         _protocolSegmentedControl?.Detach();
         _protocolSegmentedControl = null;
+        _pluginsBadgeDot = null;
 
         var root = new StackPanel
         {
@@ -178,7 +186,8 @@ internal sealed partial class ExtensionHubPageView : Grid
                     icon: CrossPasteIcon.Extension,
                     iconColor: _palette.IconColors.Purple,
                     onClick: () => _router.Navigate(MainWindowRoute.Plugins),
-                    showBadge: _pluginsStore.CrossMousePromo.ShowExtensionsBadge),
+                    showBadge: _pluginsStore.CrossMousePromo.ShowExtensionsBadge,
+                    onBadgeCreated: dot => _pluginsBadgeDot = dot),
             ]);
         root.Children.Add(extCard);
 

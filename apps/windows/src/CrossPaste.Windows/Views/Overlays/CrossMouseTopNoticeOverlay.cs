@@ -4,6 +4,7 @@ using CrossPaste.Windows.Icons;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 
@@ -190,40 +191,37 @@ internal sealed partial class CrossMouseTopNoticeOverlay : Grid
         Grid.SetColumn(textStack, 1);
         topGrid.Children.Add(textStack);
 
-        var closeIcon = new CrossPasteIconView
-        {
-            Icon = CrossPasteIcon.Close,
-            IconSize = 14,
-            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
-        };
-        var closeHost = new Border
+        var closeLabel = _localeStore.T("close");
+        var closeBtn = new Button
         {
             Width = 28,
             Height = 28,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
+            BorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(14),
             Background = new SolidColorBrush(Colors.Transparent),
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, -4, -4, 0),
-            Child = closeIcon,
+            Content = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Close,
+                IconSize = 14,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
         };
-        ToolTipService.SetToolTip(closeHost, _localeStore.T("close"));
-        closeHost.PointerEntered += (_, _) =>
-        {
-            closeHost.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.08);
-            closeIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
-        };
-        closeHost.PointerExited += (_, _) =>
-        {
-            closeHost.Background = new SolidColorBrush(Colors.Transparent);
-            closeIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant);
-        };
-        closeHost.Tapped += (_, e) =>
-        {
-            e.Handled = true;
-            _pluginsStore.DismissCrossMouseNotice();
-        };
-        Grid.SetColumn(closeHost, 2);
-        topGrid.Children.Add(closeHost);
+        closeBtn.Resources["ButtonBackgroundPointerOver"] =
+            ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.08);
+        closeBtn.Resources["ButtonBackgroundPressed"] =
+            ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.12);
+        ToolTipService.SetToolTip(closeBtn, closeLabel);
+        AutomationProperties.SetName(closeBtn, closeLabel);
+        closeBtn.Click += (_, _) => _pluginsStore.DismissCrossMouseNotice();
+        Grid.SetColumn(closeBtn, 2);
+        topGrid.Children.Add(closeBtn);
 
         rootStack.Children.Add(topGrid);
 

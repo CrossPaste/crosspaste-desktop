@@ -250,6 +250,7 @@ impl MainWindowController {
             active_storage_counters: RefCell::new(None),
             active_network_counters: RefCell::new(None),
             active_mcp_page: RefCell::new(None),
+            extension_plugins_badge: RefCell::new(None),
             active_notification_center: RefCell::new(None),
             active_set_shortcut_modal: RefCell::new(None),
             active_account_sign_in_modal: RefCell::new(None),

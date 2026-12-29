@@ -19,6 +19,7 @@ public struct CrossMouseTopNoticeOverlay: View {
     @ObservedObject public var accountStore: AccountStore
     @ObservedObject public var storageStore: StorageStore
     @ObservedObject public var updateStore: UpdateCheckStore
+    @ObservedObject public var notificationStore: NotificationStore
     @ObservedObject public var pluginsStore: PluginsStore
     @ObservedObject public var router: MainWindowRouter
     public let isWindowVisible: Bool
@@ -34,6 +35,7 @@ public struct CrossMouseTopNoticeOverlay: View {
         accountStore: AccountStore,
         storageStore: StorageStore,
         updateStore: UpdateCheckStore,
+        notificationStore: NotificationStore,
         pluginsStore: PluginsStore,
         router: MainWindowRouter,
         isWindowVisible: Bool = true,
@@ -46,6 +48,7 @@ public struct CrossMouseTopNoticeOverlay: View {
         self.accountStore = accountStore
         self.storageStore = storageStore
         self.updateStore = updateStore
+        self.notificationStore = notificationStore
         self.pluginsStore = pluginsStore
         self.router = router
         self.isWindowVisible = isWindowVisible
@@ -61,14 +64,19 @@ public struct CrossMouseTopNoticeOverlay: View {
             ).isEmpty
             || accountStore.isSignInModalVisible
             || accountStore.snapshot.removedFromAccount
+            || accountStore.hasActiveConfirmationDialog
+            || notificationStore.showClearConfirmDialog
             || storageStore.isMigrating
+            || storageStore.isClearingUntagged
+            || storageStore.showClearConfirmDialog
+            || storageStore.pendingMigrationPath != nil
             || updateStore.showUpdateDialog
             || pluginsStore.pendingEnablePlugin != nil
             || pluginsStore.pendingUninstallPlugin != nil
     }
 
     private var isDeferred: Bool {
-        if !isWindowVisible {
+        if !isWindowVisible || !notificationStore.activeToasts.isEmpty {
             return true
         }
         let accessibilityBlocked = shortcutsStore.showGrantAccessibilityDialog

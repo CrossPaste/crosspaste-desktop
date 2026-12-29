@@ -115,6 +115,20 @@ public struct MainWindowView: View {
                     .background(activeTheme.contentBackground)
             }
 
+            CrossMouseTopNoticeOverlay(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                shortcutsStore: shortcutsStore,
+                devicesStore: devicesStore,
+                accountStore: accountStore,
+                storageStore: storageStore,
+                updateStore: updateStore,
+                notificationStore: notificationStore,
+                pluginsStore: pluginsStore,
+                router: router,
+                isWindowVisible: isWindowVisible && !isWindowMiniaturized
+            )
+
             DevicesModalOverlay(
                 localeStore: localeStore,
                 devicesStore: devicesStore
@@ -165,19 +179,6 @@ public struct MainWindowView: View {
                 storageStore: storageStore,
                 updateStore: updateStore,
                 notificationStore: notificationStore
-            )
-
-            CrossMouseTopNoticeOverlay(
-                localeStore: localeStore,
-                settingsStore: settingsStore,
-                shortcutsStore: shortcutsStore,
-                devicesStore: devicesStore,
-                accountStore: accountStore,
-                storageStore: storageStore,
-                updateStore: updateStore,
-                pluginsStore: pluginsStore,
-                router: router,
-                isWindowVisible: isWindowVisible && !isWindowMiniaturized
             )
 
             NotificationToastOverlay(notificationStore: notificationStore)

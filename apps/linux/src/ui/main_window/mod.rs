@@ -254,6 +254,14 @@ fn drain_storage_progress_on_main_thread() {
     });
 }
 
+fn refresh_crossmouse_notice_on_main_thread() {
+    ACTIVE_MAIN_WINDOW.with(|slot| {
+        if let Some(ctrl) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+            ctrl.render_crossmouse_notice();
+        }
+    });
+}
+
 /// Owns the GTK4 Main Window, its navigation router, view overlays, and shared L2 [`AppStores`] reference.
 pub struct MainWindowController {
     pub window: gtk4::Window,
@@ -285,6 +293,7 @@ pub struct MainWindowController {
     active_storage_counters: RefCell<Option<settings_pages::ActiveStorageCounters>>,
     active_network_counters: RefCell<Option<settings_pages::ActiveNetworkCounters>>,
     active_mcp_page: RefCell<Option<secondary_pages::ActiveMcpPageHandle>>,
+    pub(crate) extension_plugins_badge: RefCell<Option<gtk4::Box>>,
     active_notification_center: RefCell<Option<secondary_pages::ActiveNotificationCenterHandle>>,
     active_set_shortcut_modal: RefCell<Option<secondary_pages::ActiveSetShortcutModal>>,
     active_account_sign_in_modal: RefCell<Option<Rc<secondary_pages::ActiveAccountSignInModal>>>,

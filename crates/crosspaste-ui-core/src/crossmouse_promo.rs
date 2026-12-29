@@ -305,7 +305,10 @@ pub fn evaluate_crossmouse_promo(input: &CrossMousePromoInput) -> CrossMouseProm
         input.permanently_dismissed
     };
 
-    let show_extensions_badge = !input.plugins_page_viewed && !dismissed_for_kind;
+    let show_extensions_badge = !input.plugins_page_viewed
+        && !input.main_window_notice_completed
+        && !input.permanently_dismissed
+        && !input.owned_prompt_dismissed;
 
     let show_main_window_notice = (multi_desktop_online || input.main_window_notice_pending)
         && !input.main_window_notice_completed
@@ -1183,8 +1186,9 @@ mod tests {
 
     #[test]
     fn owned_entitlement_shows_utility_prompts_and_unhydrated_stays_suppressed() {
-        // Signed-in buyer on single PC: zero popup, dismissible OwnedInstall utility prompt on
-        // Devices + Plugins card, never TrialDiscovery.
+        // Signed-in buyer on single PC who previously dismissed trial promo: zero popup and
+        // permanently cleared discovery badge, while dismissible OwnedInstall utility prompt on
+        // Devices + Plugins card remains independent and never shows TrialDiscovery.
         let owned_single = evaluate_crossmouse_promo(&CrossMousePromoInput {
             has_crossmouse_entitlement: true,
             permanently_dismissed: true,
@@ -1193,7 +1197,7 @@ mod tests {
         assert_eq!(
             owned_single,
             CrossMousePromoDecision {
-                show_extensions_badge: true,
+                show_extensions_badge: false,
                 show_main_window_notice: false,
                 notice_kind: CrossMousePromoKind::None,
                 devices_banner_kind: CrossMousePromoKind::OwnedInstall,
@@ -1787,5 +1791,42 @@ mod tests {
             owned_dismissed_in_memory.plugins_card_kind,
             CrossMousePromoKind::OwnedInstall
         );
+    }
+
+    #[test]
+    fn dismissed_or_completed_badge_never_reappears_when_switching_account_entitlements() {
+        // 1. User dismissed the trial top notice without ever visiting the Plugins page,
+        //    then signs into an account carrying CrossMouse entitlement.
+        //    Badge must remain permanently cleared, while the owned Devices utility banner
+        //    retains its independent owned_prompt_dismissed rule.
+        let mut after_trial_dismiss_then_owned = base_single_pc_input();
+        after_trial_dismiss_then_owned.permanently_dismissed = true;
+        after_trial_dismiss_then_owned.main_window_notice_completed = true;
+        after_trial_dismiss_then_owned.has_crossmouse_entitlement = true;
+        after_trial_dismiss_then_owned.owned_prompt_dismissed = false;
+        let decision = evaluate_crossmouse_promo(&after_trial_dismiss_then_owned);
+        assert!(!decision.show_extensions_badge);
+        assert!(!decision.show_main_window_notice);
+        assert_eq!(
+            decision.devices_banner_kind,
+            CrossMousePromoKind::OwnedInstall
+        );
+
+        // 2. Owned user dismissed their Devices banner (or owned notice) without visiting the
+        //    Plugins page, then signs out. Badge must still stay permanently cleared.
+        let mut after_owned_dismiss_then_signed_out = base_single_pc_input();
+        after_owned_dismiss_then_signed_out.has_crossmouse_entitlement = false;
+        after_owned_dismiss_then_signed_out.owned_prompt_dismissed = true;
+        after_owned_dismiss_then_signed_out.permanently_dismissed = false;
+        let decision = evaluate_crossmouse_promo(&after_owned_dismiss_then_signed_out);
+        assert!(!decision.show_extensions_badge);
+
+        // 3. User clicked CTA on top notice (main_window_notice_completed = true) without
+        //    recording plugins_page_viewed: badge stays cleared regardless of entitlement.
+        let mut after_notice_cta_only = base_single_pc_input();
+        after_notice_cta_only.main_window_notice_completed = true;
+        assert!(!evaluate_crossmouse_promo(&after_notice_cta_only).show_extensions_badge);
+        after_notice_cta_only.has_crossmouse_entitlement = true;
+        assert!(!evaluate_crossmouse_promo(&after_notice_cta_only).show_extensions_badge);
     }
 }

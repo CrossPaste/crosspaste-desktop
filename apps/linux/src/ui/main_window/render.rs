@@ -454,6 +454,7 @@ impl MainWindowController {
         self.active_storage_counters.borrow_mut().take();
         self.active_network_counters.borrow_mut().take();
         self.active_mcp_page.borrow_mut().take();
+        self.extension_plugins_badge.borrow_mut().take();
         self.active_notification_center.borrow_mut().take();
         self.active_pairing_code_view.borrow_mut().take();
         self.active_transfer_bottom_bar.borrow_mut().take();
@@ -885,7 +886,8 @@ impl MainWindowController {
         use crosspaste_ui_core::CrossMousePromoKind;
         let deferred = !self.window.is_visible()
             || self.devices_modal_open.get()
-            || self.token_overlay_host.is_visible();
+            || self.token_overlay_host.is_visible()
+            || self.toast_stack.first_child().is_some();
         let promo = self.stores.plugins.borrow().crossmouse_promo().clone();
         let should_show = !deferred
             && promo.show_main_window_notice

@@ -308,6 +308,9 @@
             Visibility="Collapsed"
             IsHitTestVisible="False" />
 
+        <!-- Main-Window-Only Manual-Close Lightweight CrossMouse Notice Overlay -->
+        <Grid x:Name="CrossMouseNoticeOverlayHost" />
+
         <!-- Devices & Pairing Modal Dialogs Overlay (scrim + centered 380 epx modal card) -->
         <Grid x:Name="DevicesModalOverlayHost" />
 
@@ -328,9 +331,6 @@
 
         <!-- Account Email Sign-In, Removed Notice, and Destructive Confirmation Modal Overlay -->
         <Grid x:Name="AccountModalOverlayHost" />
-
-        <!-- Main-Window-Only Manual-Close Lightweight CrossMouse Notice Overlay -->
-        <Grid x:Name="CrossMouseNoticeOverlayHost" />
 
         <!-- Notification Toasts Overlay (mounted at top of Main Window below decoration) -->
         <Grid x:Name="NotificationOverlayHost" />
