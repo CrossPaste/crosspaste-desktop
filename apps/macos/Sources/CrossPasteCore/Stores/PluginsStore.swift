@@ -61,6 +61,7 @@ public final class PluginsStore: ObservableObject {
         CrossMousePromoSnapshot(
             revision: 0,
             crossmouseInstalled: false,
+            crossmouseBundled: false,
             hasCrossmouseEntitlement: false,
             onlineDesktopCount: 1,
             showContextualModal: false,
@@ -231,6 +232,22 @@ public final class PluginsStore: ObservableObject {
                 self.apply(snapshot: snapshot)
             }
         }
+    }
+
+    /// Activates CrossMouse via the zero-download local enable-consent dialog when it is already
+    /// bundled/installed and disabled, or falls back to remote one-click install/update otherwise.
+    public func activateOrInstallCrossMouse() {
+        if let official = crossMouseOfficialPlugin {
+            performOfficialPluginPrimaryAction(official)
+            return
+        }
+        if let bundled = plugins.first(where: {
+            $0.id == Self.crossMousePluginId && !$0.enabled && $0.toggleable
+        }) {
+            pendingEnablePlugin = bundled
+            return
+        }
+        installOrUpdateOfficialPlugin(pluginId: Self.crossMousePluginId)
     }
 
     /// Executes the primary CTA for an official plugin card (`Install`, `Update`, `Enable`,

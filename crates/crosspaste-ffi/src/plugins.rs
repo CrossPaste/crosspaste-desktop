@@ -94,6 +94,7 @@ impl From<PluginActionViewModel> for ui::PluginActionViewModel {
 pub struct PluginItemViewModel {
     pub directory_path: String,
     pub directory_name: String,
+    pub is_app_bundled: bool,
     pub id: Option<String>,
     pub version: Option<String>,
     pub runtime: String,
@@ -106,6 +107,7 @@ pub struct PluginItemViewModel {
     pub hosts: Vec<String>,
     pub capabilities: Vec<String>,
     pub capability_labels: Vec<String>,
+    pub license_notice: Option<String>,
     pub actions: Vec<PluginActionViewModel>,
     pub enabled: bool,
     pub toggleable: bool,
@@ -120,6 +122,7 @@ impl From<ui::PluginItemViewModel> for PluginItemViewModel {
         Self {
             directory_path: p.directory_path,
             directory_name: p.directory_name,
+            is_app_bundled: p.is_app_bundled,
             id: p.id,
             version: p.version,
             runtime: p.runtime,
@@ -132,6 +135,7 @@ impl From<ui::PluginItemViewModel> for PluginItemViewModel {
             hosts: p.hosts,
             capabilities: p.capabilities,
             capability_labels: p.capability_labels,
+            license_notice: p.license_notice,
             actions: p.actions.into_iter().map(Into::into).collect(),
             enabled: p.enabled,
             toggleable: p.toggleable,
@@ -148,6 +152,7 @@ impl From<PluginItemViewModel> for ui::PluginItemViewModel {
         Self {
             directory_path: p.directory_path,
             directory_name: p.directory_name,
+            is_app_bundled: p.is_app_bundled,
             id: p.id,
             version: p.version,
             runtime: p.runtime,
@@ -160,6 +165,7 @@ impl From<PluginItemViewModel> for ui::PluginItemViewModel {
             hosts: p.hosts,
             capabilities: p.capabilities,
             capability_labels: p.capability_labels,
+            license_notice: p.license_notice,
             actions: p.actions.into_iter().map(Into::into).collect(),
             enabled: p.enabled,
             toggleable: p.toggleable,
@@ -282,6 +288,8 @@ impl From<CrossMousePromoKind> for ui::CrossMousePromoKind {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct CrossMousePromoInput {
     pub crossmouse_installed: bool,
+    pub crossmouse_bundled_disabled: bool,
+    pub store_managed: bool,
     pub has_crossmouse_entitlement: bool,
     pub entitlements_known: bool,
     pub online_desktop_count: u32,
@@ -298,6 +306,8 @@ impl From<CrossMousePromoInput> for ui::CrossMousePromoInput {
     fn from(input: CrossMousePromoInput) -> Self {
         Self {
             crossmouse_installed: input.crossmouse_installed,
+            crossmouse_bundled_disabled: input.crossmouse_bundled_disabled,
+            store_managed: input.store_managed,
             has_crossmouse_entitlement: input.has_crossmouse_entitlement,
             entitlements_known: input.entitlements_known,
             online_desktop_count: input.online_desktop_count,
@@ -333,6 +343,7 @@ impl From<ui::CrossMousePromoDecision> for CrossMousePromoDecision {
 pub struct CrossMousePromoSnapshot {
     pub revision: u64,
     pub crossmouse_installed: bool,
+    pub crossmouse_bundled: bool,
     pub has_crossmouse_entitlement: bool,
     pub online_desktop_count: u32,
     pub show_contextual_modal: bool,
@@ -346,6 +357,7 @@ impl From<ui::CrossMousePromoSnapshot> for CrossMousePromoSnapshot {
         Self {
             revision: snapshot.revision,
             crossmouse_installed: snapshot.crossmouse_installed,
+            crossmouse_bundled: snapshot.crossmouse_bundled,
             has_crossmouse_entitlement: snapshot.has_crossmouse_entitlement,
             online_desktop_count: snapshot.online_desktop_count,
             show_contextual_modal: snapshot.show_contextual_modal,
@@ -453,6 +465,8 @@ pub struct OfficialPluginViewModel {
     pub display_name: String,
     pub description: String,
     pub installed: bool,
+    pub is_app_bundled: bool,
+    pub store_managed: bool,
     pub installed_directory: Option<String>,
     pub installed_version: Option<String>,
     pub latest_version: Option<String>,
@@ -478,6 +492,8 @@ impl From<ui::OfficialPluginViewModel> for OfficialPluginViewModel {
             display_name: v.display_name,
             description: v.description,
             installed: v.installed,
+            is_app_bundled: v.is_app_bundled,
+            store_managed: v.store_managed,
             installed_directory: v.installed_directory,
             installed_version: v.installed_version,
             latest_version: v.latest_version,

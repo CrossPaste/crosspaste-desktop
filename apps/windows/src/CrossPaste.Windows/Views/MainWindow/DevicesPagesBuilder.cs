@@ -1514,16 +1514,24 @@ internal static class DevicesPagesBuilder
         }
 
         var isOwned = kind == CrossMousePromoKind.OwnedInstall;
+        var isBundled = promo.CrossmouseBundled;
         var official = ctx.PluginsStore.CrossMouseOfficialPlugin;
         var isBusy = official is not null && official.Action == OfficialPluginAction.Busy;
         var isFailed = official is not null && official.InstallPhase == OfficialPluginInstallPhase.Failed;
         var palette = ctx.Palette;
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(ctx.SettingsStore.Snapshot.Font);
         var title = ctx.LocaleStore.T(isOwned ? "crossmouse_owned_banner_title" : "crossmouse_discovery_card_title");
-        var desc = ctx.LocaleStore.T(isOwned ? "crossmouse_owned_banner_desc" : "crossmouse_discovery_card_desc");
-        var cta = official is not null && official.Action != OfficialPluginAction.Install
+        var desc = ctx.LocaleStore.T(
+            isOwned
+                ? (isBundled ? "crossmouse_owned_bundled_desc" : "crossmouse_owned_banner_desc")
+                : "crossmouse_discovery_card_desc");
+        var cta = official is not null && official.Action == OfficialPluginAction.Retry
             ? official.PrimaryActionLabel
-            : ctx.LocaleStore.T(isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta");
+            : isBundled
+                ? ctx.LocaleStore.T(isOwned ? "crossmouse_owned_enable_cta" : "crossmouse_bundled_enable_trial_cta")
+                : official is not null && official.Action != OfficialPluginAction.Install
+                    ? official.PrimaryActionLabel
+                    : ctx.LocaleStore.T(isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta");
 
         var rootStack = new StackPanel
         {
@@ -1711,21 +1719,8 @@ internal static class DevicesPagesBuilder
             };
             ctaBtn.Click += (_, _) =>
             {
-                if (official is not null)
-                {
-                    if (official.Action is OfficialPluginAction.Install
-                        or OfficialPluginAction.Update
-                        or OfficialPluginAction.Retry)
-                    {
-                        ctx.Router.Navigate(MainWindowRoute.Plugins);
-                    }
-                    ctx.PluginsStore.PerformOfficialPluginPrimaryAction(official);
-                }
-                else
-                {
-                    ctx.Router.Navigate(MainWindowRoute.Plugins);
-                    ctx.PluginsStore.InstallOrUpdateOfficialPlugin(PluginsStore.CrossMousePluginId);
-                }
+                ctx.Router.Navigate(MainWindowRoute.Plugins);
+                ctx.PluginsStore.ActivateOrInstallCrossMouse();
             };
             rootStack.Children.Add(ctaBtn);
         }

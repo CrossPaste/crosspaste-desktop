@@ -230,6 +230,7 @@ impl ProcessPluginRunner {
             .executor
             .execute_cancellable(
                 &plugin.directory,
+                plugin.source,
                 &platform.command,
                 &input_json,
                 &context.language,
@@ -516,6 +517,7 @@ mod tests {
         fn test_plugin(dir: PathBuf, command: Vec<String>, output: &str) -> LocalPlugin {
             LocalPlugin {
                 directory: dir,
+                source: crate::repository::PluginSource::UserInstalled,
                 manifest: Some(PluginManifest {
                     id: "com.example.upper".to_owned(),
                     version: "1.0.0".to_owned(),

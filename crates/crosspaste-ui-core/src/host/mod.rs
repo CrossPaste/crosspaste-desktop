@@ -221,6 +221,7 @@ impl AppHost {
             &user_dir,
             first_launch,
             env!("CARGO_PKG_VERSION"),
+            app.official_plugin_manager().is_store_managed(),
             devices.clone(),
             plugins.clone(),
             app.cloud_session().clone(),

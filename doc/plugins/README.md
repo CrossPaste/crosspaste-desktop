@@ -64,7 +64,7 @@ PowerShell on Windows. It is copied only once, so deleting or editing it sticks.
 | `pasteTypes` | Required for `process` plugins (optional for `service`). Any of `text`, `html`, `rtf`, `url`, `color`, `image`, `files`. |
 | `runtime` | `process` (right-click action) or `service` (background daemon). |
 | `hosts` | Hosts the plugin sends data to. Shown on the enable confirmation; not enforced for process/service plugins. |
-| `capabilities` | `service` plugins only. Supported values: `devices.read`, `peer.psk`, `clipboard.sync`. Shown on the enable confirmation and enforced by `/plugin/v1`. |
+| `capabilities` | `service` plugins only. Supported values: `devices.read`, `peer.psk`, `clipboard.sync`, `account.read`. Shown on the enable confirmation and enforced by `/plugin/v1`. |
 | `service` | Optional `service` lifecycle tuning: `startupTimeoutMs` (`100..=60000`, default `10000`), `shutdownTimeoutMs` (`100..=30000`, default `5000`), `restartPolicy` (`onFailure` default, or `never`). |
 | `platforms` | One entry per supported OS (`macos`, `windows`, `linux`). An OS that is missing is unsupported. |
 | `platforms.*.arch` | Optional `arm64` / `x64` list; omit for architecture-independent scripts. |
@@ -142,3 +142,49 @@ per-run bearer token (`Authorization: Bearer <token>`) that is revoked immediate
 | `GET /plugin/v1/devices/watch` | `devices.read` | Stream/poll device list and transport changes |
 | `POST /plugin/v1/peers/{id}/derive-psk` | `peer.psk` | Domain-separated peer PSK derived from long-term ECDH keys |
 | `POST /plugin/v1/clipboard/sync-hint` | `clipboard.sync` | Trigger reconnect hint for a disconnected paired peer |
+| `GET /plugin/v1/account` | `account.read` | Signed-in account metadata and short-lived plugin assertion token |
+
+## App-bundled read-only plugins & packaging channels
+
+Official prebuilt CrossPaste distributions may ship read-only official plugins (such as `com.crosspaste.mouse`) inside
+the application installation alongside the user-writable `plugins/` folder. Native app-bundled plugins are **never**
+copied into the user-writable `plugins/` directory so code signatures, macOS nested bundle TCC attribution, and
+whole-package updates stay intact.
+
+### Read-only directory layout
+
+| Platform / Package | Default read-only plugins directory | Notes |
+|---|---|---|
+| macOS `.app` | `CrossPaste.app/Contents/Resources/plugins/` | Nested helper bundles live under `CrossPaste.app/Contents/Helpers/<Helper>.app` (Apple TN2206). Relative `..` executable paths in app-bundled manifests are validated lexically and after symlink resolution to remain strictly inside `CrossPaste.app/Contents`. |
+| Windows (Inno Setup, Portable ZIP, MSIX) | `<ExeDir>\plugins\` | Sibling to `CrossPaste.exe` (and `bin\crosspaste-cli.exe` in Inno Setup/MSIX, or inside `bin\plugins\` next to `bin\CrossPaste.exe` in Portable ZIP). |
+| Linux (`.deb` / `.rpm`) | `/usr/lib/crosspaste/plugins/` | Resolved automatically relative to `/usr/lib/crosspaste/bin/crosspaste-linux`. |
+| Linux (`.tar.gz` / AppImage) | `<root>/plugins/` or `$APPDIR/usr/lib/crosspaste/plugins/` | Resolved automatically relative to the running executable / AppImage `$APPDIR`. |
+
+For local development and testing:
+- Set `CROSSPASTE_BUNDLED_PLUGINS_DIR=/path/to/plugins` to point at an explicit read-only bundled plugins directory (or
+  set it to an empty string to disable bundled discovery).
+- Set `CROSSPASTE_PREFER_USER_PLUGINS=1` in direct (non-Store) builds to prefer a user-directory copy over an equal or
+  newer app-bundled version.
+
+### Source precedence, defaults, and seamless upgrades
+
+- **Disabled by default**: app-bundled plugins start disabled with zero process startup, zero OS permission prompts, and
+  zero network requests until the user explicitly reviews and confirms the enable dialog.
+- **No false `DuplicateId`**: when the same plugin `id` exists in both the app-bundled directory (`AppBundled`) and the
+  user-writable directory (`UserInstalled`), CrossPaste arbitrates a single active copy instead of flagging `DuplicateId`:
+  - In direct builds, a compatible `UserInstalled` copy with a strictly higher SemVer version (or
+    `CROSSPASTE_PREFER_USER_PLUGINS=1`) takes precedence; otherwise `AppBundled` wins.
+  - Active `AppBundled` plugins cannot be uninstalled (the Uninstall button is hidden), but can be turned off at any
+    time.
+- **Seamless host upgrades**: when an enabled `AppBundled` plugin advances to a newer `version` as part of a CrossPaste
+  upgrade without changing `runtime` or expanding `capabilities`, `hosts`, `pasteTypes`, or `output`, CrossPaste keeps
+  it enabled and atomically advances the persisted approval record in SQLite. Any permission expansion fails closed and
+  disables the plugin until the user re-confirms.
+
+### Microsoft Store (MSIX) constraints
+
+On Windows, CrossPaste detects MSIX package identity at runtime via Win32 `GetCurrentPackageFullName` (overridable for
+testing via `CROSSPASTE_PACKAGING_CHANNEL=msstore`). Under the Microsoft Store channel:
+- In-app remote catalog fetches, archive downloads, and hot-overwriting `.exe` binaries are strictly disabled.
+- Active `AppBundled` plugins always take precedence over user-directory copies with the same `id`.
+- Official plugin updates are delivered exclusively through Microsoft Store MSIX whole-package updates.

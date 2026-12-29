@@ -99,6 +99,7 @@ extension AppHostProtocol {
         CrossMousePromoSnapshot(
             revision: 0,
             crossmouseInstalled: false,
+            crossmouseBundled: false,
             hasCrossmouseEntitlement: false,
             onlineDesktopCount: 1,
             showContextualModal: false,

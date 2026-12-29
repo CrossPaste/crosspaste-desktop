@@ -1529,6 +1529,13 @@ public struct PluginsExtensionView: View {
                             .font(theme.font(size: 12, weight: .regular))
                             .foregroundStyle(theme.onSurface)
                             .fixedSize(horizontal: false, vertical: true)
+
+                        if let notice = plugin.licenseNotice, !notice.isEmpty {
+                            Text(notice)
+                                .font(theme.font(size: 11.5, weight: .regular))
+                                .foregroundStyle(theme.onSurfaceVariant)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }

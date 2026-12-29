@@ -7,7 +7,7 @@
 use rusqlite::{Connection, Result};
 
 /// `Database.Schema.version`: one more than the last migration file.
-pub const VERSION: i64 = 10;
+pub const VERSION: i64 = 11;
 
 /// The statements of `Schema.create`, in the generated order. The FTS table comes last, after
 /// the triggers that write to it: SQLite resolves trigger bodies only when they fire.
@@ -215,7 +215,30 @@ WHERE tagId NOT IN (SELECT id FROM TagEntity)
     ],
     // 9.sqm: Persist approved runtime and capabilities for enabled plugins across reloads.
     &[PLUGIN_APPROVAL_TABLE],
+    // 10.sqm: Persist approved hosts, pasteTypes, and output alongside runtime/capabilities so
+    // app-bundled plugin upgrades can verify non-expansion across app updates.
+    // Applied idempotently in `migrate` via `add_column_if_missing`.
+    &[],
 ];
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    column_def: &str,
+) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name.eq_ignore_ascii_case(column));
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {column_def}"
+        ))?;
+    }
+    Ok(())
+}
 
 /// `Schema.create`.
 pub fn create(conn: &Connection) -> Result<()> {
@@ -231,6 +254,11 @@ pub fn migrate(conn: &Connection, old_version: i64, new_version: i64) -> Result<
             statements
                 .iter()
                 .try_for_each(|sql| conn.execute_batch(sql))?;
+            if from == 10 {
+                add_column_if_missing(conn, "PluginApprovalEntity", "hosts", "TEXT")?;
+                add_column_if_missing(conn, "PluginApprovalEntity", "pasteTypes", "TEXT")?;
+                add_column_if_missing(conn, "PluginApprovalEntity", "output", "TEXT")?;
+            }
         }
     }
     Ok(())
@@ -466,6 +494,37 @@ mod tests {
         conn.execute(
             "INSERT INTO PluginApprovalEntity(id, version, runtime, capabilities) \
              VALUES ('com.crosspaste.mouse', '1.0.0', 'service', '[\"devices.read\"]')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_10_adds_hosts_paste_types_and_output_columns_to_plugin_approval() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.connection();
+        conn.execute("DROP TABLE PluginApprovalEntity", []).unwrap();
+        migrate(&conn, 9, 10).unwrap();
+        conn.execute(
+            "INSERT INTO PluginApprovalEntity(id, version, runtime, capabilities) \
+             VALUES ('com.crosspaste.mouse', '0.1.0', 'service', '[\"devices.read\"]')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn, 10, 11).unwrap();
+
+        let (hosts, paste_types, output): (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT hosts, pasteTypes, output FROM PluginApprovalEntity WHERE id = 'com.crosspaste.mouse'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((hosts, paste_types, output), (None, None, None));
+
+        conn.execute(
+            "UPDATE PluginApprovalEntity SET hosts = '[]', pasteTypes = '[]', output = '' WHERE id = 'com.crosspaste.mouse'",
             [],
         )
         .unwrap();

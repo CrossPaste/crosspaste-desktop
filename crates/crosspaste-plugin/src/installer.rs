@@ -35,7 +35,9 @@ use crate::catalog::{
 };
 use crate::compatibility::{PluginEnvironment, PluginProblem, check_plugin_compatibility};
 use crate::manifest::PluginManifest;
-use crate::repository::{LocalPlugin, MANIFEST_FILE_NAME, PluginEnableApproval, PluginRepository};
+use crate::repository::{
+    LocalPlugin, MANIFEST_FILE_NAME, PluginEnableApproval, PluginRepository, PluginSource,
+};
 use crate::service::{ServicePluginSupervisor, ShutdownReason};
 
 const STAGING_DIR_PREFIX: &str = ".crosspaste-staging-";
@@ -91,6 +93,8 @@ pub enum PluginInstallError {
     Cancelled,
     AlreadyInProgress,
     NotInstalled(String),
+    StoreManaged,
+    AppBundledCannotUninstall(String),
     Io(String),
 }
 
@@ -117,6 +121,13 @@ impl fmt::Display for PluginInstallError {
             Self::Cancelled => write!(f, "plugin installation cancelled"),
             Self::AlreadyInProgress => write!(f, "plugin installation is already in progress"),
             Self::NotInstalled(id) => write!(f, "plugin '{id}' is not installed"),
+            Self::StoreManaged => write!(
+                f,
+                "in-app remote plugin downloads are disabled in Microsoft Store builds"
+            ),
+            Self::AppBundledCannotUninstall(id) => {
+                write!(f, "app-bundled plugin '{id}' cannot be uninstalled")
+            }
             Self::Io(msg) => write!(f, "filesystem error: {msg}"),
         }
     }
@@ -952,8 +963,53 @@ pub fn cleanup_stale_installer_dirs(plugins_dir: &Path) {
     }
 }
 
-/// Finds the canonical existing plugin directory for `plugin_id` (ignoring `DuplicateId` entries),
-/// or returns `<plugins_dir>/<plugin_id>` for a fresh install.
+/// Scans the user-writable `plugins_dir` directly on disk for all non-hidden subdirectories whose
+/// `manifest.json` declares `id == plugin_id`, including copies currently shadowed by a higher
+/// priority `AppBundled` plugin.
+fn find_user_directories_for_plugin_id(
+    plugins_dir: &Path,
+    plugin_id: &str,
+) -> Result<Vec<PathBuf>, PluginInstallError> {
+    let entries = match fs::read_dir(plugins_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(PluginInstallError::Io(format!(
+                "list plugins dir '{}': {e}",
+                plugins_dir.display()
+            )));
+        }
+    };
+    let mut matches = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let is_hidden = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.'));
+        if is_hidden {
+            continue;
+        }
+        if !fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        if directory_belongs_to_plugin_id(&path, plugin_id) {
+            matches.push(path);
+        }
+    }
+    matches.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(matches)
+}
+
+/// Finds the writable install target directory inside `plugins_dir` for `plugin_id` together with
+/// any currently active plugin (which may be either `UserInstalled` or `AppBundled`).
+///
+/// - Scans `plugins_dir` directly on disk by manifest `id` so a shadowed user copy with a custom
+///   directory name is reused in place instead of creating a duplicate directory alongside it.
+/// - Refuses to proceed if multiple user directories already declare `plugin_id` (ambiguous
+///   duplicate state).
+/// - When no user copy exists yet (fresh install or first direct upgrade over `AppBundled`),
+///   targets `<plugins_dir>/<plugin_id>` without mutating the read-only app bundle.
 pub fn resolve_install_target_dir(
     plugins_dir: &Path,
     scanned_plugins: &[LocalPlugin],
@@ -964,16 +1020,48 @@ pub fn resolve_install_target_dir(
             "invalid plugin id: {plugin_id}"
         )));
     }
-    if let Some(existing) = scanned_plugins.iter().find(|p| {
-        p.manifest.as_ref().is_some_and(|m| m.id == plugin_id)
-            && !matches!(p.problem, Some(PluginProblem::DuplicateId(_)))
-    }) {
+    let active_plugin = scanned_plugins
+        .iter()
+        .find(|p| {
+            p.manifest.as_ref().is_some_and(|m| m.id == plugin_id)
+                && !matches!(p.problem, Some(PluginProblem::DuplicateId(_)))
+        })
+        .cloned();
+
+    let mut matching_user_dirs = find_user_directories_for_plugin_id(plugins_dir, plugin_id)?;
+    if matching_user_dirs.len() > 1 {
+        let names: Vec<String> = matching_user_dirs
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string())
+            })
+            .collect();
+        return Err(PluginInstallError::Io(format!(
+            "multiple user plugin directories already declare id '{plugin_id}' ({}); remove duplicates before updating",
+            names.join(", ")
+        )));
+    }
+
+    if let Some(existing_user_dir) = matching_user_dirs.pop() {
+        if !is_inside(&existing_user_dir, plugins_dir) {
+            return Err(PluginInstallError::UnsafeArchive(
+                "existing plugin directory escapes plugins root".to_owned(),
+            ));
+        }
+        return Ok((existing_user_dir, active_plugin));
+    }
+
+    if let Some(ref existing) = active_plugin
+        && existing.source == PluginSource::UserInstalled
+    {
         if !is_inside(&existing.directory, plugins_dir) {
             return Err(PluginInstallError::UnsafeArchive(
                 "existing plugin directory escapes plugins root".to_owned(),
             ));
         }
-        return Ok((existing.directory.clone(), Some(existing.clone())));
+        return Ok((existing.directory.clone(), active_plugin));
     }
 
     let target = plugins_dir.join(plugin_id);
@@ -982,13 +1070,23 @@ pub fn resolve_install_target_dir(
             "target plugin directory escapes plugins root".to_owned(),
         ));
     }
-    Ok((target, None))
+    Ok((target, active_plugin))
+}
+
+fn directory_belongs_to_plugin_id(dir: &Path, plugin_id: &str) -> bool {
+    let manifest_path = dir.join(MANIFEST_FILE_NAME);
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return false;
+    };
+    serde_json::from_str::<PluginManifest>(&raw).is_ok_and(|m| m.id == plugin_id)
 }
 
 /// Atomically installs or upgrades `staged_extract_dir` into `plugins_dir`, coordinating with
 /// [`ServicePluginSupervisor`] and [`PluginRepository`]:
 ///
-/// - Pauses & stops any running service worker for `target_dir` before swapping files.
+/// - Rejects remote/staged installs in Microsoft Store (MSIX) builds.
+/// - Pauses & stops any running service worker for both `target_dir` and any active `AppBundled`
+///   directory before swapping files.
 /// - Moves any existing live directory to a sibling backup path first and atomically rolls back if
 ///   moving the new directory into place fails.
 /// - Preserves approval & auto-enables on in-place upgrades when `was_enabled` and permissions did
@@ -1000,6 +1098,12 @@ pub async fn install_staged_plugin_atomically(
     staged_extract_dir: &Path,
     new_manifest: PluginManifest,
 ) -> Result<InstalledPluginOutcome, PluginInstallError> {
+    if !repository
+        .packaging_channel()
+        .allows_remote_plugin_downloads()
+    {
+        return Err(PluginInstallError::StoreManaged);
+    }
     let plugins_dir = repository.plugins_directory();
     fs::create_dir_all(&plugins_dir)
         .map_err(|e| PluginInstallError::Io(format!("create plugins dir: {e}")))?;
@@ -1030,7 +1134,14 @@ pub async fn install_staged_plugin_atomically(
     };
 
     let was_upgrade = existing_plugin.is_some();
-    if !was_upgrade && target_exists {
+    let upgrading_from_bundled = existing_plugin
+        .as_ref()
+        .is_some_and(|p| p.source == PluginSource::AppBundled);
+    if target_exists
+        && (!was_upgrade
+            || (upgrading_from_bundled
+                && !directory_belongs_to_plugin_id(&target_dir, &new_manifest.id)))
+    {
         return Err(PluginInstallError::Io(format!(
             "refusing to overwrite existing directory '{}' because it is not recognized as plugin '{}'",
             target_dir.display(),
@@ -1039,8 +1150,18 @@ pub async fn install_staged_plugin_atomically(
     }
     let was_enabled = existing_plugin.as_ref().is_some_and(|p| p.enabled);
     let previous_manifest = existing_plugin.as_ref().and_then(|p| p.manifest.clone());
+    let extra_pause_dir = existing_plugin
+        .as_ref()
+        .map(|p| p.directory.clone())
+        .filter(|dir| dir != &target_dir);
 
-    // Pause and stop any running service worker holding executable handles inside `target_dir`.
+    // Pause and stop any running service worker holding executable handles inside `target_dir`
+    // (and any active app-bundled copy so both copies never run simultaneously).
+    if let Some(ref bundled_dir) = extra_pause_dir {
+        supervisor
+            .pause_directory(bundled_dir, ShutdownReason::Reload)
+            .await;
+    }
     supervisor
         .pause_directory(&target_dir, ShutdownReason::Reload)
         .await;
@@ -1054,6 +1175,9 @@ pub async fn install_staged_plugin_atomically(
             // Rollback already restored `target_dir` if needed; resume supervisor cleanly.
             let _ = repository.reload().await;
             supervisor.resume_directory(&target_dir).await;
+            if let Some(ref bundled_dir) = extra_pause_dir {
+                supervisor.resume_directory(bundled_dir).await;
+            }
             return Err(err);
         }
     };
@@ -1090,6 +1214,7 @@ pub async fn install_staged_plugin_atomically(
             &new_manifest.version,
             auto_enabled,
             approval.as_ref(),
+            Some(&new_manifest.output),
         )
         .await
     {
@@ -1121,11 +1246,17 @@ pub async fn install_staged_plugin_atomically(
         }
         let _ = repository.reload().await;
         supervisor.resume_directory(&target_dir).await;
+        if let Some(ref bundled_dir) = extra_pause_dir {
+            supervisor.resume_directory(bundled_dir).await;
+        }
         return Err(PluginInstallError::Io(err));
     }
 
     let _ = repository.reload().await;
     supervisor.resume_directory(&target_dir).await;
+    if let Some(ref bundled_dir) = extra_pause_dir {
+        supervisor.resume_directory(bundled_dir).await;
+    }
 
     if let Some(backup) = backup_to_delete {
         let _ = fs::remove_dir_all(&backup);
@@ -1195,6 +1326,12 @@ pub async fn uninstall_plugin_by_id(
     }) else {
         return Err(PluginInstallError::NotInstalled(plugin_id.to_owned()));
     };
+
+    if existing.source == PluginSource::AppBundled {
+        return Err(PluginInstallError::AppBundledCannotUninstall(
+            plugin_id.to_owned(),
+        ));
+    }
 
     let target_dir = existing.directory.clone();
     if let Some(expected) = expected_directory
@@ -1863,5 +2000,255 @@ mod tests {
         db.connection()
             .execute_batch("DROP TRIGGER fail_state_delete;")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_upgrade_from_app_bundled_installs_into_user_dir_and_store_blocks_all_remote_installs()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled_dir = tmp.path().join("CrossPaste.app/Contents/Resources/plugins");
+        let bundled_mouse = bundled_dir.join("com.crosspaste.mouse");
+        fs::create_dir_all(&bundled_mouse).unwrap();
+        fs::write(
+            bundled_mouse.join(MANIFEST_FILE_NAME),
+            r#"{
+              "id": "com.crosspaste.mouse",
+              "version": "0.1.0",
+              "minAppVersion": "3.0.1",
+              "name": { "en": "CrossMouse" },
+              "runtime": "service",
+              "capabilities": ["devices.read"],
+              "platforms": { "macos": { "command": ["/bin/sh", "-c", "sleep 60"] } }
+            }"#,
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let dao = Arc::new(PluginStateDao::new(db));
+        let paths = Arc::new(UserDataPathProvider::new(tmp.path().to_path_buf()));
+        let env = test_env(Platform::MACOS, "arm64", "3.0.1");
+
+        // Store channel refuses staged installs and bundled uninstalls.
+        let store_repo = Arc::new(
+            PluginRepository::with_requirement_checker(
+                env.clone(),
+                dao.clone(),
+                paths.clone(),
+                Arc::new(|_| Vec::new()),
+            )
+            .with_app_bundled_plugins_dir(Some(bundled_dir.clone()))
+            .with_packaging_channel(crate::repository::PackagingChannel::MicrosoftStore),
+        );
+        let store_sup = Arc::new(ServicePluginSupervisor::new(
+            store_repo.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            paths.clone(),
+        ));
+        let stage_store = tmp.path().join("stage-store");
+        fs::create_dir_all(&stage_store).unwrap();
+        let manifest_v2: PluginManifest = serde_json::from_str(
+            r#"{
+              "id": "com.crosspaste.mouse",
+              "version": "0.2.0",
+              "minAppVersion": "3.0.1",
+              "name": { "en": "CrossMouse" },
+              "runtime": "service",
+              "capabilities": ["devices.read"],
+              "platforms": { "macos": { "command": ["/bin/sh", "-c", "sleep 60"] } }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            install_staged_plugin_atomically(
+                &store_repo,
+                &store_sup,
+                &stage_store,
+                manifest_v2.clone()
+            )
+            .await,
+            Err(PluginInstallError::StoreManaged)
+        );
+        assert_eq!(
+            uninstall_plugin_by_id(&store_repo, &store_sup, "com.crosspaste.mouse", None).await,
+            Err(PluginInstallError::AppBundledCannotUninstall(
+                "com.crosspaste.mouse".to_owned()
+            ))
+        );
+
+        // Direct channel: enable bundled 0.1.0, then upgrade to 0.2.0 -> lands in user plugins dir,
+        // keeps bundled dir untouched, and preserves enabled state because permissions did not expand.
+        let direct_repo = Arc::new(
+            PluginRepository::with_requirement_checker(
+                env,
+                dao,
+                paths.clone(),
+                Arc::new(|_| Vec::new()),
+            )
+            .with_app_bundled_plugins_dir(Some(bundled_dir.clone())),
+        );
+        let direct_sup = Arc::new(ServicePluginSupervisor::new(
+            direct_repo.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            paths,
+        ));
+        let initial = direct_repo.reload().await;
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].is_app_bundled());
+        let approval = PluginEnableApproval::from_manifest(initial[0].manifest.as_ref().unwrap());
+        direct_repo
+            .set_enabled(&bundled_mouse, true, Some(&approval))
+            .await;
+
+        let stage_direct = tmp.path().join("stage-direct");
+        fs::create_dir_all(&stage_direct).unwrap();
+        fs::write(
+            stage_direct.join(MANIFEST_FILE_NAME),
+            serde_json::to_string(&manifest_v2).unwrap(),
+        )
+        .unwrap();
+
+        let outcome =
+            install_staged_plugin_atomically(&direct_repo, &direct_sup, &stage_direct, manifest_v2)
+                .await
+                .unwrap();
+        assert!(outcome.was_upgrade);
+        assert!(outcome.auto_enabled);
+        assert!(!outcome.requires_enable_consent);
+        assert_eq!(
+            outcome.directory,
+            direct_repo.plugins_directory().join("com.crosspaste.mouse")
+        );
+        assert!(
+            bundled_mouse.join(MANIFEST_FILE_NAME).is_file(),
+            "read-only app-bundled copy must never be mutated"
+        );
+
+        let after = direct_repo.current_plugins();
+        assert_eq!(after.len(), 1);
+        assert!(after[0].is_user_installed());
+        assert!(after[0].enabled);
+        assert_eq!(
+            after[0].manifest.as_ref().map(|m| m.version.as_str()),
+            Some("0.2.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_upgrade_reuses_shadowed_custom_user_dir_and_rejects_ambiguous_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled_dir = tmp.path().join("bundled");
+        let bundled_mouse = bundled_dir.join("com.crosspaste.mouse");
+        let user_plugins_dir = tmp.path().join("plugins");
+        // Sorts alphabetically before `com.crosspaste.mouse`, which previously caused a newly
+        // created `plugins/com.crosspaste.mouse` upgrade directory to become `DuplicateId`.
+        let legacy_user_mouse = user_plugins_dir.join("a-mouse");
+        fs::create_dir_all(&bundled_mouse).unwrap();
+        fs::create_dir_all(&legacy_user_mouse).unwrap();
+
+        let make_manifest = |version: &str| {
+            format!(
+                r#"{{
+                  "id": "com.crosspaste.mouse",
+                  "version": "{version}",
+                  "minAppVersion": "3.0.1",
+                  "name": {{ "en": "CrossMouse" }},
+                  "runtime": "service",
+                  "capabilities": ["devices.read"],
+                  "platforms": {{ "macos": {{ "command": ["/bin/sh", "-c", "sleep 60"] }} }}
+                }}"#
+            )
+        };
+        fs::write(
+            legacy_user_mouse.join(MANIFEST_FILE_NAME),
+            make_manifest("0.1.0"),
+        )
+        .unwrap();
+        fs::write(
+            bundled_mouse.join(MANIFEST_FILE_NAME),
+            make_manifest("0.2.0"),
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let dao = Arc::new(PluginStateDao::new(db));
+        let paths = Arc::new(UserDataPathProvider::new(tmp.path().to_path_buf()));
+        let env = test_env(Platform::MACOS, "arm64", "3.0.1");
+        let repo = Arc::new(
+            PluginRepository::with_requirement_checker(
+                env,
+                dao,
+                paths.clone(),
+                Arc::new(|_| Vec::new()),
+            )
+            .with_app_bundled_plugins_dir(Some(bundled_dir)),
+        );
+        let sup = Arc::new(ServicePluginSupervisor::new(
+            repo.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            paths,
+        ));
+
+        // Bundled 0.2.0 shadows `plugins/a-mouse` (0.1.0) and is enabled.
+        let initial = repo.reload().await;
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].is_app_bundled());
+        let approval = PluginEnableApproval::from_manifest(initial[0].manifest.as_ref().unwrap());
+        repo.set_enabled(&bundled_mouse, true, Some(&approval))
+            .await;
+
+        // Upgrade to 0.3.0 must replace `plugins/a-mouse` in place rather than creating a second
+        // `plugins/com.crosspaste.mouse` directory.
+        let stage_v3 = tmp.path().join("stage-v3");
+        fs::create_dir_all(&stage_v3).unwrap();
+        let manifest_v3_json = make_manifest("0.3.0");
+        let manifest_v3: PluginManifest = serde_json::from_str(&manifest_v3_json).unwrap();
+        fs::write(stage_v3.join(MANIFEST_FILE_NAME), &manifest_v3_json).unwrap();
+
+        let outcome = install_staged_plugin_atomically(&repo, &sup, &stage_v3, manifest_v3)
+            .await
+            .unwrap();
+        assert!(outcome.was_upgrade);
+        assert!(outcome.auto_enabled);
+        assert_eq!(outcome.directory, legacy_user_mouse);
+        assert!(
+            !user_plugins_dir.join("com.crosspaste.mouse").exists(),
+            "must not create a second user directory alongside the reused custom directory"
+        );
+
+        let after = repo.current_plugins();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].directory, legacy_user_mouse);
+        assert!(after[0].is_user_installed());
+        assert!(after[0].problem.is_none());
+        assert!(after[0].enabled);
+        assert!(after[0].is_runnable());
+        assert_eq!(
+            after[0].manifest.as_ref().map(|m| m.version.as_str()),
+            Some("0.3.0")
+        );
+
+        // If two user directories already declare the same id, upgrading must abort cleanly before
+        // swapping files or modifying persisted state.
+        let second_user_mouse = user_plugins_dir.join("b-mouse");
+        fs::create_dir_all(&second_user_mouse).unwrap();
+        fs::write(
+            second_user_mouse.join(MANIFEST_FILE_NAME),
+            make_manifest("0.1.5"),
+        )
+        .unwrap();
+        let stage_v4 = tmp.path().join("stage-v4");
+        fs::create_dir_all(&stage_v4).unwrap();
+        let manifest_v4_json = make_manifest("0.4.0");
+        let manifest_v4: PluginManifest = serde_json::from_str(&manifest_v4_json).unwrap();
+        fs::write(stage_v4.join(MANIFEST_FILE_NAME), &manifest_v4_json).unwrap();
+
+        let err = install_staged_plugin_atomically(&repo, &sup, &stage_v4, manifest_v4)
+            .await
+            .expect_err("ambiguous duplicate user directories must abort upgrade");
+        assert!(matches!(err, PluginInstallError::Io(_)));
+        assert_eq!(
+            fs::read_to_string(legacy_user_mouse.join(MANIFEST_FILE_NAME)).unwrap(),
+            manifest_v3_json
+        );
     }
 }

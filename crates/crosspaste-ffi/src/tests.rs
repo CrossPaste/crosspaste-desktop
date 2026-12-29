@@ -853,6 +853,8 @@ fn glyph_scrollbar_edit_history_extensions_share_and_plugin_ffi_helpers_match_ui
         service_status: None,
         has_settings_ui: false,
         can_restart: false,
+        is_app_bundled: false,
+        license_notice: None,
     };
     assert_eq!(
         format_plugin_metadata_line(plugin.clone()),
@@ -885,6 +887,8 @@ fn glyph_scrollbar_edit_history_extensions_share_and_plugin_ffi_helpers_match_ui
         service_status: Some(ServicePluginStatus::Running),
         has_settings_ui: true,
         can_restart: false,
+        is_app_bundled: true,
+        license_notice: Some("Independent commercial plugin".into()),
     };
     assert_eq!(
         format_plugin_metadata_line(service_plugin.clone()),

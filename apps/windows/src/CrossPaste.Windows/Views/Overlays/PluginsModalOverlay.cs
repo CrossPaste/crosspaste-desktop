@@ -372,6 +372,17 @@ internal sealed partial class PluginsModalOverlay : Grid
             Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
             TextWrapping = TextWrapping.Wrap,
         });
+        if (!string.IsNullOrEmpty(plugin.LicenseNotice))
+        {
+            bodyStack.Children.Add(new TextBlock
+            {
+                Text = plugin.LicenseNotice,
+                FontFamily = fontFamily,
+                FontSize = 11.5,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
 
         stack.Children.Add(new ScrollViewer
         {
@@ -490,7 +501,10 @@ internal sealed partial class PluginsModalOverlay : Grid
 
         var primaryBtn = new Button
         {
-            Content = _localeStore.T("crossmouse_promo_install_trial_cta"),
+            Content = _localeStore.T(
+                _pluginsStore.CrossMousePromo.CrossmouseBundled
+                    ? "crossmouse_promo_enable_trial_cta"
+                    : "crossmouse_promo_install_trial_cta"),
             FontFamily = fontFamily,
             FontSize = 13.5,
             FontWeight = FontWeights.SemiBold,
@@ -505,7 +519,7 @@ internal sealed partial class PluginsModalOverlay : Grid
         {
             _pluginsStore.DismissCrossMousePromo(dontShowAgain: false);
             _onNavigateToPlugins?.Invoke();
-            _pluginsStore.InstallOrUpdateOfficialPlugin(PluginsStore.CrossMousePluginId);
+            _pluginsStore.ActivateOrInstallCrossMouse();
         };
         stack.Children.Add(primaryBtn);
 

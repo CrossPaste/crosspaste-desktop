@@ -105,11 +105,15 @@ public struct CrossMousePromoModalOverlay: View {
                             didPresentModal = false
                             pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
                             router.navigate(to: .plugins)
-                            pluginsStore.installOrUpdateOfficialPlugin(
-                                pluginId: PluginsStore.crossMousePluginId
-                            )
+                            pluginsStore.activateOrInstallCrossMouse()
                         } label: {
-                            Text(localeStore.t("crossmouse_promo_install_trial_cta"))
+                            Text(
+                                localeStore.t(
+                                    pluginsStore.crossMousePromo.crossmouseBundled
+                                        ? "crossmouse_promo_enable_trial_cta"
+                                        : "crossmouse_promo_install_trial_cta"
+                                )
+                            )
                                 .font(theme.font(size: 13.5, weight: .semibold))
                                 .foregroundStyle(theme.onPrimary)
                                 .frame(maxWidth: .infinity)
@@ -193,6 +197,7 @@ struct CrossMouseDevicesBannerCard: View {
 
     var body: some View {
         let kind = pluginsStore.crossMousePromo.devicesBannerKind
+        let isBundled = pluginsStore.crossMousePromo.crossmouseBundled
         let official = pluginsStore.crossMouseOfficialPlugin
         let isBusy = official?.action == .busy
         let isRetry = official?.action == .retry
@@ -202,10 +207,16 @@ struct CrossMouseDevicesBannerCard: View {
                 isOwned ? "crossmouse_owned_banner_title" : "crossmouse_discovery_card_title"
             )
             let desc = localeStore.t(
-                isOwned ? "crossmouse_owned_banner_desc" : "crossmouse_discovery_card_desc"
+                isOwned
+                    ? (isBundled ? "crossmouse_owned_bundled_desc" : "crossmouse_owned_banner_desc")
+                    : "crossmouse_discovery_card_desc"
             )
             let cta: String = if isRetry, let label = official?.primaryActionLabel {
                 label
+            } else if isBundled {
+                localeStore.t(
+                    isOwned ? "crossmouse_owned_enable_cta" : "crossmouse_bundled_enable_trial_cta"
+                )
             } else {
                 localeStore.t(
                     isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta"
@@ -306,9 +317,7 @@ struct CrossMouseDevicesBannerCard: View {
                     } else {
                         Button {
                             router.navigate(to: .plugins)
-                            pluginsStore.installOrUpdateOfficialPlugin(
-                                pluginId: PluginsStore.crossMousePluginId
-                            )
+                            pluginsStore.activateOrInstallCrossMouse()
                         } label: {
                             Text(cta)
                                 .font(theme.font(size: 12.5, weight: .semibold))

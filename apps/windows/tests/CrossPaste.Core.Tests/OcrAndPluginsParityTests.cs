@@ -46,6 +46,7 @@ public sealed class OcrAndPluginsParityTests
         return new PluginItemViewModel(
             DirectoryPath: $@"C:\plugins\{dirName}",
             DirectoryName: dirName,
+            IsAppBundled: false,
             Id: $"com.example.{dirName}",
             Version: "1.0.0",
             Runtime: runtime,
@@ -58,6 +59,7 @@ public sealed class OcrAndPluginsParityTests
             Hosts: hosts ?? ["api.example.com"],
             Capabilities: capabilities ?? Array.Empty<string>(),
             CapabilityLabels: capabilityLabels ?? Array.Empty<string>(),
+            LicenseNotice: null,
             Actions: actions ?? Array.Empty<PluginActionViewModel>(),
             Enabled: enabled,
             Toggleable: toggleable,
@@ -307,6 +309,7 @@ public sealed class OcrAndPluginsParityTests
         var initial = new CrossMousePromoSnapshot(
             Revision: 2,
             CrossmouseInstalled: false,
+            CrossmouseBundled: false,
             HasCrossmouseEntitlement: false,
             OnlineDesktopCount: 2,
             ShowContextualModal: true,
@@ -442,6 +445,8 @@ public sealed class OcrAndPluginsParityTests
                     DisplayName: "CrossMouse",
                     Description: "Share mouse and keyboard across devices",
                     Installed: false,
+                    IsAppBundled: false,
+                    StoreManaged: false,
                     InstalledDirectory: null,
                     InstalledVersion: null,
                     LatestVersion: "0.1.0",
@@ -519,6 +524,87 @@ public sealed class OcrAndPluginsParityTests
         var officialSub = host.LastOfficialPluginsSubscription;
         store.Detach();
         Assert.True(officialSub!.Cancelled);
+    }
+
+    [Fact]
+    public void PluginsStore_ActivateOrInstallCrossMouse_OpensConsentWithoutDownloadingWhenBundled()
+    {
+        var host = new FakeHost();
+        var bundledPlugin = MakePlugin(
+            dirName: PluginsStore.CrossMousePluginId,
+            displayName: "CrossMouse",
+            supportedKinds: Array.Empty<PasteKind>(),
+            enabled: false,
+            toggleable: true,
+            runnable: false,
+            hasErrorStatus: false,
+            statusText: "0.1.0 · Background service",
+            hosts: Array.Empty<string>(),
+            runtime: "service",
+            isService: true,
+            pasteTypes: Array.Empty<string>(),
+            capabilities: new[] { "devices.read" },
+            capabilityLabels: new[] { "Read devices" },
+            serviceStatus: ServicePluginStatus.Stopped,
+            hasSettingsUi: false,
+            canRestart: false) with
+        {
+            DirectoryPath = @"C:\Program Files\CrossPaste\plugins\com.crosspaste.mouse",
+            IsAppBundled = true,
+            Id = PluginsStore.CrossMousePluginId,
+            Version = "0.1.0",
+            LicenseNotice = "CrossMouse is a separate commercial plugin.",
+        };
+
+        var installTriggered = false;
+        host.OnCurrentPlugins = () => new PluginListSnapshot(1, host.StoredPluginsDirectory, [bundledPlugin]);
+        host.OnCurrentOfficialPlugins = () => new OfficialPluginsSnapshot(
+            Revision: 2,
+            CheckingUpdates: false,
+            Plugins:
+            [
+                new OfficialPluginViewModel(
+                    PluginId: PluginsStore.CrossMousePluginId,
+                    DisplayName: "CrossMouse",
+                    Description: "Share mouse and keyboard across devices",
+                    Installed: true,
+                    IsAppBundled: true,
+                    StoreManaged: true,
+                    InstalledDirectory: bundledPlugin.DirectoryPath,
+                    InstalledVersion: "0.1.0",
+                    LatestVersion: null,
+                    HasUpdate: false,
+                    Action: OfficialPluginAction.Enable,
+                    PrimaryActionLabel: "Start 7-day free trial",
+                    SecondaryStatusText: "v0.1.0 · Built-in",
+                    InstallPhase: OfficialPluginInstallPhase.Idle,
+                    ProgressPercent: null,
+                    DownloadedBytes: 0,
+                    TotalBytes: 0,
+                    ProgressText: null,
+                    ErrorMessage: null,
+                    CanCancel: false,
+                    CanUninstall: false,
+                    LearnMoreUrl: "https://crosspaste.com/en/crossmouse"),
+            ]);
+        host.OnInstallOrUpdateOfficialPlugin = _ =>
+        {
+            installTriggered = true;
+            throw new InvalidOperationException("must not download bundled plugin");
+        };
+
+        using var store = new PluginsStore(new ImmediateDispatcher());
+        PluginItemViewModel? requestedConsent = null;
+        store.EnableConsentRequested += p => requestedConsent = p;
+
+        store.Attach(host);
+        store.ActivateOrInstallCrossMouse();
+
+        Assert.False(installTriggered);
+        Assert.NotNull(requestedConsent);
+        Assert.Equal(bundledPlugin.DirectoryPath, requestedConsent!.DirectoryPath);
+        Assert.True(requestedConsent.IsAppBundled);
+        Assert.False(store.CrossMouseOfficialPlugin!.CanUninstall);
     }
 
     // -------------------------------------------------------------------------

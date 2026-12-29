@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::executor::{configure_plugin_environment, resolve_plugin_command};
 use crate::manifest::{PluginServiceConfig, ServiceRestartPolicy, capability};
-use crate::repository::{LocalPlugin, PluginRepository};
+use crate::repository::{LocalPlugin, PluginRepository, PluginSource};
 use crate::requirements::plugin_extra_path_dirs;
 use crate::session::{PluginSession, PluginSessionRegistry};
 
@@ -115,6 +115,7 @@ impl ServiceSupervisorTiming {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LaunchFingerprint {
     directory: PathBuf,
+    source: PluginSource,
     plugin_id: String,
     plugin_version: String,
     command: Vec<String>,
@@ -703,6 +704,7 @@ fn resolve_desired_service_spec(
         Some(DesiredServiceSpec {
             fingerprint: LaunchFingerprint {
                 directory: plugin.directory.clone(),
+                source: plugin.source,
                 plugin_id: manifest.id.clone(),
                 plugin_version: manifest.version.clone(),
                 command: platform.command.clone(),
@@ -766,6 +768,7 @@ async fn reconcile_workers(
             DesiredServiceSpec {
                 fingerprint: LaunchFingerprint {
                     directory: plugin.directory.clone(),
+                    source: plugin.source,
                     plugin_id: manifest.id.clone(),
                     plugin_version: manifest.version.clone(),
                     command: platform.command.clone(),
@@ -1103,7 +1106,17 @@ async fn run_single_attempt(
         }
     };
 
-    let resolved = resolve_plugin_command(&fp.directory, &fp.command);
+    let resolved = match resolve_plugin_command(&fp.directory, &fp.command, fp.source) {
+        Ok(resolved) => resolved,
+        Err(reason) => {
+            tracing::warn!(plugin_id = %fp.plugin_id, %reason, "Refusing to launch service plugin with unsafe command");
+            return AttemptOutcome::Exited {
+                ran_ready_for: None,
+                clean_exit: false,
+                reason,
+            };
+        }
+    };
     let Some((program, args)) = resolved.split_first() else {
         return AttemptOutcome::Exited {
             ran_ready_for: None,
