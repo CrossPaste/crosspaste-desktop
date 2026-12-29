@@ -2020,13 +2020,35 @@ class MsStoreListingsUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Images must contain 1"):
                 mod.load_and_validate_pack(root / "pack")
 
-        # Invalid submission.json keys / types must fail closed.
+        # Invalid submission.json keys / types / explicit nulls must fail closed.
         with self.assertRaisesRegex(ValueError, "Unsupported key"):
             mod.validate_submission_config({"hasExternalInAppProduct": True})
         with self.assertRaisesRegex(ValueError, "must be a boolean"):
             mod.validate_submission_config({"hasExternalInAppProducts": "true"})
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            mod.validate_submission_config({"hasExternalInAppProducts": None, "notesForCertification": "valid"})
         with self.assertRaisesRegex(ValueError, "non-empty string"):
             mod.validate_submission_config({"notesForCertification": "   "})
+        with self.assertRaisesRegex(ValueError, "non-empty string"):
+            mod.validate_submission_config({"hasExternalInAppProducts": True, "notesForCertification": None})
+
+        # Embedded JSON null root fails closed; explicit --submission-config overrides corrupt embedded JSON.
+        with tempfile.TemporaryDirectory(prefix="cp-listings-subcfg-") as tmp:
+            root = Path(tmp)
+            pack_dir = self._write_pack(root)
+            (pack_dir / "submission.json").write_text("null", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "JSON object"):
+                mod.load_and_validate_submission_config(pack_dir)
+
+            (pack_dir / "submission.json").write_text("{invalid json", encoding="utf-8")
+            override_cfg = root / "override.json"
+            override_cfg.write_text(json.dumps({"hasExternalInAppProducts": True}), encoding="utf-8")
+            validated_pack = mod.load_and_validate_pack(pack_dir)
+            self.assertEqual(len(validated_pack), 3)
+            loaded_override = mod.load_and_validate_submission_config(pack_dir, explicit_path=override_cfg)
+            self.assertIsNotNone(loaded_override)
+            assert loaded_override is not None
+            self.assertIs(loaded_override.has_external_in_app_products, True)
 
         # Text-only live update skips Azure Blob upload (no PUT to fileUploadUrl) and still patches compliance.
         calls: list[tuple[str, str, bytes | None]] = []

@@ -40,6 +40,7 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_NOTES_FOR_CERTIFICATION_LEN = 10_000
 ALLOWED_SUBMISSION_CONFIG_KEYS = frozenset({"hasExternalInAppProducts", "notesForCertification"})
 DEFAULT_BASELINE_LOCALES = ("en", "zh", "zh-hant", "de", "es", "fa", "fr", "ja", "ko", "pt-br")
+_MISSING = object()
 POLLING_COMMIT_STATUSES = frozenset({"commitstarted"})
 CONFIRMED_COMMIT_STATUSES = frozenset(
     {"preprocessing", "certification", "release", "publishing", "published"}
@@ -123,8 +124,8 @@ def _check_safe_rel_path(raw: str) -> str:
     return norm
 
 
-def _read_pack_entries(pack_path: Path) -> tuple[dict[str, Any], dict[str, bytes], dict[str, Any] | None]:
-    """Read listings.json, optional submission.json, and referenced PNG bytes from a directory or .zip archive."""
+def _read_pack_entries(pack_path: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Read listings.json and referenced PNG bytes from a directory or .zip archive."""
     if not pack_path.exists():
         raise FileNotFoundError(f"Pack path does not exist: {pack_path}")
 
@@ -133,12 +134,6 @@ def _read_pack_entries(pack_path: Path) -> tuple[dict[str, Any], dict[str, bytes
         if not listings_path.is_file():
             raise ValueError(f"Missing listings.json in directory pack: {pack_path}")
         listings_obj = json.loads(listings_path.read_text(encoding="utf-8"))
-        submission_path = pack_path / "submission.json"
-        submission_obj = (
-            json.loads(submission_path.read_text(encoding="utf-8"))
-            if submission_path.is_file()
-            else None
-        )
         file_map: dict[str, bytes] = {}
         root_resolved = pack_path.resolve()
         for entry in _iter_image_paths(listings_obj):
@@ -151,7 +146,7 @@ def _read_pack_entries(pack_path: Path) -> tuple[dict[str, Any], dict[str, bytes
             if not target.is_file():
                 raise ValueError(f"Missing screenshot file in pack: {rel}")
             file_map[rel] = target.read_bytes()
-        return listings_obj, file_map, submission_obj
+        return listings_obj, file_map
 
     if not zipfile.is_zipfile(pack_path):
         raise ValueError(f"Pack must be a directory or valid .zip archive: {pack_path}")
@@ -176,12 +171,6 @@ def _read_pack_entries(pack_path: Path) -> tuple[dict[str, Any], dict[str, bytes
 
         listings_raw = zf.read(members[prefix + "listings.json"])
         listings_obj = json.loads(listings_raw.decode("utf-8"))
-        submission_member = prefix + "submission.json"
-        submission_obj = (
-            json.loads(zf.read(members[submission_member]).decode("utf-8"))
-            if submission_member in members
-            else None
-        )
         file_map = {}
         for entry in _iter_image_paths(listings_obj):
             rel = _check_safe_rel_path(entry)
@@ -189,7 +178,7 @@ def _read_pack_entries(pack_path: Path) -> tuple[dict[str, Any], dict[str, bytes
             if member_name not in members:
                 raise ValueError(f"Missing screenshot file in ZIP pack: {rel}")
             file_map[rel] = zf.read(members[member_name])
-        return listings_obj, file_map, submission_obj
+        return listings_obj, file_map
 
 
 def _iter_image_paths(listings_obj: Any) -> list[str]:
@@ -218,18 +207,23 @@ def validate_submission_config(raw: Any) -> ValidatedSubmissionConfig:
     if unknown:
         raise ValueError(f"Unsupported key(s) in submission config: {', '.join(unknown)}")
 
-    has_ext_raw = raw.get("hasExternalInAppProducts")
-    if has_ext_raw is not None and not isinstance(has_ext_raw, bool):
-        raise ValueError("submission config 'hasExternalInAppProducts' must be a boolean")
+    has_ext_raw: bool | None = None
+    if "hasExternalInAppProducts" in raw:
+        val = raw["hasExternalInAppProducts"]
+        if not isinstance(val, bool):
+            raise ValueError("submission config 'hasExternalInAppProducts' must be a boolean")
+        has_ext_raw = val
 
-    notes_raw = raw.get("notesForCertification")
-    if notes_raw is not None:
-        if not isinstance(notes_raw, str) or not notes_raw.strip():
+    notes_raw: str | None = None
+    if "notesForCertification" in raw:
+        val = raw["notesForCertification"]
+        if not isinstance(val, str) or not val.strip():
             raise ValueError("submission config 'notesForCertification' must be a non-empty string")
-        if len(notes_raw) > MAX_NOTES_FOR_CERTIFICATION_LEN:
+        if len(val) > MAX_NOTES_FOR_CERTIFICATION_LEN:
             raise ValueError(
-                f"submission config 'notesForCertification' length {len(notes_raw)} > {MAX_NOTES_FOR_CERTIFICATION_LEN}"
+                f"submission config 'notesForCertification' length {len(val)} > {MAX_NOTES_FOR_CERTIFICATION_LEN}"
             )
+        notes_raw = val
 
     if has_ext_raw is None and notes_raw is None:
         raise ValueError("submission config must specify at least one supported field")
@@ -240,7 +234,7 @@ def validate_submission_config(raw: Any) -> ValidatedSubmissionConfig:
     )
 
 
-def _read_embedded_submission_config(pack_path: Path) -> dict[str, Any] | None:
+def _read_embedded_submission_config(pack_path: Path) -> Any:
     """Read optional submission.json from a directory or .zip pack without loading screenshot bytes."""
     if not pack_path.exists():
         raise FileNotFoundError(f"Pack path does not exist: {pack_path}")
@@ -248,7 +242,7 @@ def _read_embedded_submission_config(pack_path: Path) -> dict[str, Any] | None:
     if pack_path.is_dir():
         submission_path = pack_path / "submission.json"
         if not submission_path.is_file():
-            return None
+            return _MISSING
         return json.loads(submission_path.read_text(encoding="utf-8"))
 
     if not zipfile.is_zipfile(pack_path):
@@ -274,7 +268,7 @@ def _read_embedded_submission_config(pack_path: Path) -> dict[str, Any] | None:
 
         submission_member = prefix + "submission.json"
         if submission_member not in members:
-            return None
+            return _MISSING
         return json.loads(zf.read(members[submission_member]).decode("utf-8"))
 
 
@@ -289,13 +283,13 @@ def load_and_validate_submission_config(
         return validate_submission_config(raw)
 
     embedded = _read_embedded_submission_config(pack_path)
-    if embedded is None:
+    if embedded is _MISSING:
         return None
     return validate_submission_config(embedded)
 
 
 def load_and_validate_pack(pack_path: Path) -> list[ValidatedListing]:
-    listings_obj, file_map, _ = _read_pack_entries(pack_path)
+    listings_obj, file_map = _read_pack_entries(pack_path)
     if not listings_obj:
         raise ValueError("listings.json contains no locales")
 
