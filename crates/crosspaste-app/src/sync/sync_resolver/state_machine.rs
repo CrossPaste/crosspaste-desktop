@@ -390,6 +390,26 @@ pub(super) fn classify_pin_mismatch_bootstrap(
     }
 }
 
+/// Whether `resolve_unverified` Priority 3 should attempt ECDH-authenticated TLS certificate
+/// rotation against `current_target` after confirming `EligibleV4Peer`.
+///
+/// Always retries on explicit `ForceResolve` (user Refresh) so a peer that restored its old
+/// ECDH key without rotating its certificate again still self-heals; on periodic `Resolve` polls,
+/// retries whenever `(current_endpoint, observed_spki)` differs from the last `PeerNotPaired`
+/// observation (covering transient MITM departure, backup restoration with a new cert, or the
+/// first poll after restart).
+pub(super) fn should_retry_unverified_pin_rotation(
+    force_resolve: bool,
+    last_checked: Option<&(HostAndPort, crosspaste_crypto::SpkiSha256)>,
+    current_endpoint: &HostAndPort,
+    observed_spki: &crosspaste_crypto::SpkiSha256,
+) -> bool {
+    force_resolve
+        || last_checked.is_none_or(|(last_endpoint, last_spki)| {
+            last_endpoint != current_endpoint || last_spki != observed_spki
+        })
+}
+
 /// Classifies a reactive TLS bootstrap failure into `UNMATCHED` (authenticated key mismatch) or
 /// `DISCONNECTED` (transient / unpinned error preserving keys).
 pub(super) fn classify_reactive_bootstrap_error(
@@ -815,5 +835,42 @@ mod tests {
             classify_pin_mismatch_bootstrap(&Err(ClientApiError::TlsPinMismatch)),
             PinMismatchBootstrapOutcome::Failed
         );
+
+        // Priority 3 UNVERIFIED current-target rotation retry rules:
+        // - Always retries on ForceResolve (Refresh) even when (endpoint, spki) is unchanged.
+        // - On background Resolve, retries when never checked or when endpoint/SPKI changes;
+        //   skips redundant challenges when (endpoint, spki) is unchanged.
+        let ep_a = HostAndPort::new("10.0.0.2", 13129);
+        let ep_b = HostAndPort::new("10.0.0.2", 13130);
+        let spki_1 = [0x11; 32];
+        let spki_2 = [0x22; 32];
+        let last = (ep_a.clone(), spki_1);
+        assert!(should_retry_unverified_pin_rotation(
+            false, None, &ep_a, &spki_1
+        ));
+        assert!(!should_retry_unverified_pin_rotation(
+            false,
+            Some(&last),
+            &ep_a,
+            &spki_1
+        ));
+        assert!(should_retry_unverified_pin_rotation(
+            true,
+            Some(&last),
+            &ep_a,
+            &spki_1
+        ));
+        assert!(should_retry_unverified_pin_rotation(
+            false,
+            Some(&last),
+            &ep_a,
+            &spki_2
+        ));
+        assert!(should_retry_unverified_pin_rotation(
+            false,
+            Some(&last),
+            &ep_b,
+            &spki_1
+        ));
     }
 }

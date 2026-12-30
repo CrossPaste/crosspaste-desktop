@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crosspaste_core::dto::sync::HostInfo;
+use crosspaste_crypto::SpkiSha256;
 use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
 
 use crate::net::HostAndPort;
@@ -25,7 +26,8 @@ use super::state_machine::{
     decide_connected_ws_verify, decide_discover_outcome, decide_extension_resolve,
     decide_resolve_entry, decide_resolve_unverified_outcome, decide_to_unverified_outcome,
     decide_verify_heartbeat_outcome, should_check_inbound_ws_reverse_channel,
-    should_retry_post_pairing_heartbeat, should_use_inbound_ws_reverse_channel,
+    should_retry_post_pairing_heartbeat, should_retry_unverified_pin_rotation,
+    should_use_inbound_ws_reverse_channel,
 };
 use super::{Result, SyncResolver, port};
 
@@ -45,10 +47,15 @@ pub(super) enum TlsBootstrapOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CandidatePinRecovery {
+pub(super) enum CandidatePinRecovery {
     Rotated(VersionRelation),
-    PeerNotPaired(VersionRelation),
-    Rejected { evict_discovered: bool },
+    PeerNotPaired {
+        relation: VersionRelation,
+        observed_server_spki: SpkiSha256,
+    },
+    Rejected {
+        evict_discovered: bool,
+    },
     Failed,
 }
 
@@ -101,6 +108,17 @@ impl SyncResolver {
         info: &SyncRuntimeInfo,
         callback: &ResolveCallback,
     ) -> Result<i32> {
+        self.resolve_with_mode(info, callback, false).await
+    }
+
+    /// Returns the connect state the pass left the device in, with `force_resolve = true` for
+    /// user-initiated Refresh (`ForceResolve`) passes.
+    pub(super) async fn resolve_with_mode(
+        &self,
+        info: &SyncRuntimeInfo,
+        callback: &ResolveCallback,
+        force_resolve: bool,
+    ) -> Result<i32> {
         tracing::debug!(
             "Resolve {} (state={})",
             info.app_instance_id,
@@ -147,7 +165,8 @@ impl SyncResolver {
                         .await?
                 }
                 ResolveEntryAction::ResolveUnverified => {
-                    self.resolve_unverified(info, callback).await?
+                    self.resolve_unverified(info, callback, force_resolve)
+                        .await?
                 }
                 ResolveEntryAction::VerifyConnection => {
                     self.verify_connection(info, callback).await?
@@ -235,6 +254,7 @@ impl SyncResolver {
                 persist_disconnected,
             } => {
                 self.clear_provisional_unverified_target(&info.app_instance_id);
+                self.clear_unverified_observed_spki(&info.app_instance_id);
                 if persist_disconnected {
                     tracing::info!(
                         "{} no reachable host, hostInfoList: {:?}",
@@ -251,6 +271,7 @@ impl SyncResolver {
                     discovered.expect("incompatible outcome carries discovered endpoint");
                 callback.update_version_relation(version_relation);
                 self.clear_provisional_unverified_target(&info.app_instance_id);
+                self.clear_unverified_observed_spki(&info.app_instance_id);
                 if log_change {
                     tracing::info!(
                         "{} version incompatible: {version_relation:?}",
@@ -296,7 +317,7 @@ impl SyncResolver {
         }
     }
 
-    async fn evaluate_pin_mismatch_candidate(
+    pub(super) async fn evaluate_pin_mismatch_candidate(
         &self,
         app_instance_id: &str,
         candidate: &CandidateEndpoint,
@@ -357,9 +378,10 @@ impl SyncResolver {
             PinMismatchBootstrapOutcome::Rotated => {
                 CandidatePinRecovery::Rotated(telnet_result.version_relation)
             }
-            PinMismatchBootstrapOutcome::PeerNotPaired => {
-                CandidatePinRecovery::PeerNotPaired(telnet_result.version_relation)
-            }
+            PinMismatchBootstrapOutcome::PeerNotPaired => CandidatePinRecovery::PeerNotPaired {
+                relation: telnet_result.version_relation,
+                observed_server_spki: probe.observed_server_spki,
+            },
             PinMismatchBootstrapOutcome::Failed => {
                 tracing::warn!(
                     peer = %app_instance_id,
@@ -388,6 +410,7 @@ impl SyncResolver {
             "Rotated TLS SPKI pin via ECDH-authenticated bootstrap"
         );
         callback.update_version_relation(version_relation);
+        self.clear_unverified_observed_spki(app_instance_id);
         self.telnet_helper
             .invalidate_endpoint_cache(&candidate.host_info.host_address, candidate.port);
         self.ws_sessions().close_plaintext_peer(app_instance_id);
@@ -441,7 +464,7 @@ impl SyncResolver {
                         );
                     }
                 }
-                CandidatePinRecovery::PeerNotPaired(_) | CandidatePinRecovery::Failed => {}
+                CandidatePinRecovery::PeerNotPaired { .. } | CandidatePinRecovery::Failed => {}
             }
         }
         Ok(None)
@@ -469,7 +492,7 @@ impl SyncResolver {
         callback: &ResolveCallback,
     ) -> Result<i32> {
         let app_instance_id = &info.app_instance_id;
-        let mut first_not_paired: Option<(&CandidateEndpoint, VersionRelation)> = None;
+        let mut first_not_paired: Option<(&CandidateEndpoint, VersionRelation, SpkiSha256)> = None;
 
         for candidate in mismatched_endpoints {
             match self
@@ -481,9 +504,12 @@ impl SyncResolver {
                         .complete_pin_rotation(info, candidate, relation, callback)
                         .await;
                 }
-                CandidatePinRecovery::PeerNotPaired(relation) => {
+                CandidatePinRecovery::PeerNotPaired {
+                    relation,
+                    observed_server_spki,
+                } => {
                     if first_not_paired.is_none() {
-                        first_not_paired = Some((candidate, relation));
+                        first_not_paired = Some((candidate, relation, observed_server_spki));
                     }
                 }
                 CandidatePinRecovery::Rejected { evict_discovered } => {
@@ -499,7 +525,7 @@ impl SyncResolver {
             }
         }
 
-        if let Some((fallback, relation)) = first_not_paired {
+        if let Some((fallback, relation, observed_server_spki)) = first_not_paired {
             callback.update_version_relation(relation);
             let to = fallback.host_and_port();
             tracing::info!(
@@ -508,6 +534,7 @@ impl SyncResolver {
                 provisional = fallback.from_discovery,
                 "Peer presented a new TLS certificate and reported not paired (DECRYPT_FAIL); entering UNVERIFIED while preserving existing credentials until re-pairing succeeds"
             );
+            self.set_unverified_observed_spki(app_instance_id, to, observed_server_spki);
             if fallback.from_discovery {
                 self.set_provisional_unverified_target(app_instance_id, fallback.clone());
                 if info.connect_state == sync_state::UNVERIFIED {
@@ -537,6 +564,7 @@ impl SyncResolver {
         }
 
         self.clear_provisional_unverified_target(app_instance_id);
+        self.clear_unverified_observed_spki(app_instance_id);
         if info.connect_state != sync_state::DISCONNECTED {
             tracing::info!(
                 "{app_instance_id} no reachable host after pin-mismatch check, hostInfoList: {:?}",
@@ -595,6 +623,7 @@ impl SyncResolver {
         if !self.secure_store.exist_crypt_public_key(app_instance_id)? {
             tracing::info!("{app_instance_id} no public key");
             self.clear_provisional_unverified_target(app_instance_id);
+            self.clear_unverified_observed_spki(app_instance_id);
             return self
                 .update_connect_state_async(info, sync_state::DISCONNECTED)
                 .await;
@@ -614,6 +643,7 @@ impl SyncResolver {
                 if state == sync_state::CONNECTED {
                     self.clear_discovered_pin_mismatches(app_instance_id);
                     self.clear_provisional_unverified_target(app_instance_id);
+                    self.clear_unverified_observed_spki(app_instance_id);
                     let connected_info = SyncRuntimeInfo {
                         port: i32::from(endpoint.port),
                         connect_host_address: Some(host.clone()),
@@ -626,28 +656,45 @@ impl SyncResolver {
                 Ok(state)
             }
             AuthenticateDecision::RevokeKeyAndToUnverified => {
-                tracing::info!(
-                    "heartbeat key mismatch {app_instance_id} on provisional endpoint {host}:{}, re-authenticating",
-                    endpoint.port
-                );
-                let store = self.secure_store.clone();
-                let peer_id = app_instance_id.to_owned();
-                tokio::task::spawn_blocking(move || store.delete_crypt_public_key(&peer_id))
-                    .await
-                    .map_err(|e| {
-                        super::blocking_join_error("delete_crypt_public_key worker failed", e)
-                    })??;
+                // Only a pinned mTLS transport cryptographically authenticated the server on a
+                // provisional endpoint; never revoke a legacy v3 pairing key on an unauthenticated
+                // plaintext `DECRYPT_FAIL` response.
+                let authenticated_by_mtls = self
+                    .secure_store
+                    .peer_min_transport_version(app_instance_id)
+                    .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION);
+                if authenticated_by_mtls {
+                    tracing::info!(
+                        "heartbeat key mismatch {app_instance_id} on pinned provisional endpoint {host}:{}, re-authenticating",
+                        endpoint.port
+                    );
+                    let store = self.secure_store.clone();
+                    let peer_id = app_instance_id.to_owned();
+                    tokio::task::spawn_blocking(move || store.delete_crypt_public_key(&peer_id))
+                        .await
+                        .map_err(|e| {
+                            super::blocking_join_error("delete_crypt_public_key worker failed", e)
+                        })??;
+                } else {
+                    tracing::warn!(
+                        "ignoring unauthenticated heartbeat key mismatch for {app_instance_id} on provisional plaintext endpoint {host}:{}",
+                        endpoint.port
+                    );
+                }
                 self.clear_provisional_unverified_target(app_instance_id);
+                self.clear_unverified_observed_spki(app_instance_id);
                 self.update_connect_state_async(info, sync_state::DISCONNECTED)
                     .await
             }
             AuthenticateDecision::MarkIncompatible => {
                 self.clear_provisional_unverified_target(app_instance_id);
+                self.clear_unverified_observed_spki(app_instance_id);
                 self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
                     .await
             }
             AuthenticateDecision::MarkDisconnected => {
                 self.clear_provisional_unverified_target(app_instance_id);
+                self.clear_unverified_observed_spki(app_instance_id);
                 self.update_connect_state_async(info, sync_state::DISCONNECTED)
                     .await
             }
@@ -678,6 +725,7 @@ impl SyncResolver {
                     .await?;
                 self.clear_discovered_pin_mismatches(app_instance_id);
                 self.clear_provisional_unverified_target(app_instance_id);
+                self.clear_unverified_observed_spki(app_instance_id);
                 self.attempt_websocket_upgrade(info, host);
                 Ok(state)
             }
@@ -763,6 +811,7 @@ impl SyncResolver {
         &self,
         info: &SyncRuntimeInfo,
         callback: &ResolveCallback,
+        force_resolve: bool,
     ) -> Result<i32> {
         let stored_port = port(info);
         // Pairing v3 saves the peer's key outside the resolver, and SPKI-mismatch recovery
@@ -801,6 +850,7 @@ impl SyncResolver {
                 let current_port = current_target.port;
                 if self.is_self_endpoint(current_host, current_port) {
                     self.clear_provisional_unverified_target(&info.app_instance_id);
+                    self.clear_unverified_observed_spki(&info.app_instance_id);
                     return self
                         .update_connect_state_async(info, sync_state::DISCONNECTED)
                         .await;
@@ -825,6 +875,7 @@ impl SyncResolver {
                                     .await
                             } else {
                                 self.clear_provisional_unverified_target(&info.app_instance_id);
+                                self.clear_unverified_observed_spki(&info.app_instance_id);
                                 if current_target.from_discovery {
                                     self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
                                         .await
@@ -840,6 +891,7 @@ impl SyncResolver {
                             }
                         } else {
                             self.clear_provisional_unverified_target(&info.app_instance_id);
+                            self.clear_unverified_observed_spki(&info.app_instance_id);
                             self.update_connect_state_async(info, sync_state::DISCONNECTED)
                                 .await
                         }
@@ -901,6 +953,7 @@ impl SyncResolver {
                             callback.update_version_relation(matched_result.version_relation);
                             let matched_prefix = Some(matched_host.network_prefix_length);
                             self.clear_provisional_unverified_target(&info.app_instance_id);
+                            self.clear_unverified_observed_spki(&info.app_instance_id);
                             return if matched_result.version_relation == VersionRelation::EqualTo {
                                 tracing::info!(
                                     "{} authentic pinned peer recovered on {}:{stored_port} while old host {current_host}:{current_port} had SPKI mismatch",
@@ -946,6 +999,7 @@ impl SyncResolver {
                                     .await
                             } else {
                                 self.clear_provisional_unverified_target(&info.app_instance_id);
+                                self.clear_unverified_observed_spki(&info.app_instance_id);
                                 self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
                                     .await
                             };
@@ -983,13 +1037,16 @@ impl SyncResolver {
                         }
 
                         // Priority 3: verify the current UNVERIFIED target is still online with an
-                        // eligible Protocol v4 identity before staying UNVERIFIED.
+                        // eligible Protocol v4 identity, and retry ECDH-authenticated certificate
+                        // rotation on explicit Refresh (`ForceResolve`) or whenever the observed
+                        // certificate SPKI changed since the last `PeerNotPaired` observation.
                         let Some(unpinned) = self
                             .telnet_helper
                             .probe_unpinned_tls_identity(current_host, current_port, SLOW_TIMEOUT)
                             .await
                         else {
                             self.clear_provisional_unverified_target(&info.app_instance_id);
+                            self.clear_unverified_observed_spki(&info.app_instance_id);
                             return self
                                 .update_connect_state_async(info, sync_state::DISCONNECTED)
                                 .await;
@@ -1004,6 +1061,52 @@ impl SyncResolver {
                                 callback.update_version_relation(
                                     unpinned.telnet_result.version_relation,
                                 );
+                                let endpoint = current_target.host_and_port();
+                                let observed_spki = unpinned.observed_server_spki;
+                                let last_checked =
+                                    self.unverified_observed_spki(&info.app_instance_id);
+                                if should_retry_unverified_pin_rotation(
+                                    force_resolve,
+                                    last_checked.as_ref(),
+                                    &endpoint,
+                                    &observed_spki,
+                                ) {
+                                    let bootstrap_result = self
+                                        .sync_client_api
+                                        .bootstrap_tls_pin_with_override(
+                                            &info.app_instance_id,
+                                            &endpoint,
+                                            Some(observed_spki),
+                                        )
+                                        .await;
+                                    match classify_pin_mismatch_bootstrap(&bootstrap_result) {
+                                        PinMismatchBootstrapOutcome::Rotated => {
+                                            return self
+                                                .complete_pin_rotation(
+                                                    info,
+                                                    &current_target,
+                                                    unpinned.telnet_result.version_relation,
+                                                    callback,
+                                                )
+                                                .await;
+                                        }
+                                        PinMismatchBootstrapOutcome::PeerNotPaired => {
+                                            self.set_unverified_observed_spki(
+                                                &info.app_instance_id,
+                                                endpoint,
+                                                observed_spki,
+                                            );
+                                        }
+                                        PinMismatchBootstrapOutcome::Failed => {
+                                            tracing::debug!(
+                                                peer = %info.app_instance_id,
+                                                endpoint = %endpoint,
+                                                "UNVERIFIED current-target cert rotation retry did not verify ({:?}); staying UNVERIFIED",
+                                                bootstrap_result.err()
+                                            );
+                                        }
+                                    }
+                                }
                                 // Peer is still online with the new SPKI — stay UNVERIFIED
                                 // without disturbing an open pairing dialog.
                                 Ok(info.connect_state)
@@ -1011,6 +1114,7 @@ impl SyncResolver {
                             PinMismatchIdentityVerdict::IncompatibleV4Peer(relation) => {
                                 callback.update_version_relation(relation);
                                 self.clear_provisional_unverified_target(&info.app_instance_id);
+                                self.clear_unverified_observed_spki(&info.app_instance_id);
                                 if current_target.from_discovery {
                                     self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
                                         .await
@@ -1034,6 +1138,7 @@ impl SyncResolver {
                                     );
                                 }
                                 self.clear_provisional_unverified_target(&info.app_instance_id);
+                                self.clear_unverified_observed_spki(&info.app_instance_id);
                                 self.update_connect_state_async(info, sync_state::DISCONNECTED)
                                     .await
                             }
@@ -1043,6 +1148,89 @@ impl SyncResolver {
                         // Current UNVERIFIED host is gone (e.g. moved networks back to the
                         // authentic pinned peer on a different IP): clear provisional target and
                         // run normal discovery so preserved credentials can reconnect automatically.
+                        self.clear_provisional_unverified_target(&info.app_instance_id);
+                        self.clear_unverified_observed_spki(&info.app_instance_id);
+                        self.discover_and_connect(info, callback).await
+                    }
+                };
+            }
+            if let Some(provisional) = self.provisional_unverified_target(&info.app_instance_id) {
+                let prov_host = &provisional.host_info.host_address;
+                let prov_port = provisional.port;
+                if self.is_self_endpoint(prov_host, prov_port) {
+                    self.clear_provisional_unverified_target(&info.app_instance_id);
+                    return self
+                        .update_connect_state_async(info, sync_state::DISCONNECTED)
+                        .await;
+                }
+                let prov_target = provisional.host_and_port();
+                if let Ok(key) = self
+                    .secure_store
+                    .get_message_processor(&info.app_instance_id)
+                {
+                    // If Pairing v3 just completed (saving the new key) or the target already holds
+                    // our shared key, authenticate and persist the verified endpoint.
+                    if self
+                        .sync_client_api
+                        .verify_endpoint(&info.app_instance_id, &prov_target, &key)
+                        .await
+                    {
+                        return self
+                            .authenticate_endpoint(info, &provisional, callback)
+                            .await;
+                    }
+                    // Otherwise check whether the authentic stored peer returned on its known address
+                    // so preserved credentials auto-recover without deleting any key.
+                    if let Some(stored_host) = &info.connect_host_address
+                        && stored_port > 0
+                        && !self.is_self_endpoint(stored_host, stored_port)
+                        && self
+                            .sync_client_api
+                            .verify_endpoint(
+                                &info.app_instance_id,
+                                &HostAndPort::new(stored_host, stored_port),
+                                &key,
+                            )
+                            .await
+                    {
+                        self.clear_provisional_unverified_target(&info.app_instance_id);
+                        return self
+                            .authenticate(
+                                info,
+                                stored_host,
+                                info.connect_network_prefix_length,
+                                callback,
+                            )
+                            .await;
+                    }
+                }
+                let telnet = self
+                    .telnet_helper
+                    .telnet_for_peer(
+                        prov_host,
+                        prov_port,
+                        Some(&info.app_instance_id),
+                        FAST_TIMEOUT,
+                    )
+                    .await;
+                let identity_accepted = telnet
+                    .as_ref()
+                    .is_some_and(|r| self.telnet_identity_accepted(r, &info.app_instance_id));
+                return match decide_resolve_unverified_outcome(
+                    telnet.as_ref().map(|r| r.version_relation),
+                    identity_accepted,
+                ) {
+                    ResolveUnverifiedDecision::KeepUnverified { relation } => {
+                        callback.update_version_relation(relation);
+                        Ok(info.connect_state)
+                    }
+                    ResolveUnverifiedDecision::MarkIncompatible { relation } => {
+                        callback.update_version_relation(relation);
+                        self.clear_provisional_unverified_target(&info.app_instance_id);
+                        self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
+                            .await
+                    }
+                    ResolveUnverifiedDecision::MarkDisconnected { .. } => {
                         self.clear_provisional_unverified_target(&info.app_instance_id);
                         self.discover_and_connect(info, callback).await
                     }
@@ -1064,6 +1252,7 @@ impl SyncResolver {
         }
 
         self.clear_provisional_unverified_target(&info.app_instance_id);
+        self.clear_unverified_observed_spki(&info.app_instance_id);
         let Some(host) = &info.connect_host_address else {
             return self
                 .update_connect_state_async(info, sync_state::DISCONNECTED)

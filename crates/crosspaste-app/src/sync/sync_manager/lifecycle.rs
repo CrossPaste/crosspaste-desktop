@@ -11,7 +11,7 @@ use crosspaste_core::dto::sync::SyncInfo;
 use crosspaste_storage::sync::SyncRuntimeInfo;
 use tokio::task::JoinSet;
 
-use crate::sync::sync_event::SyncEvent;
+use crate::sync::sync_event::{DiscoverySource, SyncEvent};
 
 use super::policy::{PerPeerEventQueue, plan_discovery_refresh};
 use super::{SyncManager, lock};
@@ -157,9 +157,30 @@ impl SyncManager {
         }
     }
 
-    /// Queue a discovery hint. Telnet supplies the request IP and Bonjour supplies resolved
-    /// addresses, so the untrusted payload cannot nominate unrelated hosts for probing.
+    /// Queue an mDNS discovery hint. Bonjour supplies resolved addresses so the untrusted
+    /// payload cannot nominate unrelated hosts for probing.
     pub fn refresh_from_discovery(&self, info: SyncInfo, source_addresses: &[IpAddr]) {
+        self.refresh_from_discovery_with_source(info, source_addresses, DiscoverySource::Mdns);
+    }
+
+    /// Queue a discovery hint extracted from an unauthenticated inbound `GET /sync/telnet`
+    /// header. Unlike mDNS hints, pin-mismatch outcomes from this source may only trigger
+    /// ECDH-authenticated certificate rotation (`Rotated`) and must never move an offline
+    /// Protocol v4 peer into `UNVERIFIED` or populate `provisional_unverified_targets`.
+    pub fn refresh_from_telnet_discovery(&self, info: SyncInfo, source_addresses: &[IpAddr]) {
+        self.refresh_from_discovery_with_source(
+            info,
+            source_addresses,
+            DiscoverySource::TelnetHeader,
+        );
+    }
+
+    fn refresh_from_discovery_with_source(
+        &self,
+        info: SyncInfo,
+        source_addresses: &[IpAddr],
+        source: DiscoverySource,
+    ) {
         if !self.started.load(Ordering::SeqCst) {
             return;
         }
@@ -168,6 +189,7 @@ impl SyncManager {
             &self.local_device_id(),
             &info,
             source_addresses,
+            source,
         ) else {
             return;
         };

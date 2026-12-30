@@ -735,13 +735,7 @@ mod lifecycle {
             mgr_trust.trust_sync_info(&info_trust, Some(LOOPBACK), None);
         });
 
-        let mgr_reconnect = manager.clone();
-        let info_reconnect = sync_info.clone();
-        let reconnect_thread = std::thread::spawn(move || {
-            mgr_reconnect.update_sync_info_and_reconnect(&info_reconnect);
-        });
-
-        // Give both threads time to snapshot `observed_removal_gen` and park on `peer_write_gate`.
+        // Give the sync writer time to snapshot `observed_removal_gen` and park on `peer_write_gate`.
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         // Mark removal and clear the in-flight marker via `apply_sync_runtime_infos(vec![])`
@@ -760,12 +754,11 @@ mod lifecycle {
                 .contains(peer.id())
         );
 
-        // Release `peer_write_gate`: both parked sync writes must observe the bumped generation
+        // Release `peer_write_gate`: parked sync write must observe the bumped generation
         // and refuse to recreate the deleted device.
         gate_release_tx.send(()).unwrap();
         gate_holder.join().unwrap();
         trust_thread.join().unwrap();
-        reconnect_thread.join().unwrap();
 
         assert!(!known(&local, peer.id()));
         assert!(manager.get_sync_handler(peer.id()).is_none());
@@ -1025,7 +1018,7 @@ mod lifecycle {
     }
 
     #[tokio::test]
-    async fn update_sync_info_and_reconnect_reconnects_disconnected_paired_peer() {
+    async fn reconcile_paired_manual_endpoint_authenticates_and_reconnects_disconnected_peer() {
         let desktop = Device::new("desktop");
         let phone = Device::new("phone");
         desktop.pair(&phone);
@@ -1044,7 +1037,17 @@ mod lifecycle {
 
         let mut updated = sync_info("phone", vec![host_at(LOOPBACK, 8)]);
         updated.endpoint_info.port = i32::from(served.port);
-        manager.update_sync_info_and_reconnect(&updated);
+        let target = crate::net::HostAndPort::new(LOOPBACK, served.port);
+        assert_eq!(
+            manager
+                .reconcile_paired_manual_endpoint(
+                    &updated,
+                    &target,
+                    ManualPairedTargetMode::AddOrReconnect,
+                )
+                .await,
+            ManualPairedOutcome::AuthenticatedConnected
+        );
 
         wait_until(|| desktop.state_of("phone") == sync_state::CONNECTED).await;
         manager.stop();
@@ -1055,6 +1058,7 @@ mod lifecycle {
         let desktop = Device::new("desktop");
         let local_device_id = desktop.sync_info_factory.device_id();
         let manager = desktop.sync_manager();
+        let dummy_target = crate::net::HostAndPort::new("192.168.0.106", 13129);
 
         // 1. Same appInstanceId is rejected by all write paths.
         let self_by_id = sync_info("desktop", vec![host_at("192.168.0.106", 24)]);
@@ -1062,7 +1066,16 @@ mod lifecycle {
             manager.upsert_unpaired_sync_info(&self_by_id).await,
             UpsertUnpairedOutcome::Skipped
         );
-        manager.update_sync_info_and_reconnect(&self_by_id);
+        assert_eq!(
+            manager
+                .reconcile_paired_manual_endpoint(
+                    &self_by_id,
+                    &dummy_target,
+                    ManualPairedTargetMode::AddOrReconnect,
+                )
+                .await,
+            ManualPairedOutcome::Skipped
+        );
         manager.trust_sync_info(&self_by_id, Some("192.168.0.106"), None);
         assert!(
             desktop
@@ -1079,7 +1092,16 @@ mod lifecycle {
             manager.upsert_unpaired_sync_info(&self_by_device).await,
             UpsertUnpairedOutcome::Skipped
         );
-        manager.update_sync_info_and_reconnect(&self_by_device);
+        assert_eq!(
+            manager
+                .reconcile_paired_manual_endpoint(
+                    &self_by_device,
+                    &dummy_target,
+                    ManualPairedTargetMode::AddOrReconnect,
+                )
+                .await,
+            ManualPairedOutcome::Skipped
+        );
         manager.trust_sync_info(&self_by_device, Some("192.168.0.106"), None);
         assert!(
             desktop

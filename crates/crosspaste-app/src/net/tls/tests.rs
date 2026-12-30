@@ -2766,3 +2766,151 @@ async fn paired_credentials_unverified_handler_and_corrupt_ciphertext_matrix() {
 
     srv.stop().await;
 }
+
+/// Regression test for P2-4: plaintext `PasteClient` must NEVER follow HTTP 3xx redirects on
+/// `/sync/syncInfo`, `/sync/telnet`, `/sync/heartbeat`, `/sync/showPairingCode`, `/pull/paste/*`,
+/// or any other LAN route (preventing SSRF and cross-host identity borrowing).
+#[tokio::test]
+async fn plaintext_paste_client_never_follows_http_302_redirects() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::extract::Request;
+    use axum::http::header;
+    use axum::routing::get;
+
+    use crate::net::client_api::sync::SyncClientApi;
+    use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
+    use crate::net::paste_client::{DEFAULT_TIMEOUT, Target};
+    use crate::net::sync_info_factory::SyncInfoFactory;
+    use crate::net::telnet_helper::{FAST_TIMEOUT, TelnetHelper};
+
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_router = Router::new().fallback({
+        let hits = target_hits.clone();
+        move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }
+    });
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_task = tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target_router).await;
+    });
+
+    let redirect_router = Router::new().route(
+        "/{*path}",
+        get(move |req: Request| async move {
+            let uri_path = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or("/");
+            (
+                StatusCode::FOUND,
+                [(
+                    header::LOCATION,
+                    format!("http://127.0.0.1:{target_port}{uri_path}"),
+                )],
+            )
+        }),
+    );
+    let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_port = redirect_listener.local_addr().unwrap().port();
+    let redirect_task = tokio::spawn(async move {
+        let _ = axum::serve(redirect_listener, redirect_router).await;
+    });
+
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let secure_store = Arc::new(SecureStore::with_tls_identity(
+        Arc::new(SecureKeyPair::generate()),
+        Arc::new(TlsIdentity::generate()),
+        Arc::new(SqlSecureDao::new(db)),
+    ));
+    let peer_keys = SecureKeyPair::generate();
+    secure_store
+        .save_crypt_public_key(PEER_V3_ID, &peer_keys.crypt_public_key_bytes())
+        .unwrap();
+
+    let paste_client = Arc::new(PasteClient::new(SERVER_ID.into(), secure_store.clone()));
+    let sync_client_api = SyncClientApi::new(paste_client.clone());
+    let network_ifaces = Arc::new(NetworkInterfaceService::with_enumerate(
+        DiscoverySelection {
+            enable_discovery: false,
+            network_interfaces: Vec::new(),
+        },
+        Box::new(Vec::new),
+    ));
+    let (_, port_rx) = tokio::sync::watch::channel(0u16);
+    let endpoint_factory = crate::endpoint_info_factory::EndpointInfoFactory::new(
+        port_rx,
+        crate::platform_utils::platform().clone(),
+    );
+    let sync_info_factory = Arc::new(SyncInfoFactory::new(
+        crate::app_info_factory::create_app_info(SERVER_ID.into()),
+        endpoint_factory,
+    ));
+    let telnet_helper = TelnetHelper::new(network_ifaces, paste_client.clone(), sync_info_factory);
+
+    let redirect_host = HostAndPort::new("127.0.0.1", redirect_port);
+
+    // Direct plaintext GETs across sync/pull paths must return 302 untouched without following.
+    for path in [
+        "sync/syncInfo",
+        "sync/telnet",
+        "sync/heartbeat",
+        "sync/showPairingCode",
+        "pull/paste/1",
+    ] {
+        let resp = paste_client
+            .get(
+                Some(Target {
+                    app_instance_id: PEER_V3_ID,
+                    secure: false,
+                }),
+                &redirect_host.url(path),
+                DEFAULT_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status,
+            StatusCode::FOUND,
+            "plaintext GET /{path} must not follow 302 redirect"
+        );
+    }
+
+    // High-level APIs (which use TLS-First -> plaintext fallback) must also refuse to follow 302.
+    assert!(sync_client_api.sync_info(&redirect_host).await.is_err());
+    assert!(
+        sync_client_api
+            .heartbeat(None, PEER_V3_ID, &redirect_host)
+            .await
+            .is_err()
+    );
+    assert!(
+        sync_client_api
+            .show_pairing_code(&redirect_host)
+            .await
+            .is_err()
+    );
+    assert!(
+        telnet_helper
+            .telnet("127.0.0.1", redirect_port, FAST_TIMEOUT)
+            .await
+            .is_none()
+    );
+
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target server must receive zero requests from plaintext PasteClient"
+    );
+
+    redirect_task.abort();
+    target_task.abort();
+}

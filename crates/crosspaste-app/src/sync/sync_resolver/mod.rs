@@ -11,6 +11,7 @@ mod candidate;
 mod discovery;
 mod handshake;
 mod heartbeat;
+mod manual_target;
 mod state_machine;
 mod websocket;
 
@@ -22,6 +23,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crosspaste_crypto::SpkiSha256;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, SyncRuntimeInfo, sync_state};
 
 use crate::device::{is_same_app_instance_id, is_self_runtime_info};
@@ -42,6 +44,7 @@ use self::candidate::{
     CandidateEndpoint, DiscoveredPinMismatchCache, DiscoveryAttemptTracker, HeartbeatAdvertiseState,
 };
 use self::handshake::POST_PAIRING_COMMIT_GRACE_MILLIS;
+pub(crate) use self::manual_target::{AuthenticatedManualTarget, ManualPairedProbeResult};
 use self::state_machine::{ExitedWsSessionTracker, MarkExitDecision};
 pub(crate) use self::websocket::WS_FALLBACK_GRACE;
 use self::websocket::{PendingWsFallbackMap, cancel_all_ws_fallbacks_in, cancel_ws_fallback_in};
@@ -76,10 +79,15 @@ pub struct SyncResolver {
     /// Lazy monotonic clock origin + bounded TTL cache of source-validated mDNS endpoints that
     /// hit TLS SPKI pin mismatch during discovery (never persisted to SQLite before verification).
     discovered_pin_mismatches: Mutex<(Option<tokio::time::Instant>, DiscoveredPinMismatchCache)>,
-    /// Provisional mDNS-discovered endpoint currently backing an `UNVERIFIED` Protocol v4 peer
-    /// awaiting re-verification, kept in memory so SQLite `port` and `host_info_list` stay intact
-    /// until re-pairing or rotation authenticates.
+    /// Provisional mDNS-discovered or manual-repair endpoint currently backing an `UNVERIFIED`
+    /// peer awaiting re-verification, kept in memory so SQLite `port` and `host_info_list` stay
+    /// intact until re-pairing or rotation authenticates.
     provisional_unverified_targets: Mutex<HashMap<String, CandidateEndpoint>>,
+    /// Last `(endpoint, observed_server_spki)` that reported `PeerNotPaired` (`DECRYPT_FAIL`)
+    /// while a ratcheted Protocol v4 peer was `UNVERIFIED`, so periodic polls automatically retry
+    /// ECDH certificate rotation if the certificate changes while skipping redundant challenges
+    /// against an unchanged wiped peer (`ForceResolve` always retries).
+    unverified_observed_spki: Mutex<HashMap<String, (HostAndPort, SpkiSha256)>>,
     /// Tracks the local WS session ID that already announced `NOTIFY_EXIT` (`MarkExit`), so an
     /// immediate `CONNECTED -> DISCONNECTED` resolve cannot resurrect a departing peer over its
     /// own dying WebSocket before the socket finishes closing. Cleared once a new WS session
@@ -171,7 +179,7 @@ impl SyncResolver {
         is_self_runtime_info(self.local_app_instance_id(), &self.local_device_id(), info)
     }
 
-    fn is_self_endpoint(&self, host: &str, port: u16) -> bool {
+    pub(crate) fn is_self_endpoint(&self, host: &str, port: u16) -> bool {
         let local_port = self.sync_info_factory.current_port();
         if local_port == 0 || port != local_port {
             return false;
@@ -256,6 +264,7 @@ impl SyncResolver {
             discovery_attempts: Mutex::default(),
             discovered_pin_mismatches: Mutex::default(),
             provisional_unverified_targets: Mutex::default(),
+            unverified_observed_spki: Mutex::default(),
             exited_ws_sessions,
             v4_capable_peers: Mutex::default(),
             ws_fallback_grace: WS_FALLBACK_GRACE,
@@ -309,13 +318,16 @@ impl SyncResolver {
             .map(|ep| ep.host_and_port())
     }
 
-    fn provisional_unverified_target(&self, app_instance_id: &str) -> Option<CandidateEndpoint> {
+    pub(super) fn provisional_unverified_target(
+        &self,
+        app_instance_id: &str,
+    ) -> Option<CandidateEndpoint> {
         crate::concurrency::lock(&self.provisional_unverified_targets)
             .get(app_instance_id)
             .cloned()
     }
 
-    fn set_provisional_unverified_target(
+    pub(super) fn set_provisional_unverified_target(
         &self,
         app_instance_id: &str,
         endpoint: CandidateEndpoint,
@@ -324,8 +336,31 @@ impl SyncResolver {
             .insert(app_instance_id.to_owned(), endpoint);
     }
 
-    fn clear_provisional_unverified_target(&self, app_instance_id: &str) {
+    pub(super) fn clear_provisional_unverified_target(&self, app_instance_id: &str) {
         crate::concurrency::lock(&self.provisional_unverified_targets).remove(app_instance_id);
+    }
+
+    pub(super) fn unverified_observed_spki(
+        &self,
+        app_instance_id: &str,
+    ) -> Option<(HostAndPort, SpkiSha256)> {
+        crate::concurrency::lock(&self.unverified_observed_spki)
+            .get(app_instance_id)
+            .cloned()
+    }
+
+    pub(super) fn set_unverified_observed_spki(
+        &self,
+        app_instance_id: &str,
+        endpoint: HostAndPort,
+        spki: SpkiSha256,
+    ) {
+        crate::concurrency::lock(&self.unverified_observed_spki)
+            .insert(app_instance_id.to_owned(), (endpoint, spki));
+    }
+
+    pub(super) fn clear_unverified_observed_spki(&self, app_instance_id: &str) {
+        crate::concurrency::lock(&self.unverified_observed_spki).remove(app_instance_id);
     }
 
     /// Handles `event` under the device's lock, so events for that device run serially. The
@@ -390,7 +425,7 @@ impl SyncResolver {
                 // hosts stay empty).
                 self.forget_last_advertised(&info.app_instance_id);
                 self.refresh_sync_info(&info.app_instance_id, &info.host_info_list);
-                let final_state = self.resolve(&info, callback).await?;
+                let final_state = self.resolve_with_mode(&info, callback, true).await?;
                 if final_state == sync_state::DISCONNECTED {
                     callback.mark_reconnect_failure();
                 }
@@ -443,6 +478,7 @@ impl SyncResolver {
                         }
                         self.forget_advertised(&info.app_instance_id);
                         self.clear_provisional_unverified_target(&info.app_instance_id);
+                        self.clear_unverified_observed_spki(&info.app_instance_id);
                         let mgr = self.sync_device_manager.clone();
                         let info_for_exit = info.clone();
                         tokio::task::spawn_blocking(move || mgr.mark_exit(&info_for_exit))
@@ -457,6 +493,7 @@ impl SyncResolver {
                 crate::concurrency::lock(&self.v4_capable_peers).remove(&info.app_instance_id);
                 self.clear_discovered_pin_mismatches(&info.app_instance_id);
                 self.clear_provisional_unverified_target(&info.app_instance_id);
+                self.clear_unverified_observed_spki(&info.app_instance_id);
                 self.forget_advertised(&info.app_instance_id);
                 self.sync_device_manager.remove_device(&info).await?;
             }

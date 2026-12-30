@@ -152,9 +152,9 @@ pub(super) fn verified_host_prefix(matched_hosts: &[HostInfo], ip: IpAddr) -> i1
 /// recovery. `from_discovery` marks source-validated mDNS hints kept strictly provisional in
 /// memory until authentication or re-verification succeeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CandidateEndpoint {
-    pub(super) host_info: HostInfo,
-    pub(super) port: u16,
+pub(crate) struct CandidateEndpoint {
+    pub(crate) host_info: HostInfo,
+    pub(crate) port: u16,
     pub(super) from_discovery: bool,
 }
 
@@ -549,19 +549,13 @@ mod tests {
     #[test]
     fn discovery_hint_gating_and_throttle_are_deterministic() {
         let mut info = runtime_info("peer-1", 13129, sync_state::CONNECTED, Some("10.0.0.2"));
-        let same_hint = DiscoveryHint {
-            peer: "peer-1".into(),
-            port: 13129,
-            addresses: vec!["10.0.0.2".parse().unwrap()],
-        };
+        let same_hint =
+            DiscoveryHint::mdns("peer-1".into(), 13129, vec!["10.0.0.2".parse().unwrap()]);
         // Already connected on the hinted (host, port) -> skip.
         assert!(!should_probe_discovery_hint(false, &info, true, &same_hint));
         // Port changed -> probe.
-        let moved_hint = DiscoveryHint {
-            peer: "peer-1".into(),
-            port: 13130,
-            addresses: vec!["10.0.0.2".parse().unwrap()],
-        };
+        let moved_hint =
+            DiscoveryHint::mdns("peer-1".into(), 13130, vec!["10.0.0.2".parse().unwrap()]);
         assert!(should_probe_discovery_hint(false, &info, true, &moved_hint));
         // Unpaired, self, or extension -> skip.
         assert!(!should_probe_discovery_hint(

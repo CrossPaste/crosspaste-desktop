@@ -919,6 +919,7 @@ async fn handle_device_add(
         AddDeviceOutcome::NotDiscoverable(message) => {
             msg(StatusCode::UNPROCESSABLE_ENTITY, message)
         }
+        AddDeviceOutcome::IdentityMismatch(message) => msg(StatusCode::CONFLICT, message),
         AddDeviceOutcome::Unreachable(message) => msg(StatusCode::BAD_GATEWAY, message),
         AddDeviceOutcome::Error(message) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
