@@ -142,7 +142,8 @@ impl SyncNetworkCore {
         let sync_progress = Arc::new(PasteSyncProgressManager::new());
         let file_push_service = Arc::new(
             FilePushService::new(push_client_api, storage.user_data_path_provider.clone())
-                .with_progress_manager(sync_progress.clone()),
+                .with_progress_manager(sync_progress.clone())
+                .with_config_manager(storage.config_manager.clone()),
         );
         let icon_pull = Arc::new(SourceIconPull::new(
             pull_client_api.clone(),

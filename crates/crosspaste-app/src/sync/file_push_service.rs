@@ -18,6 +18,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
+use crate::config::ConfigManager;
 use crate::net::HostAndPort;
 use crate::net::client_api::push::PushClientApi;
 use crate::net::client_api::{ClientApiError, ClientApiResult};
@@ -252,6 +253,7 @@ pub struct FilePushService {
     paths: Arc<UserDataPathProvider>,
     chunk_slots: Arc<Semaphore>,
     progress: Option<Arc<PasteSyncProgressManager>>,
+    config_manager: Option<Arc<ConfigManager>>,
 }
 
 impl FilePushService {
@@ -261,11 +263,17 @@ impl FilePushService {
             paths,
             chunk_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_CHUNKS)),
             progress: None,
+            config_manager: None,
         }
     }
 
     pub fn with_progress_manager(mut self, progress: Arc<PasteSyncProgressManager>) -> Self {
         self.progress = Some(progress);
+        self
+    }
+
+    pub fn with_config_manager(mut self, config_manager: Arc<ConfigManager>) -> Self {
+        self.config_manager = Some(config_manager);
         self
     }
 
@@ -338,6 +346,15 @@ impl FilePushService {
                 let grant_override = override_auto_sync_filters
                     && !source.remote
                     && source.source.as_deref() != Some("MCP");
+                if !grant_override
+                    && let Some(config_manager) = &self.config_manager
+                    && !config_manager.current().sync.allows_paste(&source)
+                {
+                    return Err(ClientApiError::with_code(
+                        Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+                        "Fallback file pull blocked by configured content type or file size policy",
+                    ));
+                }
                 tokio::task::spawn_blocking(move || {
                     let index = FilesIndex::for_send(&source, &paths, CHUNK_SIZE, total_size)?;
                     grant_explicit_file_pull_with_policy(
@@ -758,6 +775,97 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.error_code(), Some(Code::PUSH_SESSION_REJECTED.code()));
         assert_eq!(state.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn policy_bound_fallback_checks_live_sync_policy_before_notifying_peer() {
+        let (_dir, paths, mut paste) = source();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let mut initial_cfg = crate::config::AppConfig::default();
+        initial_cfg.sync.content_types.file = false;
+        let config_manager = Arc::new(ConfigManager::for_user_dir(cfg_dir.path(), initial_cfg));
+        let service = service(paths.clone(), Duration::from_millis(200))
+            .with_config_manager(config_manager.clone());
+
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let count = notifications.clone();
+        let server = serve(Router::new().route(
+            "/sync/paste",
+            post(move |request: Request| {
+                let count = count.clone();
+                async move {
+                    if request.headers().contains_key(headers::SYNC_MODE) {
+                        return fail_response(Code::PUSH_SESSION_REJECTED);
+                    }
+                    count.fetch_add(1, Ordering::Relaxed);
+                    success_response()
+                }
+            }),
+        ))
+        .await;
+        let addr = HostAndPort::new(LOOPBACK, server.port);
+
+        // 1. Human manual send of an MCP-sourced file cannot receive a ManualOverride pull grant;
+        //    when live policy blocks files, fallback must fail directly instead of reporting
+        //    PullAccepted while `/pull/file` would reject every chunk.
+        paste.source = Some("MCP".into());
+        let err = service
+            .push_files(paste.clone(), "receiver", &addr)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            Some(Code::SYNC_NOT_ALLOW_SEND_BY_APP.code())
+        );
+        assert_eq!(notifications.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            explicit_file_pull_grant(&paths, "receiver", paste.id),
+            ExplicitFilePullGrant::None
+        );
+
+        // 2. Non-override (`override_auto_sync_filters = false`) fallback on a regular file also
+        //    fails before creating a grant or notifying the peer when live policy blocks it.
+        paste.source = Some("Finder".into());
+        let err = service
+            .push_files_with_policy(paste.clone(), "receiver", &addr, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            Some(Code::SYNC_NOT_ALLOW_SEND_BY_APP.code())
+        );
+        assert_eq!(notifications.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            explicit_file_pull_grant(&paths, "receiver", paste.id),
+            ExplicitFilePullGrant::None
+        );
+
+        // 3. Human manual send of a regular non-MCP file still falls back with ManualOverride.
+        assert_eq!(
+            service.push_files(paste.clone(), "receiver", &addr).await,
+            Ok(FileSendOutcome::PullAccepted)
+        );
+        assert_eq!(notifications.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            explicit_file_pull_grant(&paths, "receiver", paste.id),
+            ExplicitFilePullGrant::ManualOverride
+        );
+
+        // 4. Once live policy allows files, fallback on an MCP-sourced file succeeds with a
+        //    PolicyBound grant.
+        config_manager
+            .update(|cfg| cfg.sync.content_types.file = true)
+            .unwrap();
+        paste.source = Some("MCP".into());
+        assert_eq!(
+            service.push_files(paste.clone(), "receiver", &addr).await,
+            Ok(FileSendOutcome::PullAccepted)
+        );
+        assert_eq!(notifications.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            explicit_file_pull_grant(&paths, "receiver", paste.id),
+            ExplicitFilePullGrant::PolicyBound
+        );
     }
 
     fn routes(

@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 
 use indexmap::IndexMap;
 
@@ -87,6 +87,37 @@ pub struct FileInfoTreeLimits {
     pub max_total_bytes: u64,
 }
 
+/// Opens `path` for reading without following symbolic links or blocking on FIFOs on Unix.
+fn open_regular_file_no_follow(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        // Windows `OpenOptions` does not offer a safe symlink-only no-follow flag because
+        // `FILE_FLAG_OPEN_REPARSE_POINT` disables cloud-placeholder hydration (e.g. OneDrive
+        // Files On-Demand). Paired with the pre-open `symlink_metadata` check and device-namespace
+        // rejection, callers re-validate the opened handle's `file_type().is_file()`.
+        fs::File::open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::File::open(path)
+    }
+}
+
+fn is_windows_device_namespace(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::DeviceNS(_))
+    )
+}
+
 /// Bounded, symlink-rejecting variant of [`get_file_info_tree`] for local-IPC/MCP inputs.
 ///
 /// Rejects symbolic links and special files (FIFOs, device nodes, sockets) both at the root and
@@ -97,6 +128,12 @@ pub fn get_file_info_tree_bounded(
     path: &Path,
     limits: FileInfoTreeLimits,
 ) -> io::Result<FileInfoTree> {
+    if is_windows_device_namespace(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Special files are not supported: {}", path.display()),
+        ));
+    }
     // Strip trailing path separators so POSIX `lstat` does not dereference a trailing-slash
     // symlink (e.g. `/tmp/link_to_dir/`).
     let root = match (path.parent(), path.file_name()) {
@@ -205,7 +242,7 @@ impl BoundedTreeWalk {
                     ),
                 ));
             }
-            let file = fs::File::open(path)?;
+            let file = open_regular_file_no_follow(path)?;
             let open_meta = file.metadata()?;
             if !open_meta.file_type().is_file() {
                 return Err(io::Error::new(
@@ -627,5 +664,12 @@ mod tests {
             .unwrap();
         assert!(status.success());
         assert!(get_file_info_tree_bounded(&fifo_dir, limits).is_err());
+
+        // Direct open-layer guard (defends against TOCTOU swaps between `symlink_metadata` and
+        // `open`): `O_NOFOLLOW` rejects symlinks and `O_NONBLOCK` never blocks on a writerless FIFO.
+        assert!(open_regular_file_no_follow(&file_link).is_err());
+        if let Ok(fifo_handle) = open_regular_file_no_follow(&fifo_path) {
+            assert!(!fifo_handle.metadata().unwrap().file_type().is_file());
+        }
     }
 }
