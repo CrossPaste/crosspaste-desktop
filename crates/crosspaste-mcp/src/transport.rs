@@ -5,9 +5,11 @@
 //! - CSRF and DNS-rebinding protection (`Sec-Fetch-Site`, same-port loopback `Origin`, loopback
 //!   `Host`, and strict `Content-Type: application/json` on `POST`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
+use std::io::{self, IoSlice};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
@@ -22,10 +24,15 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::Listener;
 use futures_util::Stream;
 use serde::Deserialize;
-use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, watch};
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::futures::OwnedNotified;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::Sleep;
 use uuid::Uuid;
 
 fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -59,6 +66,126 @@ pub(crate) const DEFAULT_SSE_CHANNEL_CAPACITY: usize = 32;
 pub(crate) const DEFAULT_MAX_BATCH_SIZE: usize = 32;
 /// Default maximum serialized response payload bytes accumulated across a JSON-RPC batch (16 MiB).
 pub(crate) const DEFAULT_MAX_BATCH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Default timeout for a stalled TCP write before forcibly closing the connection so a
+/// non-reading client cannot pin a socket fd or SSE capacity permit indefinitely.
+pub(crate) const DEFAULT_TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Wraps a [`TcpListener`] so every accepted socket enforces a write-stall timeout while leaving
+/// idle connections (where the server is not actively writing) unaffected.
+pub(crate) struct WriteTimeoutListener {
+    inner: TcpListener,
+    write_timeout: Duration,
+}
+
+impl WriteTimeoutListener {
+    pub(crate) fn new(inner: TcpListener, write_timeout: Duration) -> Self {
+        Self {
+            inner,
+            write_timeout,
+        }
+    }
+}
+
+impl Listener for WriteTimeoutListener {
+    type Io = WriteTimeoutStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = <TcpListener as Listener>::accept(&mut self.inner).await;
+        (WriteTimeoutStream::new(stream, self.write_timeout), addr)
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+pub(crate) struct WriteTimeoutStream {
+    inner: TcpStream,
+    write_timeout: Duration,
+    write_deadline: Option<Pin<Box<Sleep>>>,
+}
+
+impl WriteTimeoutStream {
+    pub(crate) fn new(inner: TcpStream, write_timeout: Duration) -> Self {
+        Self {
+            inner,
+            write_timeout,
+            write_deadline: None,
+        }
+    }
+
+    fn poll_with_write_timeout<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        match result {
+            Poll::Ready(res) => {
+                self.write_deadline = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                let timeout = self.write_timeout;
+                let deadline = self
+                    .write_deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                if deadline.as_mut().poll(cx).is_ready() {
+                    self.write_deadline = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "TCP write stalled",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl AsyncRead for WriteTimeoutStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WriteTimeoutStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.poll_with_write_timeout(cx, res)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.poll_with_write_timeout(cx, res)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let res = Pin::new(&mut self.inner).poll_flush(cx);
+        self.poll_with_write_timeout(cx, res)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let res = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.poll_with_write_timeout(cx, res)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TransportLimits {
@@ -87,17 +214,142 @@ impl Default for TransportLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueError {
+    Full,
+    Closed,
+}
+
+struct SseQueueInner {
+    capacity: usize,
+    reserved: usize,
+    messages: VecDeque<String>,
+    closed: bool,
+}
+
+/// Bounded, immediately clearable SSE outbound queue supporting pre-dispatch slot reservation.
+/// Closing the queue clears all buffered payloads immediately so even a write-blocked consumer
+/// cannot retain queued message memory while waiting for socket teardown.
+#[derive(Clone)]
+struct SseQueueHandle {
+    inner: Arc<Mutex<SseQueueInner>>,
+    notify: Arc<Notify>,
+}
+
+impl SseQueueHandle {
+    fn new(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SseQueueInner {
+                capacity: capacity.max(1),
+                reserved: 0,
+                messages: VecDeque::new(),
+                closed: false,
+            })),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn try_reserve(&self) -> Result<SseSendPermit, QueueError> {
+        let mut inner = lock_or_recover(&self.inner);
+        if inner.closed {
+            return Err(QueueError::Closed);
+        }
+        if inner.messages.len().saturating_add(inner.reserved) >= inner.capacity {
+            return Err(QueueError::Full);
+        }
+        inner.reserved += 1;
+        Ok(SseSendPermit {
+            queue: self.clone(),
+            active: true,
+        })
+    }
+
+    fn try_send(&self, event: String) -> Result<(), QueueError> {
+        let permit = self.try_reserve()?;
+        if permit.send(event) {
+            Ok(())
+        } else {
+            Err(QueueError::Closed)
+        }
+    }
+
+    fn close_and_clear(&self) {
+        {
+            let mut inner = lock_or_recover(&self.inner);
+            inner.closed = true;
+            inner.messages.clear();
+            inner.messages.shrink_to_fit();
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn is_closed(&self) -> bool {
+        lock_or_recover(&self.inner).closed
+    }
+
+    fn try_pop(&self) -> Poll<Option<String>> {
+        let mut inner = lock_or_recover(&self.inner);
+        if inner.closed {
+            Poll::Ready(None)
+        } else if let Some(event) = inner.messages.pop_front() {
+            Poll::Ready(Some(event))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+struct SseSendPermit {
+    queue: SseQueueHandle,
+    active: bool,
+}
+
+impl SseSendPermit {
+    /// Delivers `event` into the reserved slot. Returns `false` if the stream was closed while
+    /// the permit was held (discarding `event` immediately).
+    fn send(mut self, event: String) -> bool {
+        self.active = false;
+        let delivered = {
+            let mut inner = lock_or_recover(&self.queue.inner);
+            inner.reserved = inner.reserved.saturating_sub(1);
+            if inner.closed {
+                false
+            } else {
+                inner.messages.push_back(event);
+                true
+            }
+        };
+        if delivered {
+            self.queue.notify.notify_waiters();
+        }
+        delivered
+    }
+}
+
+impl Drop for SseSendPermit {
+    fn drop(&mut self) {
+        if self.active {
+            let mut inner = lock_or_recover(&self.queue.inner);
+            inner.reserved = inner.reserved.saturating_sub(1);
+        }
+    }
+}
+
 struct StreamEntry {
-    sender: mpsc::Sender<String>,
-    /// Dropping this sender immediately terminates the corresponding [`SseChannelStream`]
-    /// even if unread events remain buffered or an in-flight handler holds a cloned `sender`.
-    _disconnect_tx: oneshot::Sender<()>,
+    queue: SseQueueHandle,
     last_active: Instant,
+}
+
+impl Drop for StreamEntry {
+    fn drop(&mut self) {
+        self.queue.close_and_clear();
+    }
 }
 
 struct StreamableSession {
     last_active: Instant,
     streams: HashMap<String, StreamEntry>,
+    stream_permits: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -106,7 +358,9 @@ pub(crate) struct TransportState {
     listening_port: u16,
     streamable_sessions: Arc<Mutex<HashMap<String, StreamableSession>>>,
     unscoped_streams: Arc<Mutex<HashMap<String, StreamEntry>>>,
+    unscoped_stream_permits: Arc<Semaphore>,
     sse_sessions: Arc<Mutex<HashMap<String, StreamEntry>>>,
+    sse_session_permits: Arc<Semaphore>,
     limits: TransportLimits,
     reaper_shutdown: watch::Sender<bool>,
 }
@@ -137,7 +391,9 @@ impl TransportState {
             listening_port,
             streamable_sessions: Arc::new(Mutex::new(HashMap::new())),
             unscoped_streams: Arc::new(Mutex::new(HashMap::new())),
+            unscoped_stream_permits: Arc::new(Semaphore::new(limits.max_unscoped_streams)),
             sse_sessions: Arc::new(Mutex::new(HashMap::new())),
+            sse_session_permits: Arc::new(Semaphore::new(limits.max_sse_sessions)),
             limits,
             reaper_shutdown,
         }
@@ -198,16 +454,16 @@ impl TransportState {
                                 if now.duration_since(session.last_active) >= idle_timeout {
                                     return false;
                                 }
-                                session.streams.retain(|_, entry| !entry.sender.is_closed());
+                                session.streams.retain(|_, entry| !entry.queue.is_closed());
                                 true
                             });
                         }
                         lock_or_recover(&unscoped).retain(|_, entry| {
-                            !entry.sender.is_closed()
+                            !entry.queue.is_closed()
                                 && now.duration_since(entry.last_active) < idle_timeout
                         });
                         lock_or_recover(&sse).retain(|_, entry| {
-                            !entry.sender.is_closed()
+                            !entry.queue.is_closed()
                                 && now.duration_since(entry.last_active) < idle_timeout
                         });
                     }
@@ -487,6 +743,7 @@ async fn handle_streamable_post(
             StreamableSession {
                 last_active: now,
                 streams: HashMap::new(),
+                stream_permits: Arc::new(Semaphore::new(state.limits.max_streams_per_session)),
             },
         );
         Some(new_id)
@@ -506,7 +763,8 @@ async fn handle_streamable_post(
     let payload = if is_batch {
         let mut buf = String::from("[");
         let mut response_count = 0usize;
-        for req in parsed_requests {
+        let batch_len = parsed_requests.len();
+        for (index, req) in parsed_requests.into_iter().enumerate() {
             if let Some(resp) = state.dispatcher.handle(req).await {
                 let encoded = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_owned());
                 let sep_len = usize::from(response_count > 0);
@@ -520,13 +778,22 @@ async fn handle_streamable_post(
                     if is_initialize && let Some(ref sid) = session_id {
                         lock_or_recover(&state.streamable_sessions).remove(sid);
                     }
-                    let err = JsonRpcResponse::err(
+                    let dispatched_count = index + 1;
+                    let err = JsonRpcResponse::err_with_data(
                         None,
                         ERR_INVALID_REQUEST,
                         format!(
-                            "JSON-RPC batch response exceeds maximum of {} bytes.",
-                            state.limits.max_batch_response_bytes
+                            "JSON-RPC batch response exceeds maximum of {} bytes after dispatching {} of {} request(s); prior requests in this batch may already have executed.",
+                            state.limits.max_batch_response_bytes, dispatched_count, batch_len
                         ),
+                        json!({
+                            "maxResponseBytes": state.limits.max_batch_response_bytes,
+                            "batchSize": batch_len,
+                            "dispatchedCount": dispatched_count,
+                            "completedResponses": response_count,
+                            "failedIndex": index,
+                            "partialExecution": true,
+                        }),
                     );
                     return json_response(StatusCode::BAD_REQUEST, &err, None);
                 }
@@ -615,36 +882,34 @@ async fn handle_streamable_get(
         .map(str::to_owned);
 
     let now = Instant::now();
-    let (rx, disconnect_rx, cleanup) = if let Some(sid) = incoming_session_id {
+    let (queue, permit, cleanup) = if let Some(sid) = incoming_session_id {
         let mut sessions = lock_or_recover(&state.streamable_sessions);
         sessions
             .retain(|_, s| now.duration_since(s.last_active) < state.limits.session_idle_timeout);
         let Some(session) = sessions.get_mut(&sid) else {
             return (StatusCode::NOT_FOUND, "Session not found").into_response();
         };
-        session.streams.retain(|_, s| !s.sender.is_closed());
-        if session.streams.len() >= state.limits.max_streams_per_session {
+        session.streams.retain(|_, s| !s.queue.is_closed());
+        let Ok(permit) = session.stream_permits.clone().try_acquire_owned() else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Too many active SSE streams for session",
             )
                 .into_response();
-        }
+        };
         let stream_id = Uuid::new_v4().to_string();
-        let (tx, rx) = mpsc::channel::<String>(state.limits.sse_channel_capacity);
-        let (disconnect_tx, disconnect_rx) = oneshot::channel::<()>();
+        let queue = SseQueueHandle::new(state.limits.sse_channel_capacity);
         session.last_active = now;
         session.streams.insert(
             stream_id.clone(),
             StreamEntry {
-                sender: tx,
-                _disconnect_tx: disconnect_tx,
+                queue: queue.clone(),
                 last_active: now,
             },
         );
         (
-            rx,
-            disconnect_rx,
+            queue,
+            permit,
             Some(StreamCleanup::SessionStream {
                 session_id: sid,
                 stream_id,
@@ -654,30 +919,28 @@ async fn handle_streamable_get(
     } else {
         let mut unscoped = lock_or_recover(&state.unscoped_streams);
         unscoped.retain(|_, s| {
-            !s.sender.is_closed()
+            !s.queue.is_closed()
                 && now.duration_since(s.last_active) < state.limits.session_idle_timeout
         });
-        if unscoped.len() >= state.limits.max_unscoped_streams {
+        let Ok(permit) = state.unscoped_stream_permits.clone().try_acquire_owned() else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Too many active SSE streams",
             )
                 .into_response();
-        }
+        };
         let stream_id = Uuid::new_v4().to_string();
-        let (tx, rx) = mpsc::channel::<String>(state.limits.sse_channel_capacity);
-        let (disconnect_tx, disconnect_rx) = oneshot::channel::<()>();
+        let queue = SseQueueHandle::new(state.limits.sse_channel_capacity);
         unscoped.insert(
             stream_id.clone(),
             StreamEntry {
-                sender: tx,
-                _disconnect_tx: disconnect_tx,
+                queue: queue.clone(),
                 last_active: now,
             },
         );
         (
-            rx,
-            disconnect_rx,
+            queue,
+            permit,
             Some(StreamCleanup::FlatStream {
                 key: stream_id,
                 streams: state.unscoped_streams.clone(),
@@ -685,11 +948,7 @@ async fn handle_streamable_get(
         )
     };
 
-    let stream = SseChannelStream {
-        rx,
-        disconnect_rx: Some(disconnect_rx),
-        cleanup,
-    };
+    let stream = SseChannelStream::new(queue, permit, cleanup);
     sse_stream_response(stream)
 }
 
@@ -732,47 +991,41 @@ async fn handle_legacy_sse_alias(State(state): State<TransportState>) -> Respons
 
 fn start_legacy_sse(state: TransportState, post_base: &str) -> Response {
     let now = Instant::now();
-    let (session_id, rx, disconnect_rx) = {
+    let (session_id, queue, permit) = {
         let mut sessions = lock_or_recover(&state.sse_sessions);
         sessions.retain(|_, s| {
-            !s.sender.is_closed()
+            !s.queue.is_closed()
                 && now.duration_since(s.last_active) < state.limits.session_idle_timeout
         });
-        if sessions.len() >= state.limits.max_sse_sessions {
+        let Ok(permit) = state.sse_session_permits.clone().try_acquire_owned() else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Too many active SSE sessions",
             )
                 .into_response();
-        }
+        };
         let session_id = Uuid::new_v4().to_string();
-        let (tx, rx) = mpsc::channel::<String>(state.limits.sse_channel_capacity);
-        let (disconnect_tx, disconnect_rx) = oneshot::channel::<()>();
+        let queue = SseQueueHandle::new(state.limits.sse_channel_capacity);
         let endpoint_event =
             format!("event: endpoint\ndata: {post_base}?sessionId={session_id}\n\n");
-        if tx.try_send(endpoint_event).is_err() {
+        if queue.try_send(endpoint_event).is_err() {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         sessions.insert(
             session_id.clone(),
             StreamEntry {
-                sender: tx,
-                _disconnect_tx: disconnect_tx,
+                queue: queue.clone(),
                 last_active: now,
             },
         );
-        (session_id, rx, disconnect_rx)
+        (session_id, queue, permit)
     };
 
     let cleanup = Some(StreamCleanup::FlatStream {
         key: session_id,
         streams: state.sse_sessions.clone(),
     });
-    let stream = SseChannelStream {
-        rx,
-        disconnect_rx: Some(disconnect_rx),
-        cleanup,
-    };
+    let stream = SseChannelStream::new(queue, permit, cleanup);
     sse_stream_response(stream)
 }
 
@@ -787,17 +1040,17 @@ async fn handle_legacy_post(
     };
 
     let now = Instant::now();
-    let sender = {
+    let queue = {
         let mut sessions = lock_or_recover(&state.sse_sessions);
         sessions.retain(|_, s| {
-            !s.sender.is_closed()
+            !s.queue.is_closed()
                 && now.duration_since(s.last_active) < state.limits.session_idle_timeout
         });
         let Some(entry) = sessions.get_mut(&session_id) else {
             return (StatusCode::NOT_FOUND, "Session not found").into_response();
         };
         entry.last_active = now;
-        entry.sender.clone()
+        entry.queue.clone()
     };
 
     let req: JsonRpcRequest = match serde_json::from_str(&body) {
@@ -808,7 +1061,7 @@ async fn handle_legacy_post(
                 let _ = try_send_sse_event(
                     &state.sse_sessions,
                     &session_id,
-                    &sender,
+                    &queue,
                     format!("event: message\ndata: {json}\n\n"),
                 );
             }
@@ -816,44 +1069,62 @@ async fn handle_legacy_post(
         }
     };
 
-    if let Some(resp) = state.dispatcher.handle(req).await
-        && let Ok(json) = serde_json::to_string(&resp)
-    {
-        match try_send_sse_event(
-            &state.sse_sessions,
-            &session_id,
-            &sender,
-            format!("event: message\ndata: {json}\n\n"),
-        ) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
+    // Reserve a queue slot BEFORE dispatching any request that expects a JSON-RPC response so a
+    // full or closed stream never executes side-effecting tools before failing with 503/404.
+    let permit = if req.id.is_some() {
+        match queue.try_reserve() {
+            Ok(permit) => Some(permit),
+            Err(QueueError::Full) => {
+                evict_sse_session(&state.sse_sessions, &session_id, &queue);
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "SSE stream buffer full; session closed",
                 )
                     .into_response();
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(QueueError::Closed) => {
+                evict_sse_session(&state.sse_sessions, &session_id, &queue);
                 return (StatusCode::NOT_FOUND, "Session not found").into_response();
             }
         }
+    } else if queue.is_closed() {
+        evict_sse_session(&state.sse_sessions, &session_id, &queue);
+        return (StatusCode::NOT_FOUND, "Session not found").into_response();
+    } else {
+        None
+    };
+
+    if let Some(resp) = state.dispatcher.handle(req).await
+        && let Ok(json) = serde_json::to_string(&resp)
+        && let Some(permit) = permit
+        && !permit.send(format!("event: message\ndata: {json}\n\n"))
+    {
+        evict_sse_session(&state.sse_sessions, &session_id, &queue);
+        return (StatusCode::NOT_FOUND, "Session not found").into_response();
     }
 
     (StatusCode::ACCEPTED, "Accepted").into_response()
 }
 
+fn evict_sse_session(
+    sse_sessions: &Mutex<HashMap<String, StreamEntry>>,
+    session_id: &str,
+    queue: &SseQueueHandle,
+) {
+    queue.close_and_clear();
+    lock_or_recover(sse_sessions).remove(session_id);
+}
+
 fn try_send_sse_event(
     sse_sessions: &Mutex<HashMap<String, StreamEntry>>,
     session_id: &str,
-    sender: &mpsc::Sender<String>,
+    queue: &SseQueueHandle,
     event: String,
-) -> Result<(), mpsc::error::TrySendError<String>> {
-    match sender.try_send(event) {
+) -> Result<(), QueueError> {
+    match queue.try_send(event) {
         Ok(()) => Ok(()),
         Err(err) => {
-            // Slow consumer or disconnected stream: drop the session entry so its disconnect
-            // signal fires and closes the SSE stream immediately.
-            lock_or_recover(sse_sessions).remove(session_id);
+            evict_sse_session(sse_sessions, session_id, queue);
             Err(err)
         }
     }
@@ -914,31 +1185,74 @@ impl Drop for StreamCleanup {
 }
 
 struct SseChannelStream {
-    rx: mpsc::Receiver<String>,
-    disconnect_rx: Option<oneshot::Receiver<()>>,
+    queue: SseQueueHandle,
+    notified: Option<Pin<Box<OwnedNotified>>>,
     #[allow(dead_code)]
     cleanup: Option<StreamCleanup>,
+    /// Keeps the stream's capacity slot reserved until cleanup finishes and the body drops.
+    _permit: OwnedSemaphorePermit,
+}
+
+impl SseChannelStream {
+    fn new(
+        queue: SseQueueHandle,
+        permit: OwnedSemaphorePermit,
+        cleanup: Option<StreamCleanup>,
+    ) -> Self {
+        Self {
+            queue,
+            notified: None,
+            cleanup,
+            _permit: permit,
+        }
+    }
+}
+
+impl Drop for SseChannelStream {
+    fn drop(&mut self) {
+        self.queue.close_and_clear();
+    }
 }
 
 impl Stream for SseChannelStream {
     type Item = Result<axum::body::Bytes, Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Some(disconnect_rx) = self.disconnect_rx.as_mut() else {
-            return Poll::Ready(None);
-        };
-        if Pin::new(disconnect_rx).poll(cx).is_ready() {
-            self.disconnect_rx = None;
-            self.rx.close();
-            return Poll::Ready(None);
-        }
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(event)) => Poll::Ready(Some(Ok(axum::body::Bytes::from(event)))),
-            Poll::Ready(None) => {
-                self.disconnect_rx = None;
-                Poll::Ready(None)
+        loop {
+            match self.queue.try_pop() {
+                Poll::Ready(Some(event)) => {
+                    self.notified = None;
+                    return Poll::Ready(Some(Ok(axum::body::Bytes::from(event))));
+                }
+                Poll::Ready(None) => {
+                    self.notified = None;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {}
             }
-            Poll::Pending => Poll::Pending,
+
+            if self.notified.is_none() {
+                self.notified = Some(Box::pin(self.queue.notify.clone().notified_owned()));
+            }
+            let notified = self.notified.as_mut().expect("notified future initialized");
+            match notified.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    self.notified = None;
+                }
+                Poll::Pending => {
+                    return match self.queue.try_pop() {
+                        Poll::Ready(Some(event)) => {
+                            self.notified = None;
+                            Poll::Ready(Some(Ok(axum::body::Bytes::from(event))))
+                        }
+                        Poll::Ready(None) => {
+                            self.notified = None;
+                            Poll::Ready(None)
+                        }
+                        Poll::Pending => Poll::Pending,
+                    };
+                }
+            }
         }
     }
 }
@@ -959,7 +1273,7 @@ mod tests {
     use crate::resources::McpResourceProvider;
     use crate::tools::McpToolProvider;
 
-    fn test_dispatcher() -> (tempfile::TempDir, Arc<McpDispatcher>) {
+    fn test_dispatcher() -> (tempfile::TempDir, Arc<SqlPasteDao>, Arc<McpDispatcher>) {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().to_path_buf();
         let db = Arc::new(Database::open(&data_dir.join(DB_NAME)).unwrap());
@@ -994,8 +1308,12 @@ mod tests {
             formatter.clone(),
             None,
         ));
-        let resources = Arc::new(McpResourceProvider::new(paste_dao, formatter));
-        (dir, Arc::new(McpDispatcher::new(tools, resources)))
+        let resources = Arc::new(McpResourceProvider::new(paste_dao.clone(), formatter));
+        (
+            dir,
+            paste_dao,
+            Arc::new(McpDispatcher::new(tools, resources)),
+        )
     }
 
     #[test]
@@ -1150,13 +1468,11 @@ mod tests {
     fn stream_cleanup_drop_recovers_from_poisoned_mutex_without_aborting() {
         let streams: Arc<Mutex<HashMap<String, StreamEntry>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (tx, _rx) = mpsc::channel(1);
-        let (disconnect_tx, _disconnect_rx) = oneshot::channel();
+        let queue = SseQueueHandle::new(1);
         streams.lock().unwrap().insert(
             "s1".into(),
             StreamEntry {
-                sender: tx,
-                _disconnect_tx: disconnect_tx,
+                queue,
                 last_active: Instant::now(),
             },
         );
@@ -1190,9 +1506,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slow_legacy_sse_consumer_disconnects_immediately_when_bounded_channel_fills() {
-        let (_dir, dispatcher) = test_dispatcher();
+    async fn slow_legacy_sse_consumer_clears_queue_holds_permit_and_blocks_mutating_overflow() {
+        let (_dir, paste_dao, dispatcher) = test_dispatcher();
         let limits = TransportLimits {
+            max_sse_sessions: 1,
             sse_channel_capacity: 2,
             ..TransportLimits::default()
         };
@@ -1213,7 +1530,15 @@ mod tests {
             .expect("sessionId in endpoint frame")
             .to_owned();
 
-        // Stop polling `data_stream` (stalled slow consumer). First 2 POSTs fill the channel (cap=2).
+        // Grab a handle to the live queue so we can verify buffered messages are cleared immediately
+        // on eviction even BEFORE the stalled consumer polls `data_stream`.
+        let queue_handle = lock_or_recover(&state.sse_sessions)
+            .get(&session_id)
+            .expect("active sse session")
+            .queue
+            .clone();
+
+        // Stop polling `data_stream` (stalled slow consumer). First 2 POSTs fill the queue (cap=2).
         let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
         for _ in 0..2 {
             let resp = handle_legacy_post(
@@ -1227,20 +1552,41 @@ mod tests {
             .await;
             assert_eq!(resp.status(), StatusCode::ACCEPTED);
         }
+        assert_eq!(lock_or_recover(&queue_handle.inner).messages.len(), 2);
         assert_eq!(lock_or_recover(&state.sse_sessions).len(), 1);
 
-        // Third POST hits TrySendError::Full -> returns 503 and evicts the slow consumer.
+        // Third POST invokes a mutating tool (`add_to_clipboard`) while the queue is FULL:
+        // pre-dispatch `try_reserve()` must reject with 503 BEFORE executing the tool!
+        let add_body = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {"name": "add_to_clipboard", "arguments": {"content": "must not be written"}}
+        })
+        .to_string();
         let overflow = handle_legacy_post(
             RequireJsonContentType,
             State(state.clone()),
             Query(SessionQuery {
                 session_id: Some(session_id.clone()),
             }),
-            ping_body.to_owned(),
+            add_body,
         )
         .await;
         assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(lock_or_recover(&state.sse_sessions).is_empty());
+
+        // Storage was NOT mutated by the rejected overflow request.
+        assert!(paste_dao.get_latest_loaded_paste_data().unwrap().is_none());
+
+        // Queued payloads were cleared immediately upon eviction (before any `poll_next`).
+        assert!(queue_handle.is_closed());
+        assert!(lock_or_recover(&queue_handle.inner).messages.is_empty());
+
+        // Because `data_stream` has not been dropped yet, its capacity permit is STILL held,
+        // preventing stalled zombie streams from bypassing `max_sse_sessions = 1`.
+        let blocked_new = start_legacy_sse(state.clone(), "/");
+        assert_eq!(blocked_new.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // Subsequent POST for the evicted session gets 404.
         let after_evict = handle_legacy_post(
@@ -1265,5 +1611,43 @@ mod tests {
                 .await
                 .is_none()
         );
+
+        // Dropping `data_stream` releases the capacity permit so new SSE sessions succeed.
+        drop(data_stream);
+        let reopened = start_legacy_sse(state.clone(), "/");
+        assert_eq!(reopened.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn write_timeout_stream_fails_with_timed_out_when_peer_stops_reading() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let (server_tcp, _) = listener.accept().await.unwrap();
+            WriteTimeoutStream::new(server_tcp, Duration::from_millis(50))
+        });
+
+        // Connect and intentionally hold the peer socket open without ever reading.
+        let _silent_peer = TcpStream::connect(addr).await.unwrap();
+        let mut server_stream = accept_task.await.unwrap();
+
+        let chunk = vec![b'x'; 64 * 1024];
+        let err = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let res = poll_fn(|cx| Pin::new(&mut server_stream).poll_write(cx, &chunk)).await;
+                match res {
+                    Ok(0) => break io::Error::from(io::ErrorKind::WriteZero),
+                    Ok(_) => continue,
+                    Err(err) => break err,
+                }
+            }
+        })
+        .await
+        .expect("WriteTimeoutStream did not time out on stalled peer");
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

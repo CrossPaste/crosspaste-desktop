@@ -26,7 +26,9 @@ use self::formatter::McpPasteItemFormatter;
 use self::protocol::McpDispatcher;
 use self::resources::McpResourceProvider;
 use self::tools::McpToolProvider;
-use self::transport::{TransportState, mcp_router};
+use self::transport::{
+    DEFAULT_TCP_WRITE_TIMEOUT, TransportState, WriteTimeoutListener, mcp_router,
+};
 
 /// Default MCP server port (Kotlin `DesktopMcpServer.DEFAULT_PORT`).
 pub const DEFAULT_PORT: u16 = 13130;
@@ -166,6 +168,7 @@ impl DesktopMcpServer {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = TcpListener::bind(addr).await?;
         let bound_port = listener.local_addr()?.port();
+        let listener = WriteTimeoutListener::new(listener, DEFAULT_TCP_WRITE_TIMEOUT);
         let (shutdown_http, shutdown_http_rx) = oneshot::channel::<()>();
         let transport_state = TransportState::new(self.dispatcher.clone(), bound_port);
         let router = mcp_router(transport_state.clone());
@@ -1819,14 +1822,15 @@ mod tests {
 
         fx.server.stop().await;
 
-        // Cumulative batch response byte limit rejects oversized batch and short-circuits remaining calls.
+        // Cumulative batch response byte limit rejects oversized batch, reports bounded partial
+        // execution metadata, and short-circuits remaining calls.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let capped_port = listener.local_addr().unwrap().port();
         let state = TransportState::with_limits(
             fx.server.dispatcher.clone(),
             capped_port,
             transport::TransportLimits {
-                max_batch_response_bytes: 120,
+                max_batch_response_bytes: 220,
                 ..transport::TransportLimits::default()
             },
         );
@@ -1836,13 +1840,16 @@ mod tests {
         });
 
         let capped_url = format!("http://127.0.0.1:{capped_port}/mcp");
+        // Item 0 (add_to_clipboard) executes and fits within 220 bytes; item 1 (get_paste_item)
+        // overflows 220 bytes; item 2 (add_to_clipboard) must NOT execute.
         let capped_resp = mcp_post(
             &client,
             &capped_url,
             None,
             json!([
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
-                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "add_to_clipboard", "arguments": {"content": "should not execute"}}}
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "add_to_clipboard", "arguments": {"content": "executed before overflow"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_paste_item", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add_to_clipboard", "arguments": {"content": "must not execute"}}}
             ]),
         )
         .await;
@@ -1850,14 +1857,44 @@ mod tests {
         assert!(capped_resp.headers().get("Mcp-Session-Id").is_none());
         let capped_json: Value = capped_resp.json().await.unwrap();
         assert_eq!(capped_json["error"]["code"], protocol::ERR_INVALID_REQUEST);
-
-        // Trailing add_to_clipboard in the aborted batch must NOT have executed.
         assert!(
-            fx.paste_dao
-                .get_latest_loaded_paste_data()
+            capped_json["error"]["message"]
+                .as_str()
                 .unwrap()
-                .is_none()
+                .contains("after dispatching 2 of 3 request(s)"),
+            "{capped_json}"
         );
+        assert_eq!(capped_json["error"]["data"]["partialExecution"], true);
+        assert_eq!(capped_json["error"]["data"]["maxResponseBytes"], 220);
+        assert_eq!(capped_json["error"]["data"]["batchSize"], 3);
+        assert_eq!(capped_json["error"]["data"]["dispatchedCount"], 2);
+        assert_eq!(capped_json["error"]["data"]["completedResponses"], 1);
+        assert_eq!(capped_json["error"]["data"]["failedIndex"], 1);
+
+        // Item 0 executed, while trailing item 2 in the aborted batch must NOT have executed.
+        let all_items = fx
+            .paste_dao
+            .search_paste_data(&crosspaste_storage::paste::PasteSearch::new(Vec::new(), 10))
+            .unwrap();
+        assert_eq!(all_items.len(), 1);
+        match all_items[0].paste_appear_item.as_ref().unwrap() {
+            PasteItem::Text(t) => assert_eq!(t.text, "executed before overflow"),
+            other => panic!("expected first text item, got {other:?}"),
+        }
+
+        // Verify an aborted batch containing `initialize` cleans up its unacknowledged session.
+        let init_overflow = mcp_post(
+            &client,
+            &capped_url,
+            None,
+            json!([
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_paste_item", "arguments": {}}}
+            ]),
+        )
+        .await;
+        assert_eq!(init_overflow.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(init_overflow.headers().get("Mcp-Session-Id").is_none());
 
         state.close_all_streams();
         task.abort();
