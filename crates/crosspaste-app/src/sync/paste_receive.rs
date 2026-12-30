@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::paste::native_formats::{
     MAX_NATIVE_FORMATS_TOTAL_BYTES, sanitize_native_formats_in_paste,
+    sanitize_native_formats_in_paste_with_non_file_limit,
 };
 use crosspaste_core::paste::{PasteData, PasteItem};
 use crosspaste_storage::paste::{LivePasteReceipt, SqlPasteDao};
@@ -47,6 +48,16 @@ fn is_file_item(item: &PasteItem) -> bool {
 }
 
 pub fn bind_peer(paste: &mut PasteData, peer: &str) {
+    bind_peer_identity(paste, peer);
+    sanitize_native_formats_in_paste(paste, MAX_NATIVE_FORMATS_TOTAL_BYTES);
+}
+
+pub fn bind_peer_with_limit(paste: &mut PasteData, peer: &str, max_non_file_bytes: i64) {
+    bind_peer_identity(paste, peer);
+    sanitize_native_formats_in_paste_with_non_file_limit(paste, max_non_file_bytes);
+}
+
+pub fn bind_peer_identity(paste: &mut PasteData, peer: &str) {
     if paste.app_instance_id != peer {
         tracing::warn!(
             peer,
@@ -55,10 +66,18 @@ pub fn bind_peer(paste: &mut PasteData, peer: &str) {
     }
     peer.clone_into(&mut paste.app_instance_id);
     paste.remote = true;
-    sanitize_native_formats_in_paste(paste, MAX_NATIVE_FORMATS_TOTAL_BYTES);
 }
 
 pub async fn store_live(
+    dao: Arc<SqlPasteDao>,
+    mut paste: PasteData,
+    max_non_file_bytes: i64,
+) -> Result<Option<i64>, Code> {
+    sanitize_native_formats_in_paste_with_non_file_limit(&mut paste, max_non_file_bytes);
+    store_live_sanitized(dao, paste, max_non_file_bytes).await
+}
+
+pub(crate) async fn store_live_sanitized(
     dao: Arc<SqlPasteDao>,
     paste: PasteData,
     max_non_file_bytes: i64,
@@ -95,5 +114,60 @@ async fn store_live_with_policy(
             tracing::warn!(peer, %error, "Live paste worker failed");
             Err(Code::SYNC_PASTE_ERROR)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crosspaste_core::paste::native_formats::{
+        NativeFormatEntry, decode_native_formats, encode_native_formats, format_ids,
+    };
+    use crosspaste_core::paste::{PasteCollection, PasteType, create};
+
+    use super::*;
+
+    #[test]
+    fn bind_peer_with_limit_strips_companions_and_clamps_non_file_native_budget() {
+        let encoded = encode_native_formats(
+            &[
+                NativeFormatEntry {
+                    id: format_ids::OFFICE_GVML.to_owned(),
+                    data: vec![7u8; 32],
+                },
+                NativeFormatEntry {
+                    id: format_ids::OFFICE_ART_TEXT.to_owned(),
+                    data: vec![8u8; 64],
+                },
+            ],
+            MAX_NATIVE_FORMATS_TOTAL_BYTES,
+        )
+        .unwrap();
+
+        let mut primary = PasteItem::Html(create::html(vec![], "a".repeat(40), None));
+        primary.set_native_formats(encoded.clone());
+        let mut companion = PasteItem::Text(create::text(vec![], "companion".into(), None));
+        companion.set_native_formats(encoded);
+
+        let mut paste = PasteData {
+            id: 1,
+            paste_type: PasteType::HTML.code,
+            paste_appear_item: Some(primary),
+            paste_collection: PasteCollection {
+                paste_items: vec![companion],
+            },
+            ..PasteData::default()
+        };
+
+        bind_peer_with_limit(&mut paste, "peer-a", 100);
+        assert_eq!(paste.app_instance_id, "peer-a");
+        assert!(paste.remote);
+        assert_eq!(
+            decode_native_formats(paste.paste_appear_item.as_ref().unwrap().extra_info()),
+            vec![NativeFormatEntry {
+                id: format_ids::OFFICE_GVML.to_owned(),
+                data: vec![7u8; 32],
+            }]
+        );
+        assert!(paste.paste_collection.paste_items[0].extra_info().is_none());
     }
 }

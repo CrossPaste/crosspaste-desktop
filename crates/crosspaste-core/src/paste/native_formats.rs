@@ -253,15 +253,100 @@ pub fn strip_native_formats(extra_info: Option<&ExtraInfo>) -> Option<ExtraInfo>
     (!map.is_empty()).then_some(map)
 }
 
-/// Sanitizes `extraInfo["nativeFormats"]` across every item of an incoming `PasteData` so
-/// oversized, malformed, or non-allowlisted payloads from remote peers are never persisted.
+/// Removes `extraInfo["nativeFormats"]` from `item`, clearing `extraInfo` if it becomes empty.
+pub fn strip_native_formats_in_item(item: &mut PasteItem) {
+    if let Some(extra) = item.extra_info_mut() {
+        extra.remove(properties::NATIVE_FORMATS);
+    }
+    item.clear_empty_extra_info();
+}
+
+fn non_file_item_content_bytes(item: &PasteItem) -> i64 {
+    let declared = item.size().max(0);
+    let actual = match item {
+        PasteItem::Html(i) => i.html.len(),
+        PasteItem::Rtf(i) => i.rtf.len(),
+        PasteItem::Text(i) => i.text.len(),
+        PasteItem::Url(i) => i.url.len().saturating_add(i.title().map_or(0, |t| t.len())),
+        PasteItem::Color(_) => 8,
+        PasteItem::Files(_) | PasteItem::Images(_) => 0,
+    };
+    declared.max(i64::try_from(actual).unwrap_or(i64::MAX))
+}
+
+/// Computes the maximum raw `nativeFormats` byte budget allowed for a primary `PasteItem`.
+///
+/// - `Images` keeps the full [`MAX_NATIVE_FORMATS_TOTAL_BYTES`] cap (not subject to
+///   `max_non_file_paste_size`).
+/// - `Files` never carries Office/WPS/iWork native formats (`0`).
+/// - Non-file primary items (`Text`, `Html`, `Rtf`, `Url`, `Color`) clamp the budget to the
+///   remaining space under `max_non_file_bytes` when configured, never exceeding
+///   [`MAX_NATIVE_FORMATS_TOTAL_BYTES`].
+pub fn native_formats_budget_for_item(item: &PasteItem, max_non_file_bytes: Option<i64>) -> usize {
+    match item {
+        PasteItem::Images(_) => MAX_NATIVE_FORMATS_TOTAL_BYTES,
+        PasteItem::Files(_) => 0,
+        PasteItem::Text(_)
+        | PasteItem::Html(_)
+        | PasteItem::Rtf(_)
+        | PasteItem::Url(_)
+        | PasteItem::Color(_) => match max_non_file_bytes {
+            Some(limit) => {
+                let remaining = limit
+                    .saturating_sub(non_file_item_content_bytes(item))
+                    .max(0);
+                MAX_NATIVE_FORMATS_TOTAL_BYTES.min(usize::try_from(remaining).unwrap_or(usize::MAX))
+            }
+            None => MAX_NATIVE_FORMATS_TOTAL_BYTES,
+        },
+    }
+}
+
+/// Sanitizes `extraInfo["nativeFormats"]` on the primary item (`paste_appear_item`, or
+/// `paste_collection.paste_items[0]` when absent) and strips `nativeFormats` from every companion
+/// item so a single `PasteData` can never persist more than one bounded native-format payload.
 pub fn sanitize_native_formats_in_paste(paste: &mut PasteData, max_total_bytes: usize) {
-    for item in paste
+    let mut items = paste
         .paste_appear_item
         .iter_mut()
-        .chain(&mut paste.paste_collection.paste_items)
-    {
-        sanitize_native_formats_in_item(item, max_total_bytes);
+        .chain(&mut paste.paste_collection.paste_items);
+    if let Some(primary) = items.next() {
+        if max_total_bytes == 0 || matches!(primary, PasteItem::Files(_)) {
+            strip_native_formats_in_item(primary);
+        } else {
+            sanitize_native_formats_in_item(primary, max_total_bytes);
+        }
+    }
+    for companion in items {
+        strip_native_formats_in_item(companion);
+    }
+}
+
+/// Sanitizes `extraInfo["nativeFormats"]` on a `PasteData` using the item-aware budget:
+/// - Only the primary item (`paste_appear_item`, or `paste_collection.paste_items[0]` when
+///   absent) may keep `nativeFormats`; every companion item has `nativeFormats` stripped.
+/// - Non-file primary items clamp their budget to
+///   `MAX_NATIVE_FORMATS_TOTAL_BYTES.min(remaining_non_file_budget)`.
+/// - `Images` primary items retain up to [`MAX_NATIVE_FORMATS_TOTAL_BYTES`].
+/// - `Files` primary items have `nativeFormats` stripped.
+pub fn sanitize_native_formats_in_paste_with_non_file_limit(
+    paste: &mut PasteData,
+    max_non_file_bytes: i64,
+) {
+    let mut items = paste
+        .paste_appear_item
+        .iter_mut()
+        .chain(&mut paste.paste_collection.paste_items);
+    if let Some(primary) = items.next() {
+        let budget = native_formats_budget_for_item(primary, Some(max_non_file_bytes));
+        if budget == 0 {
+            strip_native_formats_in_item(primary);
+        } else {
+            sanitize_native_formats_in_item(primary, budget);
+        }
+    }
+    for companion in items {
+        strip_native_formats_in_item(companion);
     }
 }
 
@@ -390,6 +475,212 @@ mod tests {
         assert_eq!(
             decoded,
             vec![entry(format_ids::OFFICE_PPT_SLIDES, b"PK\x03\x04ok")]
+        );
+    }
+
+    #[test]
+    fn sanitize_strips_companion_native_formats_and_handles_missing_appear_item() {
+        let make_extra = |payload: &[u8], keep_name: bool| {
+            let mut extra = ExtraInfo::new();
+            extra.insert(
+                properties::NATIVE_FORMATS.to_owned(),
+                json!([{"id": format_ids::OFFICE_GVML, "data": STANDARD.encode(payload)}]),
+            );
+            if keep_name {
+                extra.insert(properties::NAME.to_owned(), json!("note"));
+            }
+            extra
+        };
+
+        // 1. Primary (`paste_appear_item`) keeps nativeFormats; every companion has it stripped.
+        let primary = PasteItem::Html(create::html(
+            vec![],
+            "<p>ok</p>".into(),
+            Some(make_extra(b"primary", false)),
+        ));
+        let companion_only_native = PasteItem::Text(create::text(
+            vec![],
+            "ok".into(),
+            Some(make_extra(b"companion-1", false)),
+        ));
+        let companion_with_name = PasteItem::Rtf(create::rtf(
+            vec![],
+            "{\\rtf1 ok}".into(),
+            Some(make_extra(b"companion-2", true)),
+        ));
+        let mut paste = PasteData {
+            paste_appear_item: Some(primary),
+            paste_collection: PasteCollection {
+                paste_items: vec![companion_only_native, companion_with_name],
+            },
+            ..PasteData::default()
+        };
+        sanitize_native_formats_in_paste(&mut paste, MAX_NATIVE_FORMATS_TOTAL_BYTES);
+        assert_eq!(
+            decode_native_formats(paste.paste_appear_item.as_ref().unwrap().extra_info()),
+            vec![entry(format_ids::OFFICE_GVML, b"primary")]
+        );
+        assert!(paste.paste_collection.paste_items[0].extra_info().is_none());
+        assert_eq!(
+            paste.paste_collection.paste_items[1]
+                .user_edit_name()
+                .as_deref(),
+            Some("note")
+        );
+        assert!(
+            decode_native_formats(paste.paste_collection.paste_items[1].extra_info()).is_empty()
+        );
+
+        // 2. When `paste_appear_item` is absent, `paste_collection.paste_items[0]` is primary.
+        let mut fallback_paste = PasteData {
+            paste_appear_item: None,
+            paste_collection: PasteCollection {
+                paste_items: vec![
+                    PasteItem::Text(create::text(
+                        vec![],
+                        "first".into(),
+                        Some(make_extra(b"first", false)),
+                    )),
+                    PasteItem::Text(create::text(
+                        vec![],
+                        "second".into(),
+                        Some(make_extra(b"second", false)),
+                    )),
+                ],
+            },
+            ..PasteData::default()
+        };
+        sanitize_native_formats_in_paste(&mut fallback_paste, MAX_NATIVE_FORMATS_TOTAL_BYTES);
+        assert_eq!(
+            decode_native_formats(fallback_paste.paste_collection.paste_items[0].extra_info()),
+            vec![entry(format_ids::OFFICE_GVML, b"first")]
+        );
+        assert!(
+            fallback_paste.paste_collection.paste_items[1]
+                .extra_info()
+                .is_none()
+        );
+
+        // 3. `Files` primary never keeps nativeFormats.
+        let mut files_paste = PasteData {
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                vec![],
+                None,
+                vec!["a.txt".into()],
+                indexmap::IndexMap::new(),
+                Some(make_extra(b"should-strip", false)),
+            ))),
+            ..PasteData::default()
+        };
+        sanitize_native_formats_in_paste(&mut files_paste, MAX_NATIVE_FORMATS_TOTAL_BYTES);
+        assert!(
+            files_paste
+                .paste_appear_item
+                .as_ref()
+                .unwrap()
+                .extra_info()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn non_file_limit_clamps_non_file_primary_but_preserves_images_cap() {
+        let mut extra = ExtraInfo::new();
+        extra.insert(
+            properties::NATIVE_FORMATS.to_owned(),
+            json!([
+                {"id": format_ids::OFFICE_GVML, "data": STANDARD.encode(vec![1u8; 40])},
+                {"id": format_ids::OFFICE_ART_TEXT, "data": STANDARD.encode(vec![2u8; 40])},
+            ]),
+        );
+
+        // HTML (40 bytes) under 100-byte non-file cap leaves 60 bytes -> first 40B flavor fits,
+        // second 40B flavor is dropped.
+        let mut html_paste = PasteData {
+            paste_appear_item: Some(PasteItem::Html(create::html(
+                vec![],
+                "x".repeat(40),
+                Some(extra.clone()),
+            ))),
+            paste_collection: PasteCollection {
+                paste_items: vec![PasteItem::Text(create::text(
+                    vec![],
+                    "companion".into(),
+                    Some(extra.clone()),
+                ))],
+            },
+            ..PasteData::default()
+        };
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut html_paste, 100);
+        assert_eq!(
+            decode_native_formats(html_paste.paste_appear_item.as_ref().unwrap().extra_info()),
+            vec![entry(format_ids::OFFICE_GVML, &[1u8; 40])]
+        );
+        assert!(
+            html_paste.paste_collection.paste_items[0]
+                .extra_info()
+                .is_none()
+        );
+
+        // An underreported declared `size` cannot override the actual payload length check.
+        let mut underreported_item = create::html(vec![], "y".repeat(90), Some(extra.clone()));
+        underreported_item.size = 1;
+        let mut underreported = PasteData {
+            paste_appear_item: Some(PasteItem::Html(underreported_item)),
+            ..PasteData::default()
+        };
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut underreported, 100);
+        assert!(
+            underreported
+                .paste_appear_item
+                .as_ref()
+                .unwrap()
+                .extra_info()
+                .is_none()
+        );
+
+        // URL actual size includes `extraInfo["title"]` (matching `create::url`), even when
+        // declared `size` omits the title.
+        let mut url_extra = extra.clone();
+        url_extra.insert(properties::TITLE.to_owned(), json!("t".repeat(80)));
+        let mut url_item = create::url(vec![], "https://a.b", Some(url_extra));
+        url_item.size = url_item.url.len() as i64;
+        let mut url_paste = PasteData {
+            paste_appear_item: Some(PasteItem::Url(url_item)),
+            ..PasteData::default()
+        };
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut url_paste, 100);
+        assert!(
+            decode_native_formats(url_paste.paste_appear_item.as_ref().unwrap().extra_info())
+                .is_empty()
+        );
+        assert_eq!(
+            url_paste
+                .paste_appear_item
+                .as_ref()
+                .unwrap()
+                .extra_info()
+                .and_then(|m| m.get(properties::TITLE))
+                .and_then(Value::as_str),
+            Some("t".repeat(80).as_str())
+        );
+
+        // `Images` primary is exempt from `max_non_file_paste_size` and retains full 4 MiB cap.
+        let mut image_paste = PasteData {
+            paste_appear_item: Some(PasteItem::Images(create::files(
+                vec![],
+                None,
+                vec!["slide.png".into()],
+                indexmap::IndexMap::new(),
+                Some(extra),
+            ))),
+            ..PasteData::default()
+        };
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut image_paste, 16);
+        assert_eq!(
+            decode_native_formats(image_paste.paste_appear_item.as_ref().unwrap().extra_info())
+                .len(),
+            2
         );
     }
 }

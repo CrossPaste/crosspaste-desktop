@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crosspaste_core::paste::native_formats::{
-    MAX_NATIVE_FORMATS_TOTAL_BYTES, NativeFormatEntry, encode_native_formats,
+    NativeFormatEntry, encode_native_formats, native_formats_budget_for_item,
 };
 use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, reader};
@@ -172,18 +172,24 @@ impl PasteReleaseService {
         }
 
         let size = items.iter().map(PasteItem::size).sum();
+        let max_non_file_bytes = self
+            .plugins
+            .iter()
+            .filter_map(|plugin| plugin.non_file_limit_bytes())
+            .min();
         // The first item is the appear item, the rest the collection.
         let mut first = items.remove(0);
         let attachable_primary = matches!(
             &first,
             PasteItem::Html(_) | PasteItem::Rtf(_) | PasteItem::Text(_)
         ) || matches!(&first, PasteItem::Images(f) if f.base_path.is_none());
-        if !native_formats.is_empty()
-            && attachable_primary
-            && let Some(encoded) =
-                encode_native_formats(native_formats, MAX_NATIVE_FORMATS_TOTAL_BYTES)
-        {
-            first.set_native_formats(encoded);
+        if !native_formats.is_empty() && attachable_primary {
+            let budget = native_formats_budget_for_item(&first, max_non_file_bytes);
+            if budget > 0
+                && let Some(encoded) = encode_native_formats(native_formats, budget)
+            {
+                first.set_native_formats(encoded);
+            }
         }
         let collection = PasteCollection { paste_items: items };
         let hash = first.hash().to_owned();
@@ -621,6 +627,97 @@ mod tests {
         assert!(
             !copied.exists(),
             "the copy made after the delete must not be orphaned"
+        );
+    }
+
+    #[test]
+    fn local_release_clamps_non_file_native_formats_while_keeping_images_cap() {
+        use crosspaste_core::paste::native_formats::{decode_native_formats, format_ids};
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "test-instance".into(),
+            app_version: "1.0.0".into(),
+            app_revision: "abc".into(),
+            user_name: "testUser".into(),
+            pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        };
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
+        let release =
+            PasteReleaseService::new(dao.clone(), storage.clone(), process_plugins(100, storage));
+
+        let native = vec![
+            NativeFormatEntry {
+                id: format_ids::OFFICE_GVML.to_owned(),
+                data: vec![1u8; 30],
+            },
+            NativeFormatEntry {
+                id: format_ids::OFFICE_ART_TEXT.to_owned(),
+                data: vec![2u8; 50],
+            },
+        ];
+
+        // 1. 40-byte Text under 100-byte non-file cap leaves 60 bytes: 30B fits, 50B dropped.
+        let text_id = loading_row(&dao);
+        release
+            .release_local_paste_data_with_options(
+                text_id,
+                vec![text(&"a".repeat(40))],
+                None,
+                None,
+                &native,
+            )
+            .unwrap();
+        let text_row = dao.get_loaded_paste_data(text_id).unwrap().unwrap();
+        assert_eq!(
+            decode_native_formats(text_row.paste_appear_item.as_ref().unwrap().extra_info()),
+            vec![native[0].clone()]
+        );
+
+        // 2. 100-byte Text exhausts the cap: nativeFormats omitted, Text item still stored.
+        let full_text_id = loading_row(&dao);
+        release
+            .release_local_paste_data_with_options(
+                full_text_id,
+                vec![text(&"b".repeat(100))],
+                None,
+                None,
+                &native,
+            )
+            .unwrap();
+        let full_text_row = dao.get_loaded_paste_data(full_text_id).unwrap().unwrap();
+        assert!(
+            full_text_row
+                .paste_appear_item
+                .as_ref()
+                .unwrap()
+                .extra_info()
+                .is_none()
+        );
+
+        // 3. Managed Images primary is exempt from max_non_file_paste_size and keeps >100B native.
+        let big_native = vec![NativeFormatEntry {
+            id: format_ids::OFFICE_PPT_SLIDES.to_owned(),
+            data: vec![3u8; 256],
+        }];
+        let image_id = loading_row(&dao);
+        release
+            .release_local_paste_data_with_options(
+                image_id,
+                vec![managed_image()],
+                None,
+                None,
+                &big_native,
+            )
+            .unwrap();
+        let image_row = dao.get_loaded_paste_data(image_id).unwrap().unwrap();
+        assert_eq!(
+            decode_native_formats(image_row.paste_appear_item.as_ref().unwrap().extra_info()),
+            big_native
         );
     }
 }

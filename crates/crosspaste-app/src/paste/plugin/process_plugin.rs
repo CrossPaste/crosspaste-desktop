@@ -33,6 +33,11 @@ pub trait PasteProcessPlugin: Send + Sync {
         items: Vec<PasteItem>,
         source: Option<&str>,
     ) -> Vec<PasteItem>;
+
+    /// Live non-file paste size cap in bytes when this plugin enforces one.
+    fn non_file_limit_bytes(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// The plugins in Kotlin's order. Sort must stay last: the first item decides the row's type,
@@ -198,6 +203,10 @@ impl PasteProcessPlugin for DiscardOversizedNonFilePlugin {
             }
         }
         retained
+    }
+
+    fn non_file_limit_bytes(&self) -> Option<i64> {
+        Some(self.live_limit_bytes())
     }
 }
 

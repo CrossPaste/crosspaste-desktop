@@ -20,7 +20,7 @@ use tracing::warn;
 
 use crate::native_formats::{
     MAX_NATIVE_FORMATS_TOTAL_BYTES, NativeFlavorCollector, canonical_from_macos_flavor,
-    is_macos_wps_rtf_flavor,
+    is_iwork_canonical, is_macos_wps_rtf_flavor,
 };
 use crate::pasteboard::NativeClipboardFlavor;
 
@@ -179,13 +179,10 @@ pub(crate) fn read_native_flavors(
         let is_rtf = read_rtf_fallback
             && result.rtf_fallback.is_none()
             && is_macos_wps_rtf_flavor(&flavor_name);
-        if canonical.is_none() && !is_rtf {
-            continue;
-        }
-        if let Some(ref cid) = canonical
-            && !collector.can_accept_more(cid)
-            && !is_rtf
-        {
+        let wants_canonical = canonical.as_deref().is_some_and(|cid| {
+            collector.can_accept_more(cid) && (is_iwork_canonical(cid) || max_read_bytes > 0)
+        });
+        if !wants_canonical && !is_rtf {
             continue;
         }
 
@@ -204,6 +201,19 @@ pub(crate) fn read_native_flavors(
         }
         if (flags & K_PASTEBOARD_FLAVOR_SYSTEM_TRANSLATED) != 0 {
             continue;
+        }
+
+        let mut accept_canonical = wants_canonical;
+        if accept_canonical
+            && let Some(ref cid) = canonical
+            && is_iwork_canonical(cid)
+            && collector.is_at_count_limit()
+        {
+            collector.mark_overflow(cid);
+            accept_canonical = false;
+            if !is_rtf {
+                continue;
+            }
         }
 
         let mut data_ref: CFDataRef = ptr::null();
@@ -238,7 +248,7 @@ pub(crate) fn read_native_flavors(
                 }
             }
         }
-        if let Some(cid) = canonical {
+        if accept_canonical && let Some(cid) = canonical {
             let limit = MAX_NATIVE_FORMATS_TOTAL_BYTES
                 .min(collector.remaining_bytes())
                 .min(max_read_bytes);

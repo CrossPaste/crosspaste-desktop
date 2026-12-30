@@ -8,9 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
-use crosspaste_core::paste::native_formats::{
-    MAX_NATIVE_FORMATS_TOTAL_BYTES, sanitize_native_formats_in_paste,
-};
+use crosspaste_core::paste::native_formats::sanitize_native_formats_in_paste_with_non_file_limit;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
@@ -151,7 +149,7 @@ impl PastePullService {
 
     pub async fn receive_live_file_with_seen(
         &self,
-        paste: PasteData,
+        mut paste: PasteData,
         seen: BTreeSet<String>,
     ) -> Result<(), StandardErrorCode> {
         use StandardErrorCode as Code;
@@ -162,7 +160,9 @@ impl PastePullService {
             tracing::warn!(%peer, remote_id, "Live file pull requires a positive sender paste ID");
             return Err(Code::SYNC_PASTE_ERROR);
         }
-        if classify(&paste, self.live_max_non_file_paste_bytes()) == PasteDisposition::Discard {
+        let max_non_file_bytes = self.live_max_non_file_paste_bytes();
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut paste, max_non_file_bytes);
+        if classify(&paste, max_non_file_bytes) == PasteDisposition::Discard {
             // Invalid content is an intentional discard, as for other live pastes.
             return crate::sync::paste_receive::store_live_discard(self.paste_dao.clone(), paste)
                 .await;
@@ -481,7 +481,7 @@ fn receive_batch(
         paste.app_instance_id = peer.to_owned();
         paste.remote = true;
         paste.create_time = first_time + index as i64;
-        sanitize_native_formats_in_paste(&mut paste, MAX_NATIVE_FORMATS_TOTAL_BYTES);
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut paste, max_non_file_bytes);
         let disposition = classify(&paste, max_non_file_bytes);
         if disposition == PasteDisposition::NeedsDownload {
             // HTTP file pull serves only file and image pastes. Leave mixed records pending.
@@ -530,7 +530,7 @@ impl WsLiveFilePasteHandler for PastePullService {
         relay_seen: Vec<String>,
     ) -> WsReceiveFuture<'a> {
         Box::pin(async move {
-            crate::sync::paste_receive::bind_peer(&mut paste, &peer);
+            crate::sync::paste_receive::bind_peer_identity(&mut paste, &peer);
             self.receive_live_file_with_seen(paste, relay_seen.into_iter().collect())
                 .await
         })

@@ -16,7 +16,7 @@ use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{fail_response, fail_response_with, receive_json, success_response};
 use crate::routing::auth::{PairedChannelContext, PairedRoutingState, enforce_receive_channel};
 use crate::sync::paste_pull_service::PastePullService;
-use crate::sync::paste_receive::{bind_peer, non_file_limit_bytes, store_live};
+use crate::sync::paste_receive::{bind_peer_identity, non_file_limit_bytes, store_live};
 use crate::sync::paste_sync_service::{PasteSyncService, RELAY_SEEN_HEADER};
 use crate::sync::push_session_manager::PushSessionManager;
 use crate::sync::sync_manager::SyncManager;
@@ -161,7 +161,7 @@ async fn sync_paste(
     let Some(mut paste) = receive_json::<PasteData>(&headers, &body) else {
         return fail_response(StandardErrorCode::UNKNOWN_ERROR);
     };
-    bind_peer(&mut paste, &peer);
+    bind_peer_identity(&mut paste, &peer);
     let seen_header = headers
         .get(RELAY_SEEN_HEADER)
         .and_then(|value| value.to_str().ok());
