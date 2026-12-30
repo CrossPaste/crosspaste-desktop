@@ -267,7 +267,7 @@ fn non_file_item_content_bytes(item: &PasteItem) -> i64 {
         PasteItem::Html(i) => i.html.len(),
         PasteItem::Rtf(i) => i.rtf.len(),
         PasteItem::Text(i) => i.text.len(),
-        PasteItem::Url(i) => i.url.len(),
+        PasteItem::Url(i) => i.url.len().saturating_add(i.title().map_or(0, |t| t.len())),
         PasteItem::Color(_) => 8,
         PasteItem::Files(_) | PasteItem::Images(_) => 0,
     };
@@ -637,6 +637,32 @@ mod tests {
                 .unwrap()
                 .extra_info()
                 .is_none()
+        );
+
+        // URL actual size includes `extraInfo["title"]` (matching `create::url`), even when
+        // declared `size` omits the title.
+        let mut url_extra = extra.clone();
+        url_extra.insert(properties::TITLE.to_owned(), json!("t".repeat(80)));
+        let mut url_item = create::url(vec![], "https://a.b", Some(url_extra));
+        url_item.size = url_item.url.len() as i64;
+        let mut url_paste = PasteData {
+            paste_appear_item: Some(PasteItem::Url(url_item)),
+            ..PasteData::default()
+        };
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut url_paste, 100);
+        assert!(
+            decode_native_formats(url_paste.paste_appear_item.as_ref().unwrap().extra_info())
+                .is_empty()
+        );
+        assert_eq!(
+            url_paste
+                .paste_appear_item
+                .as_ref()
+                .unwrap()
+                .extra_info()
+                .and_then(|m| m.get(properties::TITLE))
+                .and_then(Value::as_str),
+            Some("t".repeat(80).as_str())
         );
 
         // `Images` primary is exempt from `max_non_file_paste_size` and retains full 4 MiB cap.

@@ -57,7 +57,7 @@ pub fn bind_peer_with_limit(paste: &mut PasteData, peer: &str, max_non_file_byte
     sanitize_native_formats_in_paste_with_non_file_limit(paste, max_non_file_bytes);
 }
 
-fn bind_peer_identity(paste: &mut PasteData, peer: &str) {
+pub fn bind_peer_identity(paste: &mut PasteData, peer: &str) {
     if paste.app_instance_id != peer {
         tracing::warn!(
             peer,
@@ -74,6 +74,14 @@ pub async fn store_live(
     max_non_file_bytes: i64,
 ) -> Result<Option<i64>, Code> {
     sanitize_native_formats_in_paste_with_non_file_limit(&mut paste, max_non_file_bytes);
+    store_live_sanitized(dao, paste, max_non_file_bytes).await
+}
+
+pub(crate) async fn store_live_sanitized(
+    dao: Arc<SqlPasteDao>,
+    paste: PasteData,
+    max_non_file_bytes: i64,
+) -> Result<Option<i64>, Code> {
     let disposition = classify(&paste, max_non_file_bytes);
     if disposition == PasteDisposition::NeedsDownload {
         return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);

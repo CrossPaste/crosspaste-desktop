@@ -530,11 +530,7 @@ impl WsLiveFilePasteHandler for PastePullService {
         relay_seen: Vec<String>,
     ) -> WsReceiveFuture<'a> {
         Box::pin(async move {
-            crate::sync::paste_receive::bind_peer_with_limit(
-                &mut paste,
-                &peer,
-                self.live_max_non_file_paste_bytes(),
-            );
+            crate::sync::paste_receive::bind_peer_identity(&mut paste, &peer);
             self.receive_live_file_with_seen(paste, relay_seen.into_iter().collect())
                 .await
         })

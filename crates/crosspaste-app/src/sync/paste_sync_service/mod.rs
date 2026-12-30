@@ -36,7 +36,7 @@ use self::policy::{
     sanitize_relay_seen,
 };
 use super::file_push_service::FilePushService;
-use super::paste_receive::{non_file_limit_bytes, store_live};
+use super::paste_receive::{non_file_limit_bytes, store_live_sanitized};
 use super::paste_sync_queue::PasteSyncQueue;
 pub use super::paste_sync_queue::SyncJob;
 use super::source_icon_pull::SourceIconPull;
@@ -285,7 +285,7 @@ impl PasteSyncService {
                 return evaluate_duplicate_receive_peer(info.as_ref());
             }
             let clipboard_paste = pasteboard.as_ref().map(|_| paste.clone());
-            let local_id = store_live(dao, paste, max_non_file_bytes).await?;
+            let local_id = store_live_sanitized(dao, paste, max_non_file_bytes).await?;
             if let Some(receipt) = receipt {
                 lock(&recent).insert(receipt);
             }
@@ -364,11 +364,7 @@ impl WsLivePasteHandler for PasteSyncService {
         relay_seen: Vec<String>,
     ) -> WsReceiveFuture<'a> {
         Box::pin(async move {
-            crate::sync::paste_receive::bind_peer_with_limit(
-                &mut paste,
-                &peer,
-                self.live_max_non_file_bytes(),
-            );
+            crate::sync::paste_receive::bind_peer_identity(&mut paste, &peer);
             self.receive_live(paste, relay_seen.iter().map(String::as_str))
                 .await
         })

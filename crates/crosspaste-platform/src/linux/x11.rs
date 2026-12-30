@@ -1521,16 +1521,28 @@ fn read_full_property(
 ) -> MimeReadResult {
     let mut out = Vec::new();
     let mut offset_longs = 0u32;
-    let chunk_longs: u32 = (4 * 1024 * 1024) / 4;
+    let max_chunk_longs: u32 = (4 * 1024 * 1024) / 4;
 
     loop {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            warn!(
+                len = out.len(),
+                max_bytes, "X11 clipboard payload exceeded read limit; aborting read"
+            );
+            let _ = conn.delete_property(window, property);
+            return MimeReadResult::Oversized;
+        }
+        let request_longs = u32::try_from(remaining.div_ceil(4))
+            .unwrap_or(max_chunk_longs)
+            .min(max_chunk_longs);
         let Ok(cookie) = conn.get_property(
             false,
             window,
             property,
             AtomEnum::ANY,
             offset_longs,
-            chunk_longs,
+            request_longs,
         ) else {
             return MimeReadResult::Unavailable;
         };
@@ -1551,13 +1563,13 @@ fn read_full_property(
         }
         let chunk_len = reply.value.len();
         out.extend_from_slice(&reply.value);
+        if reply.bytes_after == 0 {
+            break;
+        }
         let Ok(advance) = u32::try_from(chunk_len.div_ceil(4)) else {
             return MimeReadResult::Unavailable;
         };
         offset_longs = offset_longs.saturating_add(advance);
-        if reply.bytes_after == 0 {
-            break;
-        }
     }
 
     let _ = conn.delete_property(window, property);
@@ -1613,17 +1625,51 @@ fn read_full_property_allow_empty(
     property: Atom,
     max_bytes: usize,
 ) -> MimeReadResult {
+    let Ok(probe_cookie) = conn.get_property(false, window, property, AtomEnum::ANY, 0, 0) else {
+        return MimeReadResult::Unavailable;
+    };
+    let Ok(probe) = probe_cookie.reply() else {
+        return MimeReadResult::Unavailable;
+    };
+    if probe.format != 8 || probe.bytes_after == 0 {
+        let _ = conn.delete_property(window, property);
+        let _ = conn.flush();
+        return MimeReadResult::Data(Vec::new());
+    }
+    if (probe.bytes_after as usize) > max_bytes {
+        warn!(
+            len = probe.bytes_after,
+            max_bytes, "X11 INCR clipboard payload exceeded read limit; aborting read"
+        );
+        let _ = conn.delete_property(window, property);
+        let _ = conn.flush();
+        return MimeReadResult::Oversized;
+    }
+
     let mut out = Vec::new();
     let mut offset_longs = 0u32;
-    let chunk_longs: u32 = (4 * 1024 * 1024) / 4;
+    let max_chunk_longs: u32 = (4 * 1024 * 1024) / 4;
     loop {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            warn!(
+                len = out.len(),
+                max_bytes, "X11 INCR clipboard payload exceeded read limit; aborting read"
+            );
+            let _ = conn.delete_property(window, property);
+            let _ = conn.flush();
+            return MimeReadResult::Oversized;
+        }
+        let request_longs = u32::try_from(remaining.div_ceil(4))
+            .unwrap_or(max_chunk_longs)
+            .min(max_chunk_longs);
         let Ok(cookie) = conn.get_property(
             false,
             window,
             property,
             AtomEnum::ANY,
             offset_longs,
-            chunk_longs,
+            request_longs,
         ) else {
             return MimeReadResult::Unavailable;
         };
@@ -1644,13 +1690,13 @@ fn read_full_property_allow_empty(
         }
         let chunk_len = reply.value.len();
         out.extend_from_slice(&reply.value);
+        if reply.bytes_after == 0 {
+            break;
+        }
         let Ok(advance) = u32::try_from(chunk_len.div_ceil(4)) else {
             return MimeReadResult::Unavailable;
         };
         offset_longs = offset_longs.saturating_add(advance);
-        if reply.bytes_after == 0 {
-            break;
-        }
     }
     let _ = conn.delete_property(window, property);
     let _ = conn.flush();
