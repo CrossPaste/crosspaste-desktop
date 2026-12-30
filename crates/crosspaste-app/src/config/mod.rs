@@ -918,4 +918,22 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
         assert_eq!(raw_after["sync"]["blacklist"], json!([]));
     }
+
+    #[test]
+    fn legacy_migration_normalizes_source_exclusions_and_patterns() {
+        let legacy = json!({
+            "sourceExclusions": r#"["Bitwarden", "", "Bitwarden", "1Password"]"#,
+            "sourceExclusionPatterns": r#"["", "   ", "  pass  ", "PASS", "vault"]"#,
+        });
+
+        let (cfg, _) = migrate_legacy_value(&legacy).unwrap();
+        assert_eq!(
+            cfg.pasteboard.source_exclusions,
+            vec!["Bitwarden", "1Password"]
+        );
+        assert_eq!(
+            cfg.pasteboard.source_exclusion_patterns,
+            vec!["pass", "vault"]
+        );
+    }
 }

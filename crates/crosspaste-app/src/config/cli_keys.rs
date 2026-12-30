@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::clean::CLEAN_TIME_OPTIONS;
+use crate::paste::source_exclusion::DesktopSourceExclusionService;
 
 use super::schema::{AppConfig, BlacklistEntry, PastePanelButtonSize, ProxyType, ThemeMode};
 
@@ -289,12 +290,14 @@ pub fn apply_cli_config_set(
                 parse_bool(raw_value).ok_or_else(|| bad(key))?;
         }
         "pasteboard.sourceExclusions" => {
+            let items = parse_string_array(raw_value).ok_or_else(|| bad(key))?;
             cfg.pasteboard.source_exclusions =
-                parse_string_array(raw_value).ok_or_else(|| bad(key))?;
+                DesktopSourceExclusionService::normalize_exclusions(items);
         }
         "pasteboard.sourceExclusionPatterns" => {
+            let items = parse_string_array(raw_value).ok_or_else(|| bad(key))?;
             cfg.pasteboard.source_exclusion_patterns =
-                parse_string_array(raw_value).ok_or_else(|| bad(key))?;
+                DesktopSourceExclusionService::normalize_patterns(items);
         }
         "pasteboard.contentTypes.text" => {
             cfg.pasteboard.content_types.text = parse_bool(raw_value).ok_or_else(|| bad(key))?;
@@ -639,4 +642,52 @@ fn parse_bool(raw: &str) -> Option<bool> {
 
 fn parse_string_array(raw: &str) -> Option<Vec<String>> {
     serde_json::from_str::<Vec<String>>(raw).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_set_normalizes_source_exclusions_and_patterns() {
+        let mut cfg = AppConfig::default();
+
+        apply_cli_config_set(
+            &mut cfg,
+            resolve_cli_key("pasteboard.sourceExclusions").unwrap(),
+            r#"["Bitwarden", "", "Bitwarden", "1Password"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.pasteboard.source_exclusions,
+            vec!["Bitwarden", "1Password"]
+        );
+
+        apply_cli_config_set(
+            &mut cfg,
+            resolve_cli_key("pasteboard.sourceExclusionPatterns").unwrap(),
+            r#"["", "   ", "  bitw  ", "BITW", "vault"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.pasteboard.source_exclusion_patterns,
+            vec!["bitw", "vault"]
+        );
+
+        // Legacy aliases apply the same normalization and empty/blank-only inputs become empty.
+        apply_cli_config_set(
+            &mut cfg,
+            resolve_cli_key("sourceExclusionPatterns").unwrap(),
+            r#"["", "   ", "\t"]"#,
+        )
+        .unwrap();
+        assert!(cfg.pasteboard.source_exclusion_patterns.is_empty());
+
+        let service = DesktopSourceExclusionService::from_lists(
+            cfg.pasteboard.source_exclusions.clone(),
+            cfg.pasteboard.source_exclusion_patterns.clone(),
+        );
+        assert!(!service.is_excluded(Some("Notes")));
+        assert!(service.is_excluded(Some("Bitwarden")));
+    }
 }

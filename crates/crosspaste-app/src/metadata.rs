@@ -34,45 +34,51 @@ pub fn migrate_app_instance_id_if_needed(
     metadata: &OneFilePersist,
     legacy_config: &OneFilePersist,
 ) -> io::Result<()> {
-    if metadata.exists() {
-        match metadata.read::<AppMetadata>() {
-            Ok(_) => {}
-            Err(ReadError::Io(e)) => return Err(e),
-            Err(ReadError::Corrupt(e)) => {
-                let Some(legacy_id) = read_legacy_app_instance_id(legacy_config) else {
-                    return Ok(());
-                };
-                let backup = metadata.quarantine()?;
-                tracing::error!(
-                    "app metadata is corrupt ({e}); backed it up to {} and restored the legacy appInstanceId",
-                    describe_backup(backup.as_deref())
-                );
+    match metadata.read::<AppMetadata>() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            if let Some(legacy_id) = read_legacy_app_instance_id(legacy_config)? {
                 metadata.save(&AppMetadata {
                     app_instance_id: legacy_id,
                 })?;
             }
         }
-        return Ok(());
-    }
-    if let Some(legacy_id) = read_legacy_app_instance_id(legacy_config) {
-        metadata.save(&AppMetadata {
-            app_instance_id: legacy_id,
-        })?;
+        Err(ReadError::Io(e)) => return Err(e),
+        Err(ReadError::Corrupt(e)) => {
+            let Some(legacy_id) = read_legacy_app_instance_id(legacy_config)? else {
+                return Ok(());
+            };
+            let backup = metadata.quarantine()?;
+            tracing::error!(
+                "app metadata is corrupt ({e}); backed it up to {} and restored the legacy appInstanceId",
+                describe_backup(backup.as_deref())
+            );
+            metadata.save(&AppMetadata {
+                app_instance_id: legacy_id,
+            })?;
+        }
     }
     Ok(())
 }
 
-fn read_legacy_app_instance_id(legacy_config: &OneFilePersist) -> Option<String> {
+fn read_legacy_app_instance_id(legacy_config: &OneFilePersist) -> io::Result<Option<String>> {
     match legacy_config.read::<LegacyAppInstanceIdHolder>() {
-        Ok(holder) => holder
+        Ok(holder) => Ok(holder
             .map(|h| h.app_instance_id)
-            .filter(|id| !id.trim().is_empty()),
-        Err(e) => {
+            .filter(|id| !id.trim().is_empty())),
+        Err(ReadError::Io(e)) => {
             tracing::error!(
-                "failed to read legacy appInstanceId ({e:?}); a new appInstanceId will be \
+                "failed to read legacy appInstanceId ({e}); aborting startup so the \
+                 device identity is not rotated"
+            );
+            Err(e)
+        }
+        Err(ReadError::Corrupt(e)) => {
+            tracing::error!(
+                "legacy app config is corrupt ({e}); a new appInstanceId will be \
                  generated and this device will appear as a new peer to paired devices"
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -315,5 +321,35 @@ mod tests {
             fs::read_to_string(metadata_persist.path()).unwrap(),
             "{ not valid json"
         );
+    }
+
+    #[test]
+    fn legacy_config_read_io_error_fails_without_creating_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata_persist = metadata_in(dir.path());
+        // A directory at appConfig.json triggers a portable ReadError::Io on every OS.
+        let legacy_path = dir.path().join("appConfig.json");
+        fs::create_dir(&legacy_path).unwrap();
+        let legacy = OneFilePersist::new(&legacy_path);
+
+        assert!(migrate_app_instance_id_if_needed(&metadata_persist, &legacy).is_err());
+        assert!(!metadata_persist.exists());
+    }
+
+    #[test]
+    fn legacy_config_read_io_error_fails_without_touching_corrupt_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata_persist = metadata_in(dir.path());
+        metadata_persist.save_bytes(b"{ not valid json").unwrap();
+        let legacy_path = dir.path().join("appConfig.json");
+        fs::create_dir(&legacy_path).unwrap();
+        let legacy = OneFilePersist::new(&legacy_path);
+
+        assert!(migrate_app_instance_id_if_needed(&metadata_persist, &legacy).is_err());
+        assert_eq!(
+            fs::read_to_string(metadata_persist.path()).unwrap(),
+            "{ not valid json"
+        );
+        assert!(!dir.path().join(".metadata.corrupt").exists());
     }
 }

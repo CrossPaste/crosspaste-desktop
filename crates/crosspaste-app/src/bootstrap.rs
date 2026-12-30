@@ -321,6 +321,20 @@ mod tests {
         assert!(!user_dir.join(".metadata.corrupt").exists());
     }
 
+    #[test]
+    fn unreadable_legacy_config_fails_bootstrap_without_creating_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let user_dir = root.path().to_path_buf();
+        fs::create_dir(user_dir.join(LEGACY_CONFIG_FILE_NAME)).unwrap();
+
+        let error = bootstrap_in(user_dir.clone(), must_not_generate, plain, true)
+            .err()
+            .unwrap();
+
+        assert!(error.to_string().contains(LEGACY_CONFIG_FILE_NAME));
+        assert!(!user_dir.join(METADATA_FILE_NAME).exists());
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn debug_build_keeps_data_in_the_user_dir_despite_a_custom_storage_path() {
