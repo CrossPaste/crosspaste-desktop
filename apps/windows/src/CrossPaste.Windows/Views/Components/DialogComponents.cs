@@ -21,6 +21,7 @@ internal enum CrossPasteDialogButtonType
     Filled,
     Tonal,
     Error,
+    ErrorText,
 }
 
 /// <summary>
@@ -112,7 +113,7 @@ internal sealed class DialogButtonHandle
 
     private Brush ResolveBackgroundBrush(bool effectiveEnabled) => _type switch
     {
-        CrossPasteDialogButtonType.Text => new SolidColorBrush(Colors.Transparent),
+        CrossPasteDialogButtonType.Text or CrossPasteDialogButtonType.ErrorText => new SolidColorBrush(Colors.Transparent),
         CrossPasteDialogButtonType.Filled => effectiveEnabled
             ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary)
             : ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.12),
@@ -135,6 +136,7 @@ internal sealed class DialogButtonHandle
         return _type switch
         {
             CrossPasteDialogButtonType.Text => ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
+            CrossPasteDialogButtonType.ErrorText => ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error),
             CrossPasteDialogButtonType.Filled => ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnPrimary),
             CrossPasteDialogButtonType.Tonal => ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSecondaryContainer),
             CrossPasteDialogButtonType.Error => ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnError),
@@ -152,6 +154,7 @@ internal sealed class DialogButtonHandle
         return _type switch
         {
             CrossPasteDialogButtonType.Text => ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary, 0.08),
+            CrossPasteDialogButtonType.ErrorText => ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error, 0.08),
             CrossPasteDialogButtonType.Filled => ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary, 0.90),
             CrossPasteDialogButtonType.Tonal => ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SecondaryContainer, 0.85),
             CrossPasteDialogButtonType.Error => ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error, 0.90),
@@ -184,16 +187,17 @@ internal static class DialogComponents
         bool isLoading = false,
         bool compact = false)
     {
+        var isTextStyle = type is CrossPasteDialogButtonType.Text or CrossPasteDialogButtonType.ErrorText;
         var buttonHeight = compact ? 34.0 : 40.0;
         var horizontalPadding = compact
-            ? (type == CrossPasteDialogButtonType.Text ? 14.0 : 18.0)
-            : (type == CrossPasteDialogButtonType.Text ? 12.0 : 24.0);
+            ? (isTextStyle ? 14.0 : 18.0)
+            : (isTextStyle ? 12.0 : 24.0);
         var label = new TextBlock
         {
             Text = title,
             FontFamily = ThemeBrushHelper.ResolveFontFamily(fontUri),
             FontSize = compact ? 13 : 14,
-            FontWeight = compact && type != CrossPasteDialogButtonType.Text
+            FontWeight = compact && !isTextStyle
                 ? FontWeights.SemiBold
                 : FontWeights.Medium,
             MaxLines = 1,
@@ -217,7 +221,7 @@ internal static class DialogComponents
 
         var button = new Button
         {
-            MinWidth = type == CrossPasteDialogButtonType.Text ? 56 : 72,
+            MinWidth = isTextStyle ? 56 : 72,
             MinHeight = buttonHeight,
             Height = buttonHeight,
             Padding = new Thickness(horizontalPadding, 0, horizontalPadding, 0),

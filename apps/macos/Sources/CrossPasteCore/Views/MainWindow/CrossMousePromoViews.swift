@@ -81,9 +81,6 @@ public struct CrossMouseTopNoticeOverlay: View {
         }
         let accessibilityBlocked = shortcutsStore.showGrantAccessibilityDialog
             || hasHigherPriorityOverlay
-            || settingsStore.isAccessibilityStartupPromptPendingOrShowing(
-                hasBlockingModal: hasHigherPriorityOverlay
-            )
         return accessibilityBlocked
             || settingsStore.isShowingInstallCliPrompt(hasBlockingModal: accessibilityBlocked)
     }

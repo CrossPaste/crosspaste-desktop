@@ -254,10 +254,10 @@ class TestOssPathIsolation(unittest.TestCase):
 
 class TestUnifiedReleaseAssembly(unittest.TestCase):
     def test_full_three_platform_stage_and_verify_roundtrip(self) -> None:
+        ws_version = ar.read_workspace_version(REPO_ROOT / "Cargo.toml")
+        full_version = f"{ws_version}.1"
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
-            ws_version = ar.read_workspace_version(REPO_ROOT / "Cargo.toml")
-            full_version = f"{ws_version}.1"
             base_url = f"https://oss.crosspaste.com/native-releases/{full_version}"
             mac = _make_macos_bundle(tmp / "mac", version=ws_version, revision=1, base_url=base_url)
             win = _make_windows_bundle(tmp / "win", version=ws_version, revision=1, base_url=base_url)
@@ -1101,11 +1101,13 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
             )
 
     def test_render_github_release_notes_extracts_changelog_and_preview_banner(self) -> None:
+        ws_version = ar.read_workspace_version(REPO_ROOT / "Cargo.toml")
+        full_version = f"{ws_version}.1"
         repo_changelog = REPO_ROOT / "CHANGELOG.md"
         prod_notes = ar.render_github_release_notes(
             changelog_path=repo_changelog,
-            version="3.0.0",
-            full_version="3.0.0.1",
+            version=ws_version,
+            full_version=full_version,
             channel="production",
             prerelease=False,
         )
@@ -1138,9 +1140,9 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
                         "--changelog",
                         str(repo_changelog),
                         "--version",
-                        "3.0.0",
+                        ws_version,
                         "--full-version",
-                        "3.0.0.1",
+                        full_version,
                         "--channel",
                         "native-preview",
                         "--prerelease",
@@ -1153,7 +1155,7 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
                 0,
             )
             preview_notes = out_md.read_text(encoding="utf-8")
-            self.assertIn("Pre-release preview (`3.0.0.1`)", preview_notes)
+            self.assertIn(f"Pre-release preview (`{full_version}`)", preview_notes)
             self.assertIn("`linux, macos, windows` (2 downloadable artifact(s) + `checksum.txt`)", preview_notes)
 
             # Missing changelog section must fail.

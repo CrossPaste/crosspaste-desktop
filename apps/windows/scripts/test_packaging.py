@@ -264,6 +264,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             "uap3": "http://schemas.microsoft.com/appx/manifest/uap/windows10/3",
             "uap7": "http://schemas.microsoft.com/appx/manifest/uap/windows10/7",
             "uap8": "http://schemas.microsoft.com/appx/manifest/uap/windows10/8",
+            "desktop": "http://schemas.microsoft.com/appx/manifest/desktop/windows10",
             "desktop2": "http://schemas.microsoft.com/appx/manifest/desktop/windows10/2",
             "rescap": "http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities",
         }
@@ -292,6 +293,16 @@ class WindowsPackagingConfigTests(unittest.TestCase):
 
         code_page = apps[0].find("uap7:Properties/uap8:ActiveCodePage", ns)
         self.assertEqual(code_page.text, "UTF-8")
+
+        startup_ext = apps[0].find("m:Extensions/desktop:Extension[@Category='windows.startupTask']", ns)
+        self.assertIsNotNone(startup_ext)
+        self.assertEqual(startup_ext.attrib["Executable"], "CrossPaste.exe")
+        self.assertEqual(startup_ext.attrib["EntryPoint"], "Windows.FullTrustApplication")
+        startup_task = startup_ext.find("desktop:StartupTask", ns)
+        self.assertIsNotNone(startup_task)
+        self.assertEqual(startup_task.attrib["TaskId"], "CrossPasteStartupTask")
+        self.assertEqual(startup_task.attrib["Enabled"], "false")
+        self.assertEqual(startup_task.attrib["DisplayName"], "CrossPaste")
 
         protocol = apps[0].find("m:Extensions/uap:Extension[@Category='windows.protocol']/uap:Protocol", ns)
         self.assertIsNotNone(protocol)
@@ -645,6 +656,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             # Every section heading in the latest version across all 10 whats-new locales must
             # survive the Store 1490 UTF-16 code-unit limit (no silent section truncation).
             expected_locales = ("de", "en", "es", "fa", "fr", "ja", "ko", "pt", "zh", "zh-Hant")
+            headings_by_lang: dict[str, list[str]] = {}
             for lang in expected_locales:
                 lang_md = (
                     REPO_ROOT / "crates" / "crosspaste-ui-core" / "whats-new" / f"{lang}.md"
@@ -677,6 +689,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                         buf = line if not buf else f"{buf}\n{line}"
                 flush_buf()
                 self.assertEqual(len(headings), 3, f"Expected 3 headings for {base_ver} in {lang}.md")
+                headings_by_lang[lang] = headings
                 u16_len = len(out.encode("utf-16-le")) // 2
                 self.assertLessEqual(
                     u16_len,
@@ -1148,8 +1161,8 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                     unzip_good_proc.stdout,
                     f"Non-Python LC_ALL=C summary mismatch for {lang}",
                 )
-            for zh_heading in ("• ⚡ 原生桌面架构与性能升级", "• 🔒 同步协议 v4", "• 🔔 通知中心、界面焕新与扩展集成"):
-                self.assertIn(zh_heading, unzip_good_proc.stdout)
+            for zh_heading in headings_by_lang["zh"]:
+                self.assertIn(f"• {zh_heading}", unzip_good_proc.stdout)
             # Large inner MSIX (>1500 entries so unzip -Z1 output exceeds OS pipe buffer) must not
             # fail with SIGPIPE (141) under pipefail in the unzip-only fallback.
             large_arm64_msix = make_msix(
@@ -1463,6 +1476,78 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             self.assertIn("en-us", proc4b.stderr)
             self.assertIn("bad key!", proc4b.stderr)
             self.assertFalse(patched4b.exists())
+
+            # Case 5: native Windows python3.exe / jq.exe emitting CRLF under Git Bash
+            real_jq = shutil.which("jq")
+            assert real_jq is not None
+            crlf_bin = tmp_dir / "crlf-bin"
+            crlf_bin.mkdir()
+            shutil.copy2(fake_msstore, crlf_bin / "msstore")
+
+            crlf_py = crlf_bin / "python3"
+            crlf_py.write_text(
+                f"#!{sys.executable}\n"
+                "import subprocess, sys\n"
+                f"proc = subprocess.run([{sys.executable!r}, *sys.argv[1:]], capture_output=True)\n"
+                "sys.stdout.buffer.write(proc.stdout.replace(b'\\n', b'\\r\\n'))\n"
+                "sys.stderr.buffer.write(proc.stderr)\n"
+                "sys.exit(proc.returncode)\n",
+                encoding="utf-8",
+            )
+            crlf_py.chmod(0o755)
+
+            crlf_jq = crlf_bin / "jq"
+            crlf_jq.write_text(
+                f"#!{sys.executable}\n"
+                "import subprocess, sys\n"
+                f"proc = subprocess.run([{real_jq!r}, *sys.argv[1:]], capture_output=True)\n"
+                "sys.stdout.buffer.write(proc.stdout.replace(b'\\n', b'\\r\\n'))\n"
+                "sys.stderr.buffer.write(proc.stderr)\n"
+                "sys.exit(proc.returncode)\n",
+                encoding="utf-8",
+            )
+            crlf_jq.chmod(0o755)
+
+            patched5 = tmp_dir / "crlf-patched.json"
+            calls5 = tmp_dir / "crlf-calls.log"
+            env5 = {
+                **os.environ,
+                "PATH": f"{crlf_bin}:{os.environ.get('PATH', '')}",
+                "FAKE_SUBMISSION_JSON": json.dumps(
+                    {
+                        "Status": "PendingCommit",
+                        "Listings": {
+                            "en": {"BaseListing": {"ReleaseNotes": "old-en"}},
+                            "zh": {"BaseListing": {"ReleaseNotes": "old-zh"}},
+                            "it-it": {"BaseListing": {"ReleaseNotes": "old-it"}},
+                        },
+                    }
+                ),
+                "FAKE_PATCHED_OUT": str(patched5),
+                "FAKE_CALLS_LOG": str(calls5),
+            }
+            proc5 = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.3190",
+                    "--package",
+                    str(bundle_path),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                ],
+                env=env5,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc5.returncode, 0, f"stderr={proc5.stderr}\nstdout={proc5.stdout}")
+            self.assertIn("falling back to 'en'", proc5.stderr)
+            data5 = json.loads(patched5.read_text(encoding="utf-8"))
+            self.assertIn("Native desktop architecture", data5["Listings"]["en"]["BaseListing"]["ReleaseNotes"])
+            self.assertIn("原生桌面架构", data5["Listings"]["zh"]["BaseListing"]["ReleaseNotes"])
+            self.assertNotIn("\r", data5["Listings"]["zh"]["BaseListing"]["ReleaseNotes"])
 
 
 class MsStoreListingsUpdateTests(unittest.TestCase):

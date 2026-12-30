@@ -404,60 +404,94 @@ fn tray_toggle_suppression_prevents_immediate_reopen_after_blur_hide() {
 }
 
 #[test]
-fn cold_start_trigger_plan_defers_host_dependent_actions_without_opening_search() {
+fn cold_start_trigger_plan_keeps_search_hidden_unless_explicitly_triggered() {
+    assert_eq!(
+        plan_cold_start_trigger(None, false),
+        ColdStartTriggerPlan {
+            present_search_window: false,
+            open_main_window: false,
+            allow_first_launch_main_window: true,
+            deferred_action: None,
+        }
+    );
+    assert_eq!(
+        plan_cold_start_trigger(None, true),
+        ColdStartTriggerPlan {
+            present_search_window: false,
+            open_main_window: false,
+            allow_first_launch_main_window: false,
+            deferred_action: None,
+        }
+    );
     assert_eq!(
         plan_cold_start_trigger(Some(ShortcutAction::ToggleEncrypt), false),
         ColdStartTriggerPlan {
-            start_minimized: true,
+            present_search_window: false,
             open_main_window: false,
+            allow_first_launch_main_window: false,
             deferred_action: Some(ShortcutAction::ToggleEncrypt),
         }
     );
     assert_eq!(
         plan_cold_start_trigger(Some(ShortcutAction::TogglePasteboardMonitoring), false),
         ColdStartTriggerPlan {
-            start_minimized: true,
+            present_search_window: false,
             open_main_window: false,
+            allow_first_launch_main_window: false,
             deferred_action: Some(ShortcutAction::TogglePasteboardMonitoring),
         }
     );
     assert_eq!(
         plan_cold_start_trigger(Some(ShortcutAction::ShowPastePanel), false),
         ColdStartTriggerPlan {
-            start_minimized: true,
+            present_search_window: false,
             open_main_window: false,
+            allow_first_launch_main_window: false,
             deferred_action: Some(ShortcutAction::ShowPastePanel),
         }
     );
     assert_eq!(
         plan_cold_start_trigger(Some(ShortcutAction::PastePlainText), false),
         ColdStartTriggerPlan {
-            start_minimized: true,
+            present_search_window: false,
             open_main_window: false,
+            allow_first_launch_main_window: false,
             deferred_action: Some(ShortcutAction::PastePlainText),
         }
     );
     assert_eq!(
         plan_cold_start_trigger(Some(ShortcutAction::ShowMain), false),
         ColdStartTriggerPlan {
-            start_minimized: true,
+            present_search_window: false,
             open_main_window: true,
+            allow_first_launch_main_window: false,
             deferred_action: None,
         }
     );
     assert_eq!(
         plan_cold_start_trigger(Some(ShortcutAction::HideWindow), false),
         ColdStartTriggerPlan {
-            start_minimized: true,
+            present_search_window: false,
             open_main_window: false,
+            allow_first_launch_main_window: false,
             deferred_action: None,
         }
     );
     assert_eq!(
         plan_cold_start_trigger(Some(ShortcutAction::ShowSearch), false),
         ColdStartTriggerPlan {
-            start_minimized: false,
+            present_search_window: true,
             open_main_window: false,
+            allow_first_launch_main_window: false,
+            deferred_action: None,
+        }
+    );
+    assert_eq!(
+        plan_cold_start_trigger(Some(ShortcutAction::ShowSearch), true),
+        ColdStartTriggerPlan {
+            present_search_window: false,
+            open_main_window: false,
+            allow_first_launch_main_window: false,
             deferred_action: None,
         }
     );

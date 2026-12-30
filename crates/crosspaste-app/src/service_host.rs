@@ -26,7 +26,7 @@ use tokio::runtime::{Handle, Runtime};
 use crate::app_lock::AppLock;
 pub use crate::app_module::LaunchMode;
 use crate::app_module::{AppModule, SyncStartupState};
-use crate::app_startup::sync_launch_at_login_from_config;
+use crate::app_startup::sync_launch_at_login_on_startup;
 use crate::bootstrap::{self, BootstrapError, SingleInstanceBootstrap};
 
 /// Maximum time [`ServiceHost::shutdown`] waits for background runtime threads after
@@ -286,7 +286,7 @@ impl ServiceHost {
         // Sync launch-at-login before starting services and publishing `cli-endpoint.json`,
         // reading the latest committed config under the shared launch-at-login sync lock.
         if options.apply_launch_at_login {
-            sync_launch_at_login_from_config(app.config_manager());
+            sync_launch_at_login_on_startup(app.config_manager(), first_launch);
         }
 
         app.cli_server()

@@ -113,7 +113,7 @@ internal static partial class SettingsPagesBuilder
                 iconColor: ctx.Palette.IconColors.Purple,
                 onClick: () => ctx.Router.Navigate(MainWindowRoute.AppearanceSettings)),
             CreateRowDivider(ctx),
-            CreateSwitchRow(
+            CreateSwitchRowWithResult(
                 ctx,
                 title: ctx.LocaleStore.T("launch_at_startup"),
                 subtitle: null,
@@ -739,6 +739,31 @@ internal static partial class SettingsPagesBuilder
         bool isOn,
         Action<bool> onChange)
     {
+        return CreateSwitchRowWithResult(
+            ctx,
+            title,
+            subtitle,
+            icon,
+            iconColor,
+            isSmall,
+            isOn,
+            next =>
+            {
+                onChange(next);
+                return true;
+            });
+    }
+
+    private static UIElement CreateSwitchRowWithResult(
+        SettingsPageContext ctx,
+        string title,
+        string? subtitle,
+        CrossPasteIcon? icon,
+        IconColorPair? iconColor,
+        bool isSmall,
+        bool isOn,
+        Func<bool, bool> onChange)
+    {
         var suppress = false;
         var toggle = new ToggleSwitch
         {
@@ -757,7 +782,13 @@ internal static partial class SettingsPagesBuilder
             {
                 return;
             }
-            onChange(toggle.IsOn);
+            var next = toggle.IsOn;
+            if (!onChange(next))
+            {
+                suppress = true;
+                toggle.IsOn = !next;
+                suppress = false;
+            }
         };
 
         var body = CreateRowBody(ctx, title, subtitle, icon, iconColor, isSmall, toggle);
@@ -776,10 +807,16 @@ internal static partial class SettingsPagesBuilder
             {
                 return;
             }
+            var next = !toggle.IsOn;
             suppress = true;
-            toggle.IsOn = !toggle.IsOn;
+            toggle.IsOn = next;
             suppress = false;
-            onChange(toggle.IsOn);
+            if (!onChange(next))
+            {
+                suppress = true;
+                toggle.IsOn = !next;
+                suppress = false;
+            }
         };
         return host;
     }

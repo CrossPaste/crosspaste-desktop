@@ -292,6 +292,8 @@ class TestSparkleEd25519Vectors(unittest.TestCase):
 
 class TestMacosAppcastCLI(unittest.TestCase):
     def test_universal_generate_and_verify_roundtrip(self) -> None:
+        ws_version = ga.read_workspace_version(REPO_ROOT / "Cargo.toml")
+        full_version = f"{ws_version}.42"
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             priv = tmp / "sparkle-private.key"
@@ -300,8 +302,6 @@ class TestMacosAppcastCLI(unittest.TestCase):
                 ga.main(["keygen", "--private-out", str(priv), "--public-out", str(pub)]), 0
             )
 
-            ws_version = ga.read_workspace_version(REPO_ROOT / "Cargo.toml")
-            full_version = f"{ws_version}.42"
             zip_path = tmp / f"CrossPaste-{ws_version}-macos-universal.zip"
             dmg_path = tmp / f"CrossPaste-{ws_version}-macos-universal.dmg"
             zip_path.write_bytes(b"PK\x03\x04universal-sparkle-archive-payload")

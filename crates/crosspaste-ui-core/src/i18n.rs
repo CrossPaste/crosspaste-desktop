@@ -814,7 +814,7 @@ mod tests {
         }
 
         let en = per_locale.get("en").expect("en catalog");
-        assert_eq!(en.len(), 636, "expected all 636 desktop Fluent keys");
+        assert_eq!(en.len(), 650, "expected all 650 desktop Fluent keys");
 
         let catalog = I18nCatalog::global();
         for (code, messages) in &per_locale {

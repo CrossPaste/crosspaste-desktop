@@ -2,6 +2,99 @@
 
 All notable changes to this project will be documented in this file.
 
+# [3.0.1] - 2026-12-29
+# Highlights 🌟
+
+- 📋 **Editable Office, WPS & iWork clipboard formats**
+  Preserves allowlisted native clipboard formats from Microsoft Office, WPS Office,
+  and Apple iWork across history and cross-device sync so copied shapes, text boxes,
+  slides, documents, and spreadsheets paste back as editable objects instead of
+  static PNG bitmaps or plain fallbacks (#5379 #5474).
+
+- 🎛️ **Per-type local recording toggles, shortcut editor Clear & shell UX fixes**
+  Adds independent local clipboard recording switches for Text, URL, HTML, RTF,
+  Image, File, and Color (skipping image reads pre-snapshot when disabled) with
+  hover info tooltips; adds an explicit destructive Clear button to the shortcut
+  editor dialog; keeps the Search Window hidden on cold start across all three
+  platforms; migrates Windows Microsoft Store launch-at-login to native MSIX
+  `StartupTask`; fixes macOS Auto-Paste permission prompts and adapts checks and
+  System Settings paths for macOS 27 / 27.3; and shows the requesting device name
+  on pairing cards (#5466 #5467 #5473 #5493 #5494 #5496).
+
+- 🔒 **Protocol v4 recovery, LAN security hardening & resource safety**
+  Automatically recovers paired Protocol v4 peers from TLS SPKI pin mismatches
+  when certificates rotate while pairing keys remain intact, and safely marks
+  reinstalled peers that lost pairing keys as `UNVERIFIED` for re-pairing
+  without downgrading transport security; enforces real pairing credentials and
+  `enableEncryptSync` across all protected LAN data-plane routes (pull, paste,
+  push, icon, and WebSocket, while preserving documented legacy v3 control
+  compatibility); adds a unified 64 MiB clipboard read cap and pre-decode
+  pixel-bomb guards in macOS ImageIO and Windows WIC; and hardens backup
+  export/import against symlinks, ZIP bombs, and unbounded lines
+  (#5475 #5478 #5479 #5481 #5483).
+
+- ⚡ **Atomic v2 config, concurrent SQLite reads & platform clipboard reliability**
+  Migrates `appConfig.json` to crash-safe, cross-process locked `config.json` v2
+  and separated runtime `state.json` v1 (leaving `appConfig.json` read-only for
+  2.x rollback safety); splits SQLite into a dedicated writer plus a bounded
+  read-only connection pool for concurrent WAL reads; fixes Windows delayed-render
+  clipboard locks and redundant image synthesis; and replaces Linux Wayland echo
+  tracking with a FIFO queue and guarded inline read-back (#5435 #5461 #5462 #5480).
+
+- 🤖 **Expanded MCP tools, manual sync override, Pairing v3 QR URI & CLI host pairing**
+  Expands the built-in MCP server from 5 to 11 tools with hardened HTTP origin/host
+  validation; lets explicit manual sync override auto-sync content-type and size
+  filters; adds Pairing v3 QR URI (`crosspaste://pair`) Phase 1 support; and adds
+  CLI/daemon `crosspaste devices add <host[:port]>` and `crosspaste pair <host[:port]>`
+  (#5468 #5469 #5471 #5472).
+
+# Bug Fixes 🐛
+
+- :bug: Keep Search Window hidden on cold start across macOS, Windows, and Linux and migrate Microsoft Store launch-at-login to native MSIX `StartupTask` (#5494)
+- :bug: Fix macOS Auto-Paste permission prompt, remove startup/Shortcuts modals, and adapt permission checks and System Settings paths to macOS 27 / 27.3 (#5496)
+- :bug: Harden backup export/import against symlinks, ZIP bombs, and unbounded `paste.data` lines (#5483)
+- :bug: Bound macOS, Windows, and Linux clipboard reads (64 MiB cap) and guard macOS ImageIO and Windows WIC against pixel bombs (#5481)
+- :bug: Track Linux Wayland clipboard echoes in a bounded FIFO queue and guard inline read-back against selection races (#5480)
+- :bug: Enforce real pairing credentials on protected LAN data-plane routes (pull, paste, push, icon, WebSocket) and align `#5355` encrypted client retry (#5479)
+- :bug: Enforce `enableEncryptSync` across protected LAN data-plane sync/pull routes (preserving legacy v3 control compatibility) with bounded rejection draining and HTTP/WebSocket retry alignment (#5478)
+- :bug: Recover Protocol v4 peers from TLS SPKI pin mismatch via authenticated 2-Step TLS Bootstrap when pairing keys are intact, or mark key-wiped reinstalls `UNVERIFIED` for re-pairing without anti-downgrade regressions (#5475)
+- :bug: Optically center Settings section info icon next to CJK and Latin titles on macOS (#5467)
+- :bug: Short-circuit Windows clipboard image reads (`PNG` → native `DIB`/`DIBV5` → `TIFF`) and open clipboard with a dedicated reader `HWND` (#5461)
+- :bug: Match Microsoft Store listing locales dynamically in `publish-msstore.sh` (#5450)
+- :hammer: Split SQLite into a single writer and bounded read-only connection pool for concurrent WAL reads (#5435)
+- :hammer: Stabilize host delayed-delete tests and split `crosspaste-ui-core`, Linux `HistoryStore`, and macOS `CrossPasteTests` into domain submodules (#5463 #5464 #5465)
+
+# New Features ✨
+
+- :sparkles: Add an explicit Clear button to the shortcut editor dialog across macOS, Windows, and Linux (#5493)
+- :sparkles: Preserve editable Microsoft Office, WPS Office, and Apple iWork native clipboard formats across history and sync (#5379 #5474)
+- :lipstick: Show the requesting device name label on pairing code cards across all 10 locales and advertise device name in Pairing v3 intents (#5473)
+- :sparkles: Allow explicit manual sync (GUI, CLI, MCP) to override auto-sync content-type and file-size filters with short-lived per-peer pull grants (#5472)
+- :sparkles: Expand built-in MCP server to 11 tools (`edit_paste_item`, `delete_paste_item`, `add_tag_to_paste`, `remove_tag_from_paste`, `list_devices`, `sync_paste_to_device`) and harden HTTP transport security (#5471)
+- :sparkles: Add Pairing v3 QR URI (`crosspaste://pair`) Phase 1 support with dual-slot rotating tokens and `POST /sync/pairing/v3/qr/intent` (#5469)
+- :sparkles: Support manual `<host>[:port]` device add and pairing in CLI and daemon (`crosspaste devices add`, `crosspaste pair <host[:port]>`) (#5468)
+- :sparkles: Add independent per-type local clipboard recording toggles (`text`, `url`, `html`, `rtf`, `image`, `file`, `color`) with hover info tooltips across all 10 locales (#5466)
+- :sparkles: Migrate configuration storage to atomic, cross-process locked `config.json` v2 and separated `state.json` v1 (#5462)
+- :sparkles: Support all 10 desktop locales in Microsoft Store MSIX manifest, `publish-msstore.sh`, and in-app `whats-new` release notes (#5454)
+
+# Build & Packaging 👷
+
+- :construction_worker: Default Windows releases to `NativeAot` with signed Inno Setup uninstallers (`SignedUninstaller=yes`), dual-arch MSVC toolchain preflight, and 10-locale MSIX/sideload verification (#5458)
+- :sparkles: Add manual workflow (`windows-msstore-listings.yml`) and Python updater for Microsoft Store listings and screenshots (#5455)
+- :hammer: Guard `apps/linux` compilation, linting, tests, and packaging scripts in PR CI (#5463)
+- :wrench: Group `gtk4`, `gdk4`, and `gtk-rs` crates in Dependabot (#5444)
+- :memo: Update multilingual READMEs and rewrite/divergence/engineering docs for v3.0.0 (#5436 #5451 #5456 #5482 #5485)
+
+# Dependencies ⬆️
+
+- :arrow_up: Bump `gtk4` and `gdk4` to `0.10.3` (and `gtk-rs` core crates to `0.21.5`), adapting `gio` 0.21 APIs (#5449)
+- :arrow_up: Update `tokio` from `1.54.1` to `1.55.0` and `mio` from `1.2.4` to `1.2.6` (#5448)
+- :arrow_up: Bump `cc` from `1.11.1` to `1.15.0` (#5443)
+- :arrow_up: Bump `aes` from `0.9.2` to `0.9.4` (#5440)
+- :arrow_up: Bump `libc` from `0.2.191` to `0.2.192` (#5439)
+- :arrow_up: Bump `serde` from `1.0.229` to `1.0.230`
+- :arrow_up: Bump `zeroize` from `1.9.1` to `1.9.2`
+
 # [3.0.0] - 2026-12-22
 # Highlights 🌟
 

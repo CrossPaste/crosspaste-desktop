@@ -673,6 +673,30 @@ button.cp-dialog-text-btn:disabled label {{
     opacity: 1.0;
 }}
 
+button.cp-dialog-error-text-btn {{
+    min-height: 40px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: transparent;
+    color: {error};
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 14px;
+    font-weight: 500;
+}}
+
+button.cp-dialog-error-text-btn:hover {{
+    background-color: alpha({error}, 0.08);
+}}
+
+button.cp-dialog-error-text-btn:disabled,
+button.cp-dialog-error-text-btn:disabled label {{
+    color: {dialog_disabled_fg};
+    opacity: 1.0;
+}}
+
 button.cp-dialog-filled-btn {{
     min-height: 40px;
     padding: 0 24px;
@@ -783,12 +807,8 @@ spinner.cp-dialog-btn-spinner {{
     min-height: 44px;
     padding: 0 16px;
     border-radius: 8px;
-    border: 1px solid {on_surface};
-    background-color: transparent;
-}}
-
-.cp-shortcut-capture-box:focus-visible {{
-    border-color: {primary};
+    border: 1.5px solid {primary};
+    background-color: {surface_container};
 }}
 
 .cp-shortcut-waiting {{

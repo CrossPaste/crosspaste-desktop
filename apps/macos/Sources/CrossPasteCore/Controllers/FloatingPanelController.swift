@@ -934,6 +934,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             },
             updateCreateTime: true,
             pasteSpec: (keyCode: shortcut.keyCode, flags: shortcut.flags),
+            targetBundleIdentifier: targetApp?.bundleIdentifier,
             onBeforeSendKeystroke: { [weak self] in
                 self?.onBeforeSendPasteKeystroke?()
             }

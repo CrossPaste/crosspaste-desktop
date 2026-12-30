@@ -26,7 +26,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::warn;
 
-use crate::app_startup::sync_launch_at_login_from_config;
+use crate::app_startup::update_launch_at_login_atomically;
 use crate::config::ConfigManager;
 use crate::config::cli_keys::{apply_cli_config_set, blocked_key_hint, resolve_cli_key};
 use crate::paste::paste_release_service::PasteReleaseService;
@@ -1100,6 +1100,35 @@ async fn handle_config_set(
         return msg(StatusCode::BAD_REQUEST, reason);
     }
 
+    let summary = match resolved.used_alias() {
+        Some(alias) => format!(
+            "Config '{canonical}' (alias '{alias}') set to '{}'.",
+            request.value
+        ),
+        None => format!("Config '{canonical}' set to '{}'.", request.value),
+    };
+
+    if canonical == "general.enableAutoStartUp" {
+        let config_manager = state.config_manager.clone();
+        let requested_enabled = preview.general.enable_auto_start_up;
+        let apply_os = state.apply_launch_at_login.load(Ordering::Acquire);
+        let result = tokio::task::spawn_blocking(move || {
+            update_launch_at_login_atomically(&config_manager, requested_enabled, apply_os, |_| {})
+        })
+        .await;
+        return match result {
+            Ok(Ok((_, _, outcome))) => {
+                if let Some(reason) = outcome.rejection_message() {
+                    msg(StatusCode::CONFLICT, reason)
+                } else {
+                    msg(StatusCode::OK, summary)
+                }
+            }
+            Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
+    }
+
     let config_manager = state.config_manager.clone();
     let req_key = request.key.clone();
     let req_val = request.value.clone();
@@ -1118,25 +1147,7 @@ async fn handle_config_set(
     .await;
 
     match updated {
-        Ok(Ok(_)) => {
-            if canonical == "general.enableAutoStartUp"
-                && state.apply_launch_at_login.load(Ordering::Acquire)
-            {
-                let config_manager = state.config_manager.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    sync_launch_at_login_from_config(&config_manager);
-                })
-                .await;
-            }
-            let summary = match resolved.used_alias() {
-                Some(alias) => format!(
-                    "Config '{canonical}' (alias '{alias}') set to '{}'.",
-                    request.value
-                ),
-                None => format!("Config '{canonical}' set to '{}'.", request.value),
-            };
-            msg(StatusCode::OK, summary)
-        }
+        Ok(Ok(_)) => msg(StatusCode::OK, summary),
         Ok(Err(err)) if err.kind() == std::io::ErrorKind::InvalidInput => {
             msg(StatusCode::BAD_REQUEST, err.to_string())
         }
