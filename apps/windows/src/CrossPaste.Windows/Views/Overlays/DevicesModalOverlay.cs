@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CrossPaste.Core;
 using CrossPaste.FFI;
 using CrossPaste.Windows.Icons;
@@ -552,7 +553,9 @@ internal sealed partial class DevicesModalOverlay : Grid
             }
         }
 
-        async void Submit()
+        void Submit() => _ = SubmitAsync();
+
+        async Task SubmitAsync()
         {
             if (isLoading
                 || !DevicesInputValidation.IsValidHost(ipValue)
@@ -564,9 +567,9 @@ internal sealed partial class DevicesModalOverlay : Grid
             var dialedHost = ipValue.Trim();
             isLoading = true;
             _busyAddDeviceDialog = ownerDialog;
-            UpdateButtons();
             try
             {
+                UpdateButtons();
                 var outcome = await _devicesStore.AddDeviceManuallyAsync(dialedHost, portNum);
                 if (_detached)
                 {
@@ -588,6 +591,10 @@ internal sealed partial class DevicesModalOverlay : Grid
                     return;
                 }
             }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[DevicesModalOverlay] AddDevice submit failed: {ex.Message}");
+            }
             finally
             {
                 if (ReferenceEquals(_busyAddDeviceDialog, ownerDialog))
@@ -595,10 +602,17 @@ internal sealed partial class DevicesModalOverlay : Grid
                     _busyAddDeviceDialog = null;
                 }
 
+                isLoading = false;
                 if (!_detached && ReferenceEquals(_renderedActiveDialog, ownerDialog))
                 {
-                    isLoading = false;
-                    UpdateButtons();
+                    try
+                    {
+                        UpdateButtons();
+                    }
+                    catch (Exception ex)
+                    {
+                        Trace.TraceWarning($"[DevicesModalOverlay] AddDevice button reset failed: {ex.Message}");
+                    }
                 }
             }
         }
@@ -1392,8 +1406,6 @@ internal sealed partial class DevicesModalOverlay : Grid
                 return;
             }
 
-            _isLoading = true;
-            SyncAllVisuals();
             var session = CurrentSession;
             var peerId = _device.AppInstanceId;
             _ = CancelPairingCoreAsync(session, peerId);
@@ -1539,26 +1551,46 @@ internal sealed partial class DevicesModalOverlay : Grid
             }
         }
 
-        private async void StartPairing()
+        private void StartPairing()
         {
             if (_disposed || _isLoading)
             {
                 return;
             }
 
+            _ = StartPairingCoreAsync();
+        }
+
+        private async Task StartPairingCoreAsync()
+        {
             _isLoading = true;
             _uiError = null;
             _needsAutoFocus = true;
-            SyncAllVisuals();
-
-            var result = await _devicesStore.PairingV3StartAsync(_device.AppInstanceId);
-            if (_disposed)
+            try
             {
-                return;
-            }
+                SyncAllVisuals();
 
-            ApplyResult(result);
-            FocusPinInput();
+                var result = await _devicesStore.PairingV3StartAsync(_device.AppInstanceId);
+                if (_disposed)
+                {
+                    return;
+                }
+
+                ApplyResult(result);
+                FocusPinInput();
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[DevicesModalOverlay] PairingV3 start failed: {ex.Message}");
+            }
+            finally
+            {
+                if (_isLoading)
+                {
+                    _isLoading = false;
+                    SafeSyncAllVisuals();
+                }
+            }
         }
 
         private void TryAutoSubmit()
@@ -1569,7 +1601,7 @@ internal sealed partial class DevicesModalOverlay : Grid
             }
         }
 
-        private async void SubmitPin()
+        private void SubmitPin()
         {
             var sessionId = CurrentSession?.SessionId;
             if (_disposed || _isLoading || string.IsNullOrEmpty(sessionId))
@@ -1577,55 +1609,75 @@ internal sealed partial class DevicesModalOverlay : Grid
                 return;
             }
 
+            _ = SubmitPinCoreAsync(sessionId);
+        }
+
+        private async Task SubmitPinCoreAsync(string sessionId)
+        {
             _autoConfirmGate.MarkConsumed();
             _isLoading = true;
             _uiError = null;
             var submittedPin = _pinInput;
-            SyncAllVisuals();
-
-            var result = await _devicesStore.PairingV3SubmitPinAsync(sessionId, submittedPin);
-            if (_disposed)
+            try
             {
-                return;
-            }
-
-            if (result is PairingV3UiResult.Error err
-                && err.Reason == PairingV3UiError.IncorrectPin
-                && err.Recovery == PairingV3Recovery.RefreshOffer)
-            {
-                // 1:1 with Kotlin `autoRefreshAfterIncorrectPin`: show incorrect PIN for 1s,
-                // then automatically refresh the offer, clear PIN, and restore focus.
-                _uiError = PairingV3UiError.IncorrectPin;
-                _recovery = PairingV3Recovery.None;
                 SyncAllVisuals();
 
-                await Task.Delay(1000);
+                var result = await _devicesStore.PairingV3SubmitPinAsync(sessionId, submittedPin);
                 if (_disposed)
                 {
                     return;
                 }
 
-                _uiError = null;
-                SyncAllVisuals();
-
-                var refreshed = await _devicesStore.PairingV3RecoverAsync(sessionId);
-                if (_disposed)
+                if (result is PairingV3UiResult.Error err
+                    && err.Reason == PairingV3UiError.IncorrectPin
+                    && err.Recovery == PairingV3Recovery.RefreshOffer)
                 {
-                    return;
-                }
+                    // 1:1 with Kotlin `autoRefreshAfterIncorrectPin`: show incorrect PIN for 1s,
+                    // then automatically refresh the offer, clear PIN, and restore focus.
+                    _uiError = PairingV3UiError.IncorrectPin;
+                    _recovery = PairingV3Recovery.None;
+                    SyncAllVisuals();
 
-                ClearPinInput();
-                _needsAutoFocus = true;
-                ApplyResult(refreshed);
-                FocusPinInput();
+                    await Task.Delay(1000);
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    _uiError = null;
+                    SyncAllVisuals();
+
+                    var refreshed = await _devicesStore.PairingV3RecoverAsync(sessionId);
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    ClearPinInput();
+                    _needsAutoFocus = true;
+                    ApplyResult(refreshed);
+                    FocusPinInput();
+                }
+                else
+                {
+                    ApplyResult(result);
+                }
             }
-            else
+            catch (Exception ex)
             {
-                ApplyResult(result);
+                Trace.TraceWarning($"[DevicesModalOverlay] PairingV3 submit PIN failed: {ex.Message}");
+            }
+            finally
+            {
+                if (_isLoading)
+                {
+                    _isLoading = false;
+                    SafeSyncAllVisuals();
+                }
             }
         }
 
-        private async void RetryPairing()
+        private void RetryPairing()
         {
             if (_disposed || _isLoading)
             {
@@ -1641,48 +1693,90 @@ internal sealed partial class DevicesModalOverlay : Grid
 
                 case PairingV3Recovery.RefreshOffer:
                 case PairingV3Recovery.RetryCommit:
-                    if (string.IsNullOrEmpty(currentSessionId))
+                    if (!string.IsNullOrEmpty(currentSessionId))
                     {
-                        return;
-                    }
-
-                    _isLoading = true;
-                    _uiError = null;
-                    _needsAutoFocus = true;
-                    SyncAllVisuals();
-                    var recovered = await _devicesStore.PairingV3RecoverAsync(currentSessionId);
-                    if (!_disposed)
-                    {
-                        ApplyResult(recovered);
-                        FocusPinInput();
+                        _ = RecoverPairingCoreAsync(currentSessionId);
                     }
                     break;
 
                 case PairingV3Recovery.Restart:
-                    if (string.IsNullOrEmpty(currentSessionId))
+                    if (!string.IsNullOrEmpty(currentSessionId))
                     {
-                        return;
-                    }
-
-                    _isLoading = true;
-                    _uiError = null;
-                    _needsAutoFocus = true;
-                    SyncAllVisuals();
-                    var restarted = await _devicesStore.PairingV3RestartAsync(currentSessionId, _device.AppInstanceId);
-                    if (!_disposed)
-                    {
-                        ClearPinInput();
-                        ApplyResult(restarted);
-                        FocusPinInput();
+                        _ = RestartPairingCoreAsync(currentSessionId);
                     }
                     break;
             }
         }
 
-        private async Task CancelPairingCoreAsync(PairingSessionViewModel? session, string peerId)
+        private async Task RecoverPairingCoreAsync(string sessionId)
         {
+            _isLoading = true;
+            _uiError = null;
+            _needsAutoFocus = true;
             try
             {
+                SyncAllVisuals();
+                var recovered = await _devicesStore.PairingV3RecoverAsync(sessionId);
+                if (_disposed)
+                {
+                    return;
+                }
+
+                ApplyResult(recovered);
+                FocusPinInput();
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[DevicesModalOverlay] PairingV3 recover failed: {ex.Message}");
+            }
+            finally
+            {
+                if (_isLoading)
+                {
+                    _isLoading = false;
+                    SafeSyncAllVisuals();
+                }
+            }
+        }
+
+        private async Task RestartPairingCoreAsync(string sessionId)
+        {
+            _isLoading = true;
+            _uiError = null;
+            _needsAutoFocus = true;
+            try
+            {
+                SyncAllVisuals();
+                var restarted = await _devicesStore.PairingV3RestartAsync(sessionId, _device.AppInstanceId);
+                if (_disposed)
+                {
+                    return;
+                }
+
+                ClearPinInput();
+                ApplyResult(restarted);
+                FocusPinInput();
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[DevicesModalOverlay] PairingV3 restart failed: {ex.Message}");
+            }
+            finally
+            {
+                if (_isLoading)
+                {
+                    _isLoading = false;
+                    SafeSyncAllVisuals();
+                }
+            }
+        }
+
+        private async Task CancelPairingCoreAsync(PairingSessionViewModel? session, string peerId)
+        {
+            _isLoading = true;
+            try
+            {
+                SyncAllVisuals();
                 if (session is not null)
                 {
                     if (session.State.IsTerminal())
@@ -1697,13 +1791,34 @@ internal sealed partial class DevicesModalOverlay : Grid
 
                 _devicesStore.IgnoreVerifyDevice(peerId);
             }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[DevicesModalOverlay] PairingV3 cancel failed: {ex.Message}");
+            }
             finally
             {
-                if (!_disposed)
+                if (_isLoading)
                 {
                     _isLoading = false;
-                    SyncAllVisuals();
+                    SafeSyncAllVisuals();
                 }
+            }
+        }
+
+        private void SafeSyncAllVisuals()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                SyncAllVisuals();
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[DevicesModalOverlay] PairingV3 visual sync failed: {ex.Message}");
             }
         }
 

@@ -111,6 +111,9 @@ internal sealed class FakeHost : ICrossPasteHost
     public Action? OnReleaseIdleMemory { get; set; }
     public int ShutdownCount { get; private set; }
     public int DisposeCount { get; private set; }
+    public Action? OnShutdown { get; set; }
+    public Action? OnDispose { get; set; }
+    public Func<long, PasteDetailViewModel>? OnGetPasteDetail { get; set; }
 
     public List<PasteTagViewModel> StoredTags { get; } = new();
     public Dictionary<long, HashSet<long>> PasteTags { get; } = new();
@@ -219,27 +222,34 @@ internal sealed class FakeHost : ICrossPasteHost
     public RelativeTime[] FormatRelativeTimes(long[] timestampsMs) =>
         timestampsMs.Select(_ => new RelativeTime(1, RelativeTimeUnit.Now, "Just now")).ToArray();
 
-    public PasteDetailViewModel GetPasteDetail(long pasteId) => new(
-        Id: pasteId,
-        CreatedAtMs: 1000,
-        Kind: PasteKind.Text,
-        Title: null,
-        SourceApp: "Notepad",
-        SourceIconPath: null,
-        FullText: $"Full text {pasteId}",
-        Html: null,
-        Rtf: null,
-        Url: null,
-        UrlTitle: null,
-        ColorArgb: null,
-        ImagePath: null,
-        ImageWidth: null,
-        ImageHeight: null,
-        FilePaths: Array.Empty<string>(),
-        SizeBytes: 12,
-        Favorite: false,
-        IsRemote: false,
-        TagIds: Array.Empty<long>());
+    public PasteDetailViewModel GetPasteDetail(long pasteId)
+    {
+        if (OnGetPasteDetail is not null)
+        {
+            return OnGetPasteDetail(pasteId);
+        }
+        return new(
+            Id: pasteId,
+            CreatedAtMs: 1000,
+            Kind: PasteKind.Text,
+            Title: null,
+            SourceApp: "Notepad",
+            SourceIconPath: null,
+            FullText: $"Full text {pasteId}",
+            Html: null,
+            Rtf: null,
+            Url: null,
+            UrlTitle: null,
+            ColorArgb: null,
+            ImagePath: null,
+            ImageWidth: null,
+            ImageHeight: null,
+            FilePaths: Array.Empty<string>(),
+            SizeBytes: 12,
+            Favorite: false,
+            IsRemote: false,
+            TagIds: Array.Empty<long>());
+    }
 
     public PasteEditSession LoadPasteForEdit(long pasteId)
     {
@@ -975,11 +985,13 @@ internal sealed class FakeHost : ICrossPasteHost
     {
         ShutdownCount++;
         Running = false;
+        OnShutdown?.Invoke();
     }
 
     public void Dispose()
     {
         DisposeCount++;
+        OnDispose?.Invoke();
     }
 }
 
@@ -1456,6 +1468,78 @@ public sealed class CoreLogicTests
         Assert.Equal(1, fakeHost.ShutdownCount);
         Assert.Equal(1, fakeHost.DisposeCount);
         Assert.Null(controller.ActiveHost);
+    }
+
+    [Fact]
+    public async Task AppLifecycleController_ShutdownSynchronously_SwallowsShutdownAndDisposeExceptions()
+    {
+        var fakeHost = new FakeHost
+        {
+            OnShutdown = () => throw new InvalidOperationException("simulated shutdown failure"),
+            OnDispose = () => throw new ObjectDisposedException("FakeHost"),
+        };
+        var tcs = new TaskCompletionSource<HostLifecycleState>();
+        using var controller = new AppLifecycleController(ImmediateUiDispatcher.Instance, () => fakeHost);
+
+        controller.Start(state =>
+        {
+            if (state is not HostLifecycleState.Starting)
+            {
+                tcs.TrySetResult(state);
+            }
+        });
+
+        _ = Assert.IsType<HostLifecycleState.Running>(await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        var exception = Record.Exception(() => controller.ShutdownSynchronously());
+        Assert.Null(exception);
+        Assert.Equal(1, fakeHost.ShutdownCount);
+        Assert.Equal(1, fakeHost.DisposeCount);
+        Assert.Null(controller.ActiveHost);
+    }
+
+    [Fact]
+    public async Task AppLifecycleController_ShutdownSynchronously_DoesNotThrowOnInvalidTimeout()
+    {
+        var fakeHost = new FakeHost();
+        var tcs = new TaskCompletionSource<HostLifecycleState>();
+        using var controller = new AppLifecycleController(ImmediateUiDispatcher.Instance, () => fakeHost);
+
+        controller.Start(state =>
+        {
+            if (state is not HostLifecycleState.Starting)
+            {
+                tcs.TrySetResult(state);
+            }
+        });
+
+        _ = Assert.IsType<HostLifecycleState.Running>(await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        var exception = Record.Exception(() => controller.ShutdownSynchronously(TimeSpan.FromSeconds(-2)));
+        Assert.Null(exception);
+        Assert.Null(controller.ActiveHost);
+    }
+
+    [Fact]
+    public async Task HistoryStore_GetPasteDetailAsync_ReturnsNullOnNonCrossPasteException()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost
+        {
+            OnGetPasteDetail = _ => throw new ObjectDisposedException("CrossPasteHost"),
+        };
+        using var store = new HistoryStore(dispatcher);
+        store.Attach(host);
+
+        var detail = await store.GetPasteDetailAsync(42);
+        Assert.Null(detail);
+        Assert.Null(store.LastError);
+
+        // CrossPasteException continues to populate LastError while returning null.
+        host.OnGetPasteDetail = _ => throw new CrossPasteException.InvalidInput("paste_missing");
+        var detailAfterFfiError = await store.GetPasteDetailAsync(42);
+        Assert.Null(detailAfterFfiError);
+        Assert.Contains("paste_missing", store.LastError);
     }
 
     [Fact]
