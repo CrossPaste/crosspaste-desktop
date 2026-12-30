@@ -622,16 +622,16 @@ mod tests {
                 .is_none()
         );
 
-        // A spoofed tiny declared `size` cannot bypass the actual payload length check.
-        let mut spoofed_item = create::html(vec![], "y".repeat(90), Some(extra.clone()));
-        spoofed_item.size = 1;
-        let mut spoofed = PasteData {
-            paste_appear_item: Some(PasteItem::Html(spoofed_item)),
+        // An underreported declared `size` cannot override the actual payload length check.
+        let mut underreported_item = create::html(vec![], "y".repeat(90), Some(extra.clone()));
+        underreported_item.size = 1;
+        let mut underreported = PasteData {
+            paste_appear_item: Some(PasteItem::Html(underreported_item)),
             ..PasteData::default()
         };
-        sanitize_native_formats_in_paste_with_non_file_limit(&mut spoofed, 100);
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut underreported, 100);
         assert!(
-            spoofed
+            underreported
                 .paste_appear_item
                 .as_ref()
                 .unwrap()
