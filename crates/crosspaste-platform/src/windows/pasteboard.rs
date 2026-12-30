@@ -1206,15 +1206,20 @@ fn run_listener_thread(
     ready_tx: mpsc::SyncSender<Result<isize, String>>,
 ) {
     let class_name = ensure_listener_window_class();
-    let state = Box::new(ListenerState {
+    let mut pending_state: Option<Box<ListenerState>> = Some(Box::new(ListenerState {
         on_change,
         app_name_cache,
         last_event_source,
-    });
-    let state_ptr = Box::into_raw(state);
+    }));
+    let pending_ptr: *mut Option<Box<ListenerState>> = &mut pending_state;
 
-    // SAFETY: `state_ptr` is stored in `GWLP_USERDATA` on `WM_NCCREATE` and reclaimed on
-    // `WM_NCDESTROY`. If `CreateWindowExW` fails before `WM_NCCREATE`, we reclaim it below.
+    // SAFETY: `pending_state` lives on this stack frame for the entire synchronous
+    // `CreateWindowExW` call. On `WM_NCCREATE`, after `DefWindowProcW` succeeds,
+    // `listener_wnd_proc` `.take()`s ownership out of `pending_state` and stores the raw pointer
+    // in `GWLP_USERDATA` for `WM_NCDESTROY` to reclaim. If `CreateWindowExW` fails before
+    // ownership is transferred, `pending_state` drops the `Box<ListenerState>` automatically on
+    // return; if ownership was already transferred and creation later aborts, `WM_NCDESTROY`
+    // reclaims `GWLP_USERDATA` while `pending_state` is `None` (no double-free).
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1228,19 +1233,17 @@ fn run_listener_thread(
             Some(HWND_MESSAGE),
             None,
             None,
-            Some(state_ptr.cast()),
+            Some(pending_ptr.cast()),
         )
     };
 
     let hwnd = match hwnd {
         Ok(hwnd) if !hwnd.is_invalid() => hwnd,
         Ok(_) => {
-            unsafe { drop(Box::from_raw(state_ptr)) };
             let _ = ready_tx.send(Err("CreateWindowExW returned invalid HWND".into()));
             return;
         }
         Err(e) => {
-            unsafe { drop(Box::from_raw(state_ptr)) };
             let _ = ready_tx.send(Err(format!("CreateWindowExW failed: {e}")));
             return;
         }
@@ -1273,11 +1276,24 @@ unsafe extern "system" fn listener_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_NCCREATE => {
-            let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-            if !create.lpCreateParams.is_null() {
-                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize) };
+            let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            if result.0 != 0 {
+                let create_ptr = lparam.0 as *const CREATESTRUCTW;
+                if !create_ptr.is_null() {
+                    // SAFETY: `lparam` points to a valid `CREATESTRUCTW` during `WM_NCCREATE`,
+                    // and `lpCreateParams` points to `run_listener_thread`'s stack
+                    // `Option<Box<ListenerState>>`.
+                    let create = unsafe { &*create_ptr };
+                    let pending_ptr = create.lpCreateParams.cast::<Option<Box<ListenerState>>>();
+                    if !pending_ptr.is_null()
+                        && let Some(state) = unsafe { (*pending_ptr).take() }
+                    {
+                        let state_ptr = Box::into_raw(state);
+                        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
+                    }
+                }
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            result
         }
         WM_CLIPBOARDUPDATE => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ListenerState;
