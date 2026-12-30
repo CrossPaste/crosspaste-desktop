@@ -36,6 +36,9 @@ pub struct PairingSession {
     pub mode: PairingMode,
     /// Present for [`PairingMode::Qr`] sessions: the 8-byte `qid` bound into `negotiated_capabilities`.
     pub qr_token_id: Option<[u8; QR_TOKEN_ID_SIZE]>,
+    /// Present for acceptor-role [`PairingMode::Qr`] sessions: the `QrTokenService` generation
+    /// that issued `qr_token_id`, used to reject sessions across stop/restart cycles.
+    pub qr_generation: Option<u64>,
     pub request_id: String,
     pub peer_app_instance_id: String,
     pub peer_display_name: String,

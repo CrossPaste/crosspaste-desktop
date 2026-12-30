@@ -128,10 +128,50 @@ impl PairingSessionStore {
 
     /// `PeerConfirmed` → `Committing`; the evidence check is the transition's.
     pub async fn begin_commit(&self, session_id: &str) -> PairingSessionTransitionResult {
-        self.transition(session_id, &[PeerConfirmed], |current| PairingSession {
-            state: Committing,
-            ..current.clone()
+        self.begin_commit_if(session_id, async |_| true).await
+    }
+
+    /// `PeerConfirmed` → `Committing` guarded under the per-session gate lock so QR slot
+    /// permission and single-use commit ownership can be verified atomically before entering
+    /// `Committing`.
+    pub async fn begin_commit_if(
+        &self,
+        session_id: &str,
+        before_transition: impl AsyncFnOnce(&PairingSession) -> bool,
+    ) -> PairingSessionTransitionResult {
+        self.guarded_transition(session_id, &[PeerConfirmed], before_transition, |current| {
+            PairingSession {
+                state: Committing,
+                ..current.clone()
+            }
         })
+        .await
+    }
+
+    /// Cancels `session_id` only while it is still in a pre-commit state (`IntentReceived`,
+    /// `PinAvailable`, `PakeNegotiating`, or `PeerConfirmed`), never aborting a session that has
+    /// already entered `Committing` or reached a terminal state.
+    pub async fn cancel_pre_commit(&self, session_id: &str) -> PairingSessionTransitionResult {
+        self.cancel_pre_commit_if(session_id, async |_| true).await
+    }
+
+    /// Guarded variant of [`Self::cancel_pre_commit`] that runs `before_transition` under the
+    /// per-session gate lock so callers can atomically re-verify preconditions (such as QR slot
+    /// permission) without cancelling a session that already entered `Committing`.
+    pub async fn cancel_pre_commit_if(
+        &self,
+        session_id: &str,
+        before_transition: impl AsyncFnOnce(&PairingSession) -> bool,
+    ) -> PairingSessionTransitionResult {
+        self.guarded_transition(
+            session_id,
+            &super::PRE_COMMIT_STATES,
+            before_transition,
+            |current| PairingSession {
+                state: Cancelled,
+                ..current.clone()
+            },
+        )
         .await
     }
 

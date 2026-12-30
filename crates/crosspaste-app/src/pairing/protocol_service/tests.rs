@@ -1059,3 +1059,944 @@ async fn start_pairing_advertises_configured_local_display_name() {
     let acceptor_session = acceptor.session_store().get(&session_id).expect("session");
     assert_eq!(acceptor_session.peer_display_name, "DESKTOP-OFFICE");
 }
+
+struct QrAcceptorFixture {
+    acceptor: Arc<PairingProtocolV3Service>,
+    qr_service: Arc<QrTokenService>,
+    secure_io: Arc<crosspaste_storage::secure::SqlSecureDao>,
+}
+
+fn qr_acceptor_fixture(lifetime_millis: i64, grace_millis: i64) -> QrAcceptorFixture {
+    use crosspaste_core::platform::Platform;
+    use crosspaste_crypto::pairing::key_fingerprint;
+    use crosspaste_storage::Database;
+    use crosspaste_storage::secure::SqlSecureDao;
+
+    use crate::app_info_factory::create_app_info;
+    use crate::endpoint_info_factory::EndpointInfoFactory;
+    use crate::net::network_interface::{
+        DiscoverySelection, NetworkInterfaceInfo, NetworkInterfaceService,
+    };
+    use crate::net::sync_info_factory::SyncInfoFactory;
+    use crate::pairing::acceptance_window::WindowOpenSource;
+    use crate::pairing::qr_token_service::QrTokenService;
+
+    let clock = crate::pairing::system_clock();
+    let secure_io = Arc::new(SqlSecureDao::new(Arc::new(
+        Database::open_in_memory().unwrap(),
+    )));
+    let acceptor_keys = Arc::new(SecureKeyPair::generate());
+    let sign_fp = key_fingerprint::sha256(&acceptor_keys.sign_public_key_bytes());
+    let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+        DiscoverySelection {
+            enable_discovery: true,
+            network_interfaces: Vec::new(),
+        },
+        Box::new(|| {
+            vec![NetworkInterfaceInfo {
+                name: "en0".into(),
+                host_address: "192.168.1.42".into(),
+                network_prefix_length: 24,
+                is_likely_virtual: false,
+                kind: Default::default(),
+            }]
+        }),
+    ));
+    let (_port_tx, port_rx) = tokio::sync::watch::channel(13129u16);
+    let endpoint = EndpointInfoFactory::new(
+        port_rx,
+        Platform {
+            name: Platform::MACOS.into(),
+            arch: "aarch64".into(),
+            bit_mode: 64,
+            version: "15.0".into(),
+        },
+    );
+    let sync_info_factory = Arc::new(SyncInfoFactory::new(
+        create_app_info(ACCEPTOR_ID.into()),
+        endpoint,
+    ));
+    let qr_service = Arc::new(
+        QrTokenService::with_lifetime(
+            interfaces,
+            sync_info_factory,
+            lifetime_millis,
+            clock.clone(),
+        )
+        .with_grace_millis(grace_millis)
+        .with_sign_key_fingerprint(sign_fp),
+    );
+    let window = Arc::new(PairingAcceptanceWindow::with_defaults(clock.clone()));
+    window.open(WindowOpenSource::Local, 60_000);
+    let acceptor = Arc::new(
+        PairingProtocolV3Service::new(
+            AppInfo {
+                app_instance_id: ACCEPTOR_ID.into(),
+                app_version: "3.0.0".into(),
+                app_revision: "Unknown".into(),
+                user_name: "Acceptor".into(),
+                pairing_version: Some(3),
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
+            },
+            Arc::new(PeerTransport::default()),
+            Arc::new(Spake2PakeProvider::new()),
+            Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
+            Arc::new(PairingRateLimiter::with_defaults(clock.clone())),
+            Arc::new(SecureStore::new(acceptor_keys, secure_io.clone())),
+            Arc::new(PairingSessionStore::with_defaults(clock.clone())),
+            window,
+            Arc::new(|| true),
+            PairingV3Timings::default(),
+            clock,
+        )
+        .with_qr_token_service(qr_service.clone()),
+    );
+    QrAcceptorFixture {
+        acceptor,
+        qr_service,
+        secure_io,
+    }
+}
+
+async fn wait_for_next_qr_slot(
+    qr_service: &QrTokenService,
+    previous: Option<[u8; QR_TOKEN_ID_SIZE]>,
+) -> crate::pairing::qr_token_service::ActiveQrSecret {
+    let mut rx = qr_service.subscribe();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(slot) = qr_service.current_qr_slot_for_test()
+                && previous.is_none_or(|prev| slot.qr_token_id != prev)
+            {
+                return slot;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("active QR slot")
+}
+
+struct QrPeerHelper {
+    id: String,
+    keys: Arc<SecureKeyPair>,
+    pake_provider: Arc<Spake2PakeProvider>,
+}
+
+impl QrPeerHelper {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            keys: Arc::new(SecureKeyPair::generate()),
+            pake_provider: Arc::new(Spake2PakeProvider::new()),
+        }
+    }
+
+    fn signed_qr_intent(
+        &self,
+        qr_token_id: [u8; QR_TOKEN_ID_SIZE],
+    ) -> crosspaste_core::dto::pairing_v3::PairingQrIntentV3 {
+        use crosspaste_crypto::pairing::transcript_codec::encode_qr_intent_signature_payload;
+        use crosspaste_crypto::pairing::{NONCE_SIZE, PROTOCOL_VERSION, REQUEST_ID_SIZE};
+        use crosspaste_crypto::random_bytes;
+
+        let mut intent = crosspaste_core::dto::pairing_v3::PairingQrIntentV3 {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: random_bytes(REQUEST_ID_SIZE),
+            initiator_app_instance_id: self.id.clone(),
+            target_app_instance_id: ACCEPTOR_ID.into(),
+            initiator_display_name: format!("Phone {}", self.id),
+            initiator_sign_public_key: self.keys.sign_public_key_bytes(),
+            initiator_crypt_public_key: self.keys.crypt_public_key_bytes(),
+            initiator_nonce: random_bytes(NONCE_SIZE),
+            supported_ciphersuites: vec![self.pake_provider.ciphersuite().to_owned()],
+            qr_token_id: qr_token_id.to_vec(),
+            signature: Vec::new(),
+            initiator_tls_spki_sha256: None,
+        };
+        intent.signature = sign_data(
+            &self.keys.sign.secret,
+            &encode_qr_intent_signature_payload(&intent),
+        );
+        intent
+    }
+
+    fn build_proof_and_commit(
+        &self,
+        intent: &crosspaste_core::dto::pairing_v3::PairingQrIntentV3,
+        offer: &PairingOfferV3,
+        qr_secret: &str,
+        qr_token_id: &[u8; QR_TOKEN_ID_SIZE],
+    ) -> (PairingProofV3, PairingCommitV3) {
+        use crosspaste_crypto::pairing::key_schedule::{
+            commit_mac, derive_session_keys, initiator_confirmation,
+        };
+        use crosspaste_crypto::pairing::transcript_codec::{
+            encode_pin_context, offer_hash, pairing_v3_qr_capability, qr_intent_hash,
+            transcript_hash,
+        };
+        use crosspaste_crypto::pairing::{PROTOCOL_VERSION, PairingTranscript, PakeContext};
+
+        let pin_context = encode_pin_context(
+            &offer.session_id,
+            offer.token_generation,
+            ACCEPTOR_ID,
+            &self.id,
+            &offer.acceptor_sign_public_key,
+            &offer.acceptor_crypt_public_key,
+            &self.keys.sign_public_key_bytes(),
+            &self.keys.crypt_public_key_bytes(),
+        );
+        let context = PakeContext::new(
+            &offer.session_id,
+            self.id.clone(),
+            ACCEPTOR_ID.into(),
+            pin_context,
+        )
+        .unwrap();
+        let pake = self
+            .pake_provider
+            .create_session(PakeRole::Initiator, qr_secret, &context)
+            .unwrap();
+        let local_share = pake.local_share().to_vec();
+        let shared_secret = pake
+            .derive_shared_secret(&offer.acceptor_pake_share)
+            .unwrap();
+        let transcript = PairingTranscript {
+            protocol_version: PROTOCOL_VERSION,
+            selected_ciphersuite: offer.selected_ciphersuite.clone(),
+            session_id: offer.session_id.clone(),
+            token_generation: offer.token_generation,
+            initiator_app_instance_id: self.id.clone(),
+            acceptor_app_instance_id: ACCEPTOR_ID.into(),
+            initiator_nonce: intent.initiator_nonce.clone(),
+            acceptor_nonce: offer.acceptor_nonce.clone(),
+            initiator_sign_public_key: self.keys.sign_public_key_bytes(),
+            initiator_crypt_public_key: self.keys.crypt_public_key_bytes(),
+            acceptor_sign_public_key: offer.acceptor_sign_public_key.clone(),
+            acceptor_crypt_public_key: offer.acceptor_crypt_public_key.clone(),
+            initiator_pake_share: local_share.clone(),
+            acceptor_pake_share: offer.acceptor_pake_share.clone(),
+            intent_hash: qr_intent_hash(intent).to_vec(),
+            offer_hash: offer_hash(offer).to_vec(),
+            negotiated_capabilities: vec![pairing_v3_qr_capability(qr_token_id)],
+        };
+        let hash = transcript_hash(&transcript);
+        let keys = derive_session_keys(&hash, shared_secret.as_slice());
+        let proof = PairingProofV3 {
+            session_id: offer.session_id.clone(),
+            token_generation: offer.token_generation,
+            initiator_pake_share: local_share,
+            transcript_hash: hash.to_vec(),
+            initiator_key_confirmation: initiator_confirmation(&keys, &hash).to_vec(),
+            initiator_identity_signature: sign_data(
+                &self.keys.sign.secret,
+                &identity_signature_payload(PakeRole::Initiator, &hash),
+            ),
+        };
+        let commit = PairingCommitV3 {
+            session_id: offer.session_id.clone(),
+            transcript_hash: hash.to_vec(),
+            commit_mac: commit_mac(&keys, &hash).to_vec(),
+        };
+        (proof, commit)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_intent_toctou_rejects_stale_slot_after_consume_failures_and_stop_restart() {
+    use crosspaste_crypto::pairing::key_fingerprint;
+    use crosspaste_crypto::pairing::transcript_codec::qr_intent_hash;
+
+    let f = qr_acceptor_fixture(30_000, 5_000);
+    f.qr_service.start(&tokio::runtime::Handle::current());
+
+    // 1. Pre-read slot invalidated by `consume_and_rotate` before insertion.
+    let slot_consumed = wait_for_next_qr_slot(&f.qr_service, None).await;
+    let peer1 = QrPeerHelper::new("toctou-peer-1");
+    let intent1 = peer1.signed_qr_intent(slot_consumed.qr_token_id);
+    f.qr_service.consume_and_rotate(&slot_consumed.qr_token_id);
+    let err = f
+        .acceptor
+        .create_acceptor_qr_session(
+            &intent1,
+            &qr_intent_hash(&intent1),
+            key_fingerprint::of(&intent1.initiator_sign_public_key),
+            slot_consumed.clone(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, PairingPinExpired);
+    assert!(f.acceptor.session_store().active_sessions().is_empty());
+    assert!(lock(&f.acceptor.acceptor_runtimes).is_empty());
+
+    // 2. Pre-read slot invalidated by 3 proof failures before insertion.
+    let slot_failed = wait_for_next_qr_slot(&f.qr_service, Some(slot_consumed.qr_token_id)).await;
+    let peer2 = QrPeerHelper::new("toctou-peer-2");
+    let intent2 = peer2.signed_qr_intent(slot_failed.qr_token_id);
+    assert!(
+        !f.qr_service
+            .record_qr_proof_failure(&slot_failed.qr_token_id)
+    );
+    assert!(
+        !f.qr_service
+            .record_qr_proof_failure(&slot_failed.qr_token_id)
+    );
+    assert!(
+        f.qr_service
+            .record_qr_proof_failure(&slot_failed.qr_token_id)
+    );
+    let err = f
+        .acceptor
+        .create_acceptor_qr_session(
+            &intent2,
+            &qr_intent_hash(&intent2),
+            key_fingerprint::of(&intent2.initiator_sign_public_key),
+            slot_failed.clone(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, PairingPinExpired);
+    assert!(f.acceptor.session_store().active_sessions().is_empty());
+    assert!(lock(&f.acceptor.acceptor_runtimes).is_empty());
+
+    // 3. Pre-read slot invalidated by `stop()` before insertion.
+    let slot_stopped = wait_for_next_qr_slot(&f.qr_service, Some(slot_failed.qr_token_id)).await;
+    let peer3 = QrPeerHelper::new("toctou-peer-3");
+    let intent3 = peer3.signed_qr_intent(slot_stopped.qr_token_id);
+    f.qr_service.stop();
+    let err = f
+        .acceptor
+        .create_acceptor_qr_session(
+            &intent3,
+            &qr_intent_hash(&intent3),
+            key_fingerprint::of(&intent3.initiator_sign_public_key),
+            slot_stopped.clone(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, PairingDisabled);
+    assert!(f.acceptor.session_store().active_sessions().is_empty());
+    assert!(lock(&f.acceptor.acceptor_runtimes).is_empty());
+
+    // 4. Pre-read slot from previous generation invalidated after `stop()` + `start()`.
+    f.qr_service.start(&tokio::runtime::Handle::current());
+    let _fresh = wait_for_next_qr_slot(&f.qr_service, None).await;
+    let peer4 = QrPeerHelper::new("toctou-peer-4");
+    let intent4 = peer4.signed_qr_intent(slot_stopped.qr_token_id);
+    let err = f
+        .acceptor
+        .create_acceptor_qr_session(
+            &intent4,
+            &qr_intent_hash(&intent4),
+            key_fingerprint::of(&intent4.initiator_sign_public_key),
+            slot_stopped,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, PairingPinExpired);
+    assert!(f.acceptor.session_store().active_sessions().is_empty());
+    assert!(lock(&f.acceptor.acceptor_runtimes).is_empty());
+
+    f.qr_service.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_proof_and_commit_reject_revoked_slots_and_superseded_generations() {
+    let f = qr_acceptor_fixture(30_000, 5_000);
+    f.qr_service.start(&tokio::runtime::Handle::current());
+
+    // --- Proof stage rejections without running async `cancel_*` first ---
+    // 1. `consume_and_rotate` invalidates in-flight session at `handle_proof`.
+    let slot = wait_for_next_qr_slot(&f.qr_service, None).await;
+    let p1 = QrPeerHelper::new("proof-consume");
+    let i1 = p1.signed_qr_intent(slot.qr_token_id);
+    let o1 = f
+        .acceptor
+        .handle_qr_intent(&i1, &p1.id, Some("10.0.0.10"))
+        .await
+        .unwrap();
+    let (proof1, _) = p1.build_proof_and_commit(&i1, &o1, &slot.secret, &slot.qr_token_id);
+    f.qr_service.consume_and_rotate(&slot.qr_token_id);
+    assert_eq!(
+        f.acceptor
+            .handle_proof(&proof1, &p1.id, Some("10.0.0.10"))
+            .await,
+        Err(PairingPinExpired)
+    );
+    assert_eq!(
+        f.acceptor
+            .session_store()
+            .get(&hex(&o1.session_id))
+            .unwrap()
+            .state,
+        Cancelled
+    );
+
+    // 2. 3 proof failures invalidate another pre-opened session at `handle_proof`.
+    let slot2 = wait_for_next_qr_slot(&f.qr_service, Some(slot.qr_token_id)).await;
+    let p2 = QrPeerHelper::new("proof-3fail");
+    let i2 = p2.signed_qr_intent(slot2.qr_token_id);
+    let o2 = f
+        .acceptor
+        .handle_qr_intent(&i2, &p2.id, Some("10.0.0.11"))
+        .await
+        .unwrap();
+    let (proof2, _) = p2.build_proof_and_commit(&i2, &o2, &slot2.secret, &slot2.qr_token_id);
+    assert!(!f.qr_service.record_qr_proof_failure(&slot2.qr_token_id));
+    assert!(!f.qr_service.record_qr_proof_failure(&slot2.qr_token_id));
+    assert!(f.qr_service.record_qr_proof_failure(&slot2.qr_token_id));
+    assert_eq!(
+        f.acceptor
+            .handle_proof(&proof2, &p2.id, Some("10.0.0.11"))
+            .await,
+        Err(PairingPinExpired)
+    );
+    assert_eq!(
+        f.acceptor
+            .session_store()
+            .get(&hex(&o2.session_id))
+            .unwrap()
+            .state,
+        Cancelled
+    );
+
+    // 3. `stop()` + `start()` (generation bump) invalidates pre-opened session at `handle_proof`.
+    let slot3 = wait_for_next_qr_slot(&f.qr_service, Some(slot2.qr_token_id)).await;
+    let p3 = QrPeerHelper::new("proof-restart");
+    let i3 = p3.signed_qr_intent(slot3.qr_token_id);
+    let o3 = f
+        .acceptor
+        .handle_qr_intent(&i3, &p3.id, Some("10.0.0.12"))
+        .await
+        .unwrap();
+    let (proof3, _) = p3.build_proof_and_commit(&i3, &o3, &slot3.secret, &slot3.qr_token_id);
+    f.qr_service.stop();
+    f.qr_service.start(&tokio::runtime::Handle::current());
+    let _ = wait_for_next_qr_slot(&f.qr_service, None).await;
+    assert_eq!(
+        f.acceptor
+            .handle_proof(&proof3, &p3.id, Some("10.0.0.12"))
+            .await,
+        Err(PairingPinExpired)
+    );
+    assert_eq!(
+        f.acceptor
+            .session_store()
+            .get(&hex(&o3.session_id))
+            .unwrap()
+            .state,
+        Cancelled
+    );
+
+    // --- Commit stage (`PeerConfirmed -> Committing`) rejections without `cancel_*` ---
+    // 4. `stop()` right before `handle_commit` rejects with `PairingDisabled`.
+    let slot4 = wait_for_next_qr_slot(&f.qr_service, None).await;
+    let p4 = QrPeerHelper::new("commit-stop");
+    let i4 = p4.signed_qr_intent(slot4.qr_token_id);
+    let o4 = f
+        .acceptor
+        .handle_qr_intent(&i4, &p4.id, Some("10.0.0.13"))
+        .await
+        .unwrap();
+    let (proof4, commit4) = p4.build_proof_and_commit(&i4, &o4, &slot4.secret, &slot4.qr_token_id);
+    f.acceptor
+        .handle_proof(&proof4, &p4.id, Some("10.0.0.13"))
+        .await
+        .unwrap();
+    f.qr_service.stop();
+    assert_eq!(
+        f.acceptor.handle_commit(&commit4, &p4.id).await,
+        Err(PairingDisabled)
+    );
+    assert_eq!(
+        f.acceptor
+            .session_store()
+            .get(&hex(&o4.session_id))
+            .unwrap()
+            .state,
+        Cancelled
+    );
+    assert!(f.secure_io.serialized_public_key(&p4.id).unwrap().is_none());
+
+    // 5. `stop()` + `start()` right before `handle_commit` rejects with `PairingPinExpired`.
+    f.qr_service.start(&tokio::runtime::Handle::current());
+    let slot5 = wait_for_next_qr_slot(&f.qr_service, None).await;
+    let p5 = QrPeerHelper::new("commit-restart");
+    let i5 = p5.signed_qr_intent(slot5.qr_token_id);
+    let o5 = f
+        .acceptor
+        .handle_qr_intent(&i5, &p5.id, Some("10.0.0.14"))
+        .await
+        .unwrap();
+    let (proof5, commit5) = p5.build_proof_and_commit(&i5, &o5, &slot5.secret, &slot5.qr_token_id);
+    f.acceptor
+        .handle_proof(&proof5, &p5.id, Some("10.0.0.14"))
+        .await
+        .unwrap();
+    f.qr_service.stop();
+    f.qr_service.start(&tokio::runtime::Handle::current());
+    let _ = wait_for_next_qr_slot(&f.qr_service, None).await;
+    assert_eq!(
+        f.acceptor.handle_commit(&commit5, &p5.id).await,
+        Err(PairingPinExpired)
+    );
+    assert_eq!(
+        f.acceptor
+            .session_store()
+            .get(&hex(&o5.session_id))
+            .unwrap()
+            .state,
+        Cancelled
+    );
+    assert!(f.secure_io.serialized_public_key(&p5.id).unwrap().is_none());
+
+    // 6. `consume_and_rotate` right before `handle_commit` rejects with `PairingPinExpired`.
+    let slot6 = wait_for_next_qr_slot(&f.qr_service, None).await;
+    let p6 = QrPeerHelper::new("commit-consumed");
+    let i6 = p6.signed_qr_intent(slot6.qr_token_id);
+    let o6 = f
+        .acceptor
+        .handle_qr_intent(&i6, &p6.id, Some("10.0.0.15"))
+        .await
+        .unwrap();
+    let (proof6, commit6) = p6.build_proof_and_commit(&i6, &o6, &slot6.secret, &slot6.qr_token_id);
+    f.acceptor
+        .handle_proof(&proof6, &p6.id, Some("10.0.0.15"))
+        .await
+        .unwrap();
+    f.qr_service.consume_and_rotate(&slot6.qr_token_id);
+    assert_eq!(
+        f.acceptor.handle_commit(&commit6, &p6.id).await,
+        Err(PairingPinExpired)
+    );
+    assert_eq!(
+        f.acceptor
+            .session_store()
+            .get(&hex(&o6.session_id))
+            .unwrap()
+            .state,
+        Cancelled
+    );
+    assert!(f.secure_io.serialized_public_key(&p6.id).unwrap().is_none());
+
+    // 7. 3 proof failures right before `handle_commit` rejects with `PairingPinExpired`.
+    let slot7 = wait_for_next_qr_slot(&f.qr_service, Some(slot6.qr_token_id)).await;
+    let p7 = QrPeerHelper::new("commit-3fail");
+    let i7 = p7.signed_qr_intent(slot7.qr_token_id);
+    let o7 = f
+        .acceptor
+        .handle_qr_intent(&i7, &p7.id, Some("10.0.0.16"))
+        .await
+        .unwrap();
+    let (proof7, commit7) = p7.build_proof_and_commit(&i7, &o7, &slot7.secret, &slot7.qr_token_id);
+    f.acceptor
+        .handle_proof(&proof7, &p7.id, Some("10.0.0.16"))
+        .await
+        .unwrap();
+    assert!(!f.qr_service.record_qr_proof_failure(&slot7.qr_token_id));
+    assert!(!f.qr_service.record_qr_proof_failure(&slot7.qr_token_id));
+    assert!(f.qr_service.record_qr_proof_failure(&slot7.qr_token_id));
+    assert_eq!(
+        f.acceptor.handle_commit(&commit7, &p7.id).await,
+        Err(PairingPinExpired)
+    );
+    assert_eq!(
+        f.acceptor
+            .session_store()
+            .get(&hex(&o7.session_id))
+            .unwrap()
+            .state,
+        Cancelled
+    );
+    assert!(f.secure_io.serialized_public_key(&p7.id).unwrap().is_none());
+
+    f.qr_service.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_concurrent_commits_allow_single_winner_and_idempotent_committing_retry_survives_stop() {
+    let f = qr_acceptor_fixture(30_000, 5_000);
+    f.qr_service.start(&tokio::runtime::Handle::current());
+
+    // 1. Two distinct `PeerConfirmed` sessions on the same `qid` overlap at `handle_commit`:
+    // pause Peer A right after `begin_commit_if` (in `Committing`, before persistence or
+    // `cancel_qr_sessions_for_token` runs) and prove Peer B is atomically rejected by
+    // `try_claim_qr_commit` before Peer A finishes persisting.
+    let slot = wait_for_next_qr_slot(&f.qr_service, None).await;
+    let peer_a = QrPeerHelper::new("race-peer-a");
+    let peer_b = QrPeerHelper::new("race-peer-b");
+    let intent_a = peer_a.signed_qr_intent(slot.qr_token_id);
+    let intent_b = peer_b.signed_qr_intent(slot.qr_token_id);
+    let offer_a = f
+        .acceptor
+        .handle_qr_intent(&intent_a, &peer_a.id, Some("10.0.0.21"))
+        .await
+        .unwrap();
+    let offer_b = f
+        .acceptor
+        .handle_qr_intent(&intent_b, &peer_b.id, Some("10.0.0.22"))
+        .await
+        .unwrap();
+    let (proof_a, commit_a) =
+        peer_a.build_proof_and_commit(&intent_a, &offer_a, &slot.secret, &slot.qr_token_id);
+    let (proof_b, commit_b) =
+        peer_b.build_proof_and_commit(&intent_b, &offer_b, &slot.secret, &slot.qr_token_id);
+    f.acceptor
+        .handle_proof(&proof_a, &peer_a.id, Some("10.0.0.21"))
+        .await
+        .unwrap();
+    f.acceptor
+        .handle_proof(&proof_b, &peer_b.id, Some("10.0.0.22"))
+        .await
+        .unwrap();
+
+    let sid_a = hex(&offer_a.session_id);
+    let sid_b = hex(&offer_b.session_id);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *lock(&f.acceptor.after_begin_commit_pause) = Some(TestCommitPause {
+        session_id: sid_a.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+
+    let acceptor_a = f.acceptor.clone();
+    let peer_a_id = peer_a.id.clone();
+    let task_a = tokio::spawn(async move { acceptor_a.handle_commit(&commit_a, &peer_a_id).await });
+    entered.notified().await;
+
+    // Peer A is paused in `Committing` (not persisted yet, and `cancel_qr_sessions_for_token`
+    // has NOT run yet so Peer B is still `PeerConfirmed`).
+    assert_eq!(
+        f.acceptor.session_store().get(&sid_a).unwrap().state,
+        Committing
+    );
+    assert_eq!(
+        f.acceptor.session_store().get(&sid_b).unwrap().state,
+        PeerConfirmed
+    );
+    assert!(
+        f.secure_io
+            .serialized_public_key(&peer_a.id)
+            .unwrap()
+            .is_none()
+    );
+
+    // Peer B attempts to commit while Peer A is still in `Committing`: atomic commit claim MUST
+    // reject Peer B immediately without persisting its key.
+    assert_eq!(
+        f.acceptor.handle_commit(&commit_b, &peer_b.id).await,
+        Err(PairingPinExpired)
+    );
+    assert_eq!(
+        f.acceptor.session_store().get(&sid_b).unwrap().state,
+        Cancelled
+    );
+    assert!(
+        f.secure_io
+            .serialized_public_key(&peer_b.id)
+            .unwrap()
+            .is_none()
+    );
+
+    // Release Peer A and verify it completes persistence cleanly.
+    release.notify_one();
+    task_a
+        .await
+        .unwrap()
+        .expect("Peer A claimed commit ownership and must succeed");
+    assert_eq!(
+        f.acceptor.session_store().get(&sid_a).unwrap().state,
+        Trusted
+    );
+    assert!(
+        f.secure_io
+            .serialized_public_key(&peer_a.id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.secure_io
+            .serialized_public_key(&peer_b.id)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. A session that already entered `Committing` (or `Trusted`) still allows idempotent
+    // `handle_commit` retries even after `qr_service.stop()`.
+    let slot2 = wait_for_next_qr_slot(&f.qr_service, Some(slot.qr_token_id)).await;
+    let peer_c = QrPeerHelper::new("committing-retry-peer");
+    let intent_c = peer_c.signed_qr_intent(slot2.qr_token_id);
+    let offer_c = f
+        .acceptor
+        .handle_qr_intent(&intent_c, &peer_c.id, Some("10.0.0.23"))
+        .await
+        .unwrap();
+    let (proof_c, commit_c) =
+        peer_c.build_proof_and_commit(&intent_c, &offer_c, &slot2.secret, &slot2.qr_token_id);
+    f.acceptor
+        .handle_proof(&proof_c, &peer_c.id, Some("10.0.0.23"))
+        .await
+        .unwrap();
+    let sid_c = hex(&offer_c.session_id);
+    assert!(matches!(
+        f.acceptor.session_store().begin_commit(&sid_c).await,
+        crate::pairing::session_store::PairingSessionTransitionResult::Success(_)
+    ));
+
+    // Close the QR page while the session is already `Committing`.
+    f.qr_service.stop();
+    let ack = f
+        .acceptor
+        .handle_commit(&commit_c, &peer_c.id)
+        .await
+        .expect("already-Committing session must complete even after QR stop");
+    assert_eq!(
+        f.acceptor.session_store().get(&sid_c).unwrap().state,
+        Trusted
+    );
+    assert!(
+        f.secure_io
+            .serialized_public_key(&peer_c.id)
+            .unwrap()
+            .is_some()
+    );
+    // Idempotent retry in `Trusted` state after `stop()` must also return the exact same receipt.
+    assert_eq!(
+        f.acceptor.handle_commit(&commit_c, &peer_c.id).await,
+        Ok(ack)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_session_opened_before_grace_expiry_still_completes_proof_and_commit() {
+    let f = qr_acceptor_fixture(80, 40);
+    f.qr_service.start(&tokio::runtime::Handle::current());
+
+    let slot = wait_for_next_qr_slot(&f.qr_service, None).await;
+    let peer = QrPeerHelper::new("grace-boundary-peer");
+    let intent = peer.signed_qr_intent(slot.qr_token_id);
+    let offer = f
+        .acceptor
+        .handle_qr_intent(&intent, &peer.id, Some("10.0.0.30"))
+        .await
+        .unwrap();
+    let (proof, commit) =
+        peer.build_proof_and_commit(&intent, &offer, &slot.secret, &slot.qr_token_id);
+
+    // Wait for natural rotation + natural 40ms grace expiry (no explicit revocation).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if f.qr_service.lookup_qr_secret(&slot.qr_token_id).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("slot naturally expired past grace");
+
+    f.acceptor
+        .handle_proof(&proof, &peer.id, Some("10.0.0.30"))
+        .await
+        .expect("natural grace expiry must not break proof for already-opened session");
+    f.acceptor
+        .handle_commit(&commit, &peer.id)
+        .await
+        .expect("natural grace expiry must not break commit for already-opened session");
+    assert!(
+        f.secure_io
+            .serialized_public_key(&peer.id)
+            .unwrap()
+            .is_some()
+    );
+    f.qr_service.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_peer_already_active_replacement_never_cancels_committing_session() {
+    let f = qr_acceptor_fixture(200, 5_000);
+    f.qr_service.start(&tokio::runtime::Handle::current());
+
+    let slot1 = wait_for_next_qr_slot(&f.qr_service, None).await;
+    let peer = QrPeerHelper::new("same-peer-committing");
+    let intent1 = peer.signed_qr_intent(slot1.qr_token_id);
+    let offer1 = f
+        .acceptor
+        .handle_qr_intent(&intent1, &peer.id, Some("10.0.0.31"))
+        .await
+        .unwrap();
+    let (proof1, commit1) =
+        peer.build_proof_and_commit(&intent1, &offer1, &slot1.secret, &slot1.qr_token_id);
+    f.acceptor
+        .handle_proof(&proof1, &peer.id, Some("10.0.0.31"))
+        .await
+        .unwrap();
+
+    // Wait for a normal rotation so a fresh valid `slot2` is active while `session1` prepares to
+    // commit on `slot1`.
+    let slot2 = wait_for_next_qr_slot(&f.qr_service, Some(slot1.qr_token_id)).await;
+    let sid1 = hex(&offer1.session_id);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *lock(&f.acceptor.after_begin_commit_pause) = Some(TestCommitPause {
+        session_id: sid1.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+
+    let acceptor_commit = f.acceptor.clone();
+    let peer_id = peer.id.clone();
+    let commit_task =
+        tokio::spawn(async move { acceptor_commit.handle_commit(&commit1, &peer_id).await });
+    entered.notified().await;
+    assert_eq!(
+        f.acceptor.session_store().get(&sid1).unwrap().state,
+        Committing
+    );
+
+    // A fresh `qr/intent` from the SAME peer on valid `slot2` hits `PeerAlreadyActive(session1)`:
+    // it MUST NOT cancel `session1` while `session1` is `Committing`.
+    let intent2 = peer.signed_qr_intent(slot2.qr_token_id);
+    assert_eq!(
+        f.acceptor
+            .handle_qr_intent(&intent2, &peer.id, Some("10.0.0.31"))
+            .await,
+        Err(PairingInvalidState)
+    );
+    assert_eq!(
+        f.acceptor.session_store().get(&sid1).unwrap().state,
+        Committing
+    );
+
+    release.notify_one();
+    commit_task
+        .await
+        .unwrap()
+        .expect("Committing session must finish undisturbed");
+    assert_eq!(
+        f.acceptor.session_store().get(&sid1).unwrap().state,
+        Trusted
+    );
+    assert!(
+        f.secure_io
+            .serialized_public_key(&peer.id)
+            .unwrap()
+            .is_some()
+    );
+    f.qr_service.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_third_proof_failure_after_grace_slot_expiry_still_revokes_slot_and_cancels_peers() {
+    let f = qr_acceptor_fixture(500, 80);
+    f.qr_service.start(&tokio::runtime::Handle::current());
+
+    let slot1 = wait_for_next_qr_slot(&f.qr_service, None).await;
+    let wrong_secret = crosspaste_core::net::qr_uri::encode_qr_secret(&[0xEE; 16]);
+
+    // Open 4 sessions against `slot1` while it is active.
+    let p1 = QrPeerHelper::new("grace-fail-1");
+    let p2 = QrPeerHelper::new("grace-fail-2");
+    let p3 = QrPeerHelper::new("grace-fail-3");
+    let p4 = QrPeerHelper::new("grace-fail-4");
+    let i1 = p1.signed_qr_intent(slot1.qr_token_id);
+    let i2 = p2.signed_qr_intent(slot1.qr_token_id);
+    let i3 = p3.signed_qr_intent(slot1.qr_token_id);
+    let i4 = p4.signed_qr_intent(slot1.qr_token_id);
+    let o1 = f
+        .acceptor
+        .handle_qr_intent(&i1, &p1.id, Some("10.0.0.41"))
+        .await
+        .unwrap();
+    let o2 = f
+        .acceptor
+        .handle_qr_intent(&i2, &p2.id, Some("10.0.0.42"))
+        .await
+        .unwrap();
+    let o3 = f
+        .acceptor
+        .handle_qr_intent(&i3, &p3.id, Some("10.0.0.43"))
+        .await
+        .unwrap();
+    let o4 = f
+        .acceptor
+        .handle_qr_intent(&i4, &p4.id, Some("10.0.0.44"))
+        .await
+        .unwrap();
+
+    // First 2 wrong-secret proofs fail before `slot1`'s grace window expires.
+    let (bad_p1, _) = p1.build_proof_and_commit(&i1, &o1, &wrong_secret, &slot1.qr_token_id);
+    let (bad_p2, _) = p2.build_proof_and_commit(&i2, &o2, &wrong_secret, &slot1.qr_token_id);
+    assert_eq!(
+        f.acceptor
+            .handle_proof(&bad_p1, &p1.id, Some("10.0.0.41"))
+            .await,
+        Err(PairingProofInvalid)
+    );
+    assert_eq!(
+        f.acceptor
+            .handle_proof(&bad_p2, &p2.id, Some("10.0.0.42"))
+            .await,
+        Err(PairingProofInvalid)
+    );
+
+    // Wait for natural rotation + grace expiry so `grace_slot` is cleared by `lookup_qr_secret`.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if f.qr_service.lookup_qr_secret(&slot1.qr_token_id).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("slot1 expired past grace");
+    let newer_slot = f.qr_service.current_qr_slot_for_test().expect("newer slot");
+    assert_ne!(newer_slot.qr_token_id, slot1.qr_token_id);
+    assert!(
+        f.qr_service
+            .is_qr_session_permitted(&slot1.qr_token_id, slot1.generation)
+    );
+
+    // 3rd wrong-secret proof arrives after `grace_slot` was cleared: must still trigger slot
+    // revocation and cancel the remaining pre-opened session (`p4`).
+    let (bad_p3, _) = p3.build_proof_and_commit(&i3, &o3, &wrong_secret, &slot1.qr_token_id);
+    assert_eq!(
+        f.acceptor
+            .handle_proof(&bad_p3, &p3.id, Some("10.0.0.43"))
+            .await,
+        Err(PairingProofInvalid)
+    );
+    assert!(
+        !f.qr_service
+            .is_qr_session_permitted(&slot1.qr_token_id, slot1.generation)
+    );
+    assert_eq!(
+        f.acceptor
+            .session_store()
+            .get(&hex(&o4.session_id))
+            .unwrap()
+            .state,
+        Cancelled
+    );
+    let (good_p4, _) = p4.build_proof_and_commit(&i4, &o4, &slot1.secret, &slot1.qr_token_id);
+    assert_eq!(
+        f.acceptor
+            .handle_proof(&good_p4, &p4.id, Some("10.0.0.44"))
+            .await,
+        Err(PairingCancelled)
+    );
+    // Newer active slot remains intact.
+    assert!(
+        f.qr_service
+            .is_qr_session_permitted(&newer_slot.qr_token_id, newer_slot.generation)
+    );
+    f.qr_service.stop();
+}
