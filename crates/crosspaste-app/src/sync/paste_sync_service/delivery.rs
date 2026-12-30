@@ -162,6 +162,15 @@ impl PasteSyncService {
     }
 
     pub async fn send_local(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
+        self.send_local_with_policy(paste_id, peer, true).await
+    }
+
+    pub async fn send_local_with_policy(
+        &self,
+        paste_id: i64,
+        peer: &str,
+        override_auto_sync_filters: bool,
+    ) -> ClientApiResult<()> {
         let dao = self.dao.clone();
         let peers = self.peers.clone();
         let peer_id = peer.to_owned();
@@ -174,10 +183,17 @@ impl PasteSyncService {
         .await
         .map_err(storage_error)?
         .map_err(storage_error)?;
-        // Explicit manual sync overrides auto-sync content-type and file-size filters;
-        // per-device `allow_send` is still enforced by `self.send` -> `select_delivery_route`.
+        // Explicit human manual sends override auto-sync content-type and file-size filters;
+        // unauthenticated MCP callers pass `override_auto_sync_filters = false` to enforce live
+        // sync policy. Per-device `allow_send` is always enforced by `self.send`.
         let (paste, info) =
             validate_send_local_request(paste.as_ref(), info.as_ref()).map_err(fail)?;
+        if !override_auto_sync_filters && !self.live_paste_sync_config().allows_paste(paste) {
+            return Err(ClientApiError::with_code(
+                Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+                "Sync blocked by configured content type or file size policy",
+            ));
+        }
         self.send(paste, info, &[self.local_id.clone(), peer.to_owned()])
             .await
     }

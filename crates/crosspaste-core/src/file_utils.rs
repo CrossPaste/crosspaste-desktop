@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 
 use indexmap::IndexMap;
 
@@ -72,6 +72,218 @@ fn get_single_file_info_tree(path: &Path) -> io::Result<FileInfoTree> {
     let size = get_file_size(path);
     let hash = codec::hash_file(path)?;
     Ok(FileInfoTree::File { size, hash })
+}
+
+/// Resource bounds for [`get_file_info_tree_bounded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileInfoTreeLimits {
+    /// Maximum directory recursion depth relative to the root (`0` = root itself).
+    pub max_depth: usize,
+    /// Maximum total filesystem entries visited (files and directories combined, including root).
+    pub max_entries: usize,
+    /// Maximum size in bytes of any single regular file.
+    pub max_single_file_bytes: u64,
+    /// Maximum cumulative bytes hashed across the entire tree.
+    pub max_total_bytes: u64,
+}
+
+/// Opens `path` for reading without following symbolic links or blocking on FIFOs on Unix.
+fn open_regular_file_no_follow(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        // Windows `OpenOptions` does not offer a safe symlink-only no-follow flag because
+        // `FILE_FLAG_OPEN_REPARSE_POINT` disables cloud-placeholder hydration (e.g. OneDrive
+        // Files On-Demand). Paired with the pre-open `symlink_metadata` check and device-namespace
+        // rejection, callers re-validate the opened handle's `file_type().is_file()`.
+        fs::File::open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::File::open(path)
+    }
+}
+
+fn is_windows_device_namespace(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::DeviceNS(_))
+    )
+}
+
+/// Bounded, symlink-rejecting variant of [`get_file_info_tree`] for local-IPC/MCP inputs.
+///
+/// Rejects symbolic links and special files (FIFOs, device nodes, sockets) both at the root and
+/// inside subdirectories, and enforces depth, entry count, single-file byte, and total-byte caps.
+/// Regular files and regular directory trees within `limits` produce the exact same
+/// [`FileInfoTree`] sizes, ordering, and hashes as [`get_file_info_tree`].
+pub fn get_file_info_tree_bounded(
+    path: &Path,
+    limits: FileInfoTreeLimits,
+) -> io::Result<FileInfoTree> {
+    if is_windows_device_namespace(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Special files are not supported: {}", path.display()),
+        ));
+    }
+    // Strip trailing path separators so POSIX `lstat` does not dereference a trailing-slash
+    // symlink (e.g. `/tmp/link_to_dir/`).
+    let root = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    };
+    let mut walk = BoundedTreeWalk {
+        limits,
+        entries: 0,
+        total_bytes: 0,
+    };
+    walk.visit(&root, 0)
+}
+
+struct BoundedTreeWalk {
+    limits: FileInfoTreeLimits,
+    entries: usize,
+    total_bytes: u64,
+}
+
+impl BoundedTreeWalk {
+    fn visit(&mut self, path: &Path, depth: usize) -> io::Result<FileInfoTree> {
+        if depth > self.limits.max_depth {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Directory depth exceeds maximum allowed depth ({})",
+                    self.limits.max_depth
+                ),
+            ));
+        }
+        if self.entries >= self.limits.max_entries {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Directory tree exceeds maximum allowed entry count ({})",
+                    self.limits.max_entries
+                ),
+            ));
+        }
+        self.entries += 1;
+
+        let metadata = fs::symlink_metadata(path)?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Symbolic links are not supported: {}", path.display()),
+            ));
+        }
+        if file_type.is_dir() {
+            let remaining_entries = self.limits.max_entries.saturating_sub(self.entries);
+            let mut children = Vec::new();
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                if depth >= self.limits.max_depth {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Directory depth exceeds maximum allowed depth ({})",
+                            self.limits.max_depth
+                        ),
+                    ));
+                }
+                if children.len() >= remaining_entries {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Directory tree exceeds maximum allowed entry count ({})",
+                            self.limits.max_entries
+                        ),
+                    ));
+                }
+                children.push(entry);
+            }
+            children.sort_by(|a, b| {
+                a.file_name()
+                    .as_encoded_bytes()
+                    .cmp(b.file_name().as_encoded_bytes())
+            });
+            let mut builder = FileInfoTreeBuilder::default();
+            for child in children {
+                let tree = self.visit(&child.path(), depth + 1)?;
+                builder.add_file_info_tree(child.file_name().to_string_lossy().into_owned(), tree);
+            }
+            Ok(builder.build(path))
+        } else if file_type.is_file() {
+            let meta_len = metadata.len();
+            let remaining_bytes = self.limits.max_total_bytes.saturating_sub(self.total_bytes);
+            if meta_len > self.limits.max_single_file_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "File '{}' ({meta_len} bytes) exceeds maximum allowed single-file size ({} bytes)",
+                        path.display(),
+                        self.limits.max_single_file_bytes
+                    ),
+                ));
+            }
+            if meta_len > remaining_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Total directory size exceeds maximum allowed limit ({} bytes)",
+                        self.limits.max_total_bytes
+                    ),
+                ));
+            }
+            let file = open_regular_file_no_follow(path)?;
+            let open_meta = file.metadata()?;
+            if !open_meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Special files are not supported: {}", path.display()),
+                ));
+            }
+            let open_len = open_meta.len();
+            if open_len > self.limits.max_single_file_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "File '{}' ({open_len} bytes) exceeds maximum allowed single-file size ({} bytes)",
+                        path.display(),
+                        self.limits.max_single_file_bytes
+                    ),
+                ));
+            }
+            if open_len > remaining_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Total directory size exceeds maximum allowed limit ({} bytes)",
+                        self.limits.max_total_bytes
+                    ),
+                ));
+            }
+            let max_allowed = self.limits.max_single_file_bytes.min(remaining_bytes);
+            let (bytes_read, hash) = codec::hash_reader_bounded(file, max_allowed)?;
+            let size = i64::try_from(bytes_read).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "File size overflows i64")
+            })?;
+            self.total_bytes = self.total_bytes.saturating_add(bytes_read);
+            Ok(FileInfoTree::File { size, hash })
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Special files are not supported: {}", path.display()),
+            ))
+        }
+    }
 }
 
 /// Kotlin `FileUtils.getFileSize`: the size without following a link, or 0 when unreadable.
@@ -327,5 +539,137 @@ mod tests {
         assert_eq!(fs::read_to_string(&dest).unwrap(), "linked");
         assert!(copy_path(&dir.path().join("dirLink"), &dir.path().join("copyDir")).is_err());
         assert!(!dir.path().join("copyDir").exists());
+    }
+
+    #[test]
+    fn bounded_file_info_tree_matches_golden_for_regular_trees_and_enforces_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bundle");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.txt"), b"hello").unwrap();
+        fs::write(root.join("sub/b.txt"), b"world!").unwrap();
+        fs::write(root.join("sub/empty.txt"), b"").unwrap();
+
+        let generous = FileInfoTreeLimits {
+            max_depth: 4,
+            max_entries: 16,
+            max_single_file_bytes: 1024,
+            max_total_bytes: 1024,
+        };
+        assert_eq!(
+            get_file_info_tree_bounded(&root, generous).unwrap(),
+            get_file_info_tree(&root).unwrap()
+        );
+        assert_eq!(
+            get_file_info_tree_bounded(&root.join("a.txt"), generous).unwrap(),
+            get_file_info_tree(&root.join("a.txt")).unwrap()
+        );
+
+        // Exceeds max_depth (root=0, sub=1, sub/b.txt=2 > 1).
+        let err = get_file_info_tree_bounded(
+            &root,
+            FileInfoTreeLimits {
+                max_depth: 1,
+                ..generous
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Exceeds max_entries (root + a.txt + sub + b.txt + empty.txt = 5 > 4).
+        let err = get_file_info_tree_bounded(
+            &root,
+            FileInfoTreeLimits {
+                max_entries: 4,
+                ..generous
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Exceeds max_single_file_bytes (b.txt is 6 bytes > 5).
+        let err = get_file_info_tree_bounded(
+            &root,
+            FileInfoTreeLimits {
+                max_single_file_bytes: 5,
+                ..generous
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Exceeds max_total_bytes (5 + 6 = 11 > 10).
+        let err = get_file_info_tree_bounded(
+            &root,
+            FileInfoTreeLimits {
+                max_total_bytes: 10,
+                ..generous
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_file_info_tree_rejects_symlinks_trailing_slash_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_file = dir.path().join("real.txt");
+        fs::write(&target_file, b"payload").unwrap();
+        let target_dir = dir.path().join("real_dir");
+        fs::create_dir(&target_dir).unwrap();
+        fs::write(target_dir.join("inside.txt"), b"inside").unwrap();
+
+        let file_link = dir.path().join("file_link");
+        std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+        let dir_link = dir.path().join("dir_link");
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+
+        let limits = FileInfoTreeLimits {
+            max_depth: 8,
+            max_entries: 64,
+            max_single_file_bytes: 1024 * 1024,
+            max_total_bytes: 1024 * 1024,
+        };
+
+        assert!(get_file_info_tree_bounded(&file_link, limits).is_err());
+        assert!(get_file_info_tree_bounded(&dir_link, limits).is_err());
+        // Trailing slash on a symlink to a directory must still be rejected.
+        let trailing = format!("{}/", dir_link.display());
+        assert!(get_file_info_tree_bounded(Path::new(&trailing), limits).is_err());
+
+        // Symlink inside an otherwise normal directory must be rejected.
+        let nested_dir = dir.path().join("with_symlink");
+        fs::create_dir(&nested_dir).unwrap();
+        fs::write(nested_dir.join("ok.txt"), b"ok").unwrap();
+        std::os::unix::fs::symlink(&target_file, nested_dir.join("escape.txt")).unwrap();
+        assert!(get_file_info_tree_bounded(&nested_dir, limits).is_err());
+
+        // Named pipe (FIFO) must be rejected immediately without blocking.
+        let fifo_path = dir.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should be available on Unix");
+        assert!(status.success());
+        assert!(get_file_info_tree_bounded(&fifo_path, limits).is_err());
+
+        // FIFO inside a directory must also be rejected immediately without blocking.
+        let fifo_dir = dir.path().join("with_fifo");
+        fs::create_dir(&fifo_dir).unwrap();
+        let nested_fifo = fifo_dir.join("inner.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&nested_fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(get_file_info_tree_bounded(&fifo_dir, limits).is_err());
+
+        // Direct open-layer guard (defends against TOCTOU swaps between `symlink_metadata` and
+        // `open`): `O_NOFOLLOW` rejects symlinks and `O_NONBLOCK` never blocks on a writerless FIFO.
+        assert!(open_regular_file_no_follow(&file_link).is_err());
+        if let Ok(fifo_handle) = open_regular_file_no_follow(&fifo_path) {
+            assert!(!fifo_handle.metadata().unwrap().file_type().is_file());
+        }
     }
 }

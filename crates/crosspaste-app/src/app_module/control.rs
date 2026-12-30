@@ -71,12 +71,19 @@ impl ControlSubsystem {
             plugin_repository.plugins_directory(),
         ));
 
-        let mcp_bridge = Arc::new(AppMcpBridge::new(
-            sync.paste_sender(storage),
-            storage.config_manager.clone(),
-            paste.open_graph_scheduler.clone(),
-            paste.clean_scheduler.drain_notifier(),
-        ));
+        let mut mcp_protected_paths = vec![bootstrap.user_dir.clone(), bootstrap.data_dir.clone()];
+        if let Ok(default_user_dir) = crate::paths::installed_default_user_dir() {
+            mcp_protected_paths.push(default_user_dir);
+        }
+        let mcp_bridge = Arc::new(
+            AppMcpBridge::new(
+                sync.paste_sender(storage),
+                storage.config_manager.clone(),
+                paste.open_graph_scheduler.clone(),
+                paste.clean_scheduler.drain_notifier(),
+            )
+            .with_protected_paths(mcp_protected_paths),
+        );
         let mcp_server = Arc::new(DesktopMcpServer::new(
             i32::from(bootstrap.config.mcp.port),
             McpServerDeps {

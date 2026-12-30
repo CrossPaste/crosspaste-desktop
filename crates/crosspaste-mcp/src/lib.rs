@@ -201,7 +201,6 @@ async fn stop_instance(instance: RunningInstance) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use crosspaste_core::app_info::AppInfo;
@@ -220,7 +219,6 @@ mod tests {
 
     struct TestFixture {
         _dir: tempfile::TempDir,
-        data_dir: PathBuf,
         paste_dao: Arc<SqlPasteDao>,
         tag_dao: Arc<SqlPasteTagDao>,
         sync_dao: Arc<SqlSyncRuntimeInfoDao>,
@@ -267,7 +265,6 @@ mod tests {
             );
             Self {
                 _dir: dir,
-                data_dir,
                 paste_dao,
                 tag_dao,
                 sync_dao,
@@ -543,7 +540,8 @@ mod tests {
         assert_eq!(stats_json["types"]["color"]["count"], 1);
 
         // Image paste returns inline ImageContent when platform image encoder is available.
-        let img_path = fx.data_dir.join("sample.png");
+        let external_dir = tempfile::tempdir().unwrap();
+        let img_path = external_dir.path().join("sample.png");
         let writer = system_image_writer();
         let rgba = crosspaste_platform::image::RgbaImage {
             width: 2,

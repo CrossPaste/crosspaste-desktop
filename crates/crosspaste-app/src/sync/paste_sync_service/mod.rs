@@ -183,6 +183,10 @@ impl PasteSyncService {
         )
     }
 
+    pub(crate) fn allows_paste(&self, paste: &PasteData) -> bool {
+        self.live_paste_sync_config().allows_paste(paste)
+    }
+
     fn live_encrypt(&self) -> bool {
         self.config_manager
             .as_ref()

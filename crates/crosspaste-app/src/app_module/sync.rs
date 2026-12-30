@@ -142,7 +142,8 @@ impl SyncNetworkCore {
         let sync_progress = Arc::new(PasteSyncProgressManager::new());
         let file_push_service = Arc::new(
             FilePushService::new(push_client_api, storage.user_data_path_provider.clone())
-                .with_progress_manager(sync_progress.clone()),
+                .with_progress_manager(sync_progress.clone())
+                .with_config_manager(storage.config_manager.clone()),
         );
         let icon_pull = Arc::new(SourceIconPull::new(
             pull_client_api.clone(),
@@ -482,13 +483,33 @@ pub struct PasteSender {
 
 impl PasteSender {
     pub async fn send_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
-        self.paste_sync.send_local(paste_id, peer).await
+        self.send_paste_with_policy(paste_id, peer, true).await
+    }
+
+    pub async fn send_paste_with_policy(
+        &self,
+        paste_id: i64,
+        peer: &str,
+        override_auto_sync_filters: bool,
+    ) -> ClientApiResult<()> {
+        self.paste_sync
+            .send_local_with_policy(paste_id, peer, override_auto_sync_filters)
+            .await
     }
 
     pub async fn send_file_paste(
         &self,
         paste_id: i64,
         peer: &str,
+    ) -> ClientApiResult<FileSendOutcome> {
+        self.send_file_paste_with_policy(paste_id, peer, true).await
+    }
+
+    pub async fn send_file_paste_with_policy(
+        &self,
+        paste_id: i64,
+        peer: &str,
+        override_auto_sync_filters: bool,
     ) -> ClientApiResult<FileSendOutcome> {
         let dao = self.paste_dao.clone();
         let peer_dao = self.sync_runtime_info_dao.clone();
@@ -534,10 +555,22 @@ impl PasteSender {
                 "Expected a file or image paste",
             ));
         }
-        // Explicit manual sync ("Sync to" / CLI send-file / MCP sync_paste_to_device) overrides
-        // auto-sync content-type and file-size settings while preserving per-device `allow_send`.
+        if !override_auto_sync_filters && !self.paste_sync.allows_paste(&paste) {
+            return Err(ClientApiError::with_code(
+                Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+                "Sync blocked by configured content type or file size policy",
+            ));
+        }
+        // Explicit human manual sync ("Sync to" / CLI send-file) overrides auto-sync content-type
+        // and file-size settings while preserving per-device `allow_send`; unauthenticated MCP
+        // callers pass `override_auto_sync_filters = false` to enforce live sync policy.
         self.file_push_service
-            .push_files(paste, peer, &HostAndPort::new(host, port))
+            .push_files_with_policy(
+                paste,
+                peer,
+                &HostAndPort::new(host, port),
+                override_auto_sync_filters,
+            )
             .await
     }
 }
