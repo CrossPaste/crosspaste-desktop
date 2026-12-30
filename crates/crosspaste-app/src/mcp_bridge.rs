@@ -1,6 +1,7 @@
 //! Application-layer [`McpAppBridge`] implementation wiring `crosspaste-mcp` into `AppModule`'s
 //! sync sender, OpenGraph scheduler, delete-task drainer, and live non-file size limit.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crosspaste_mcp::{McpAppBridge, McpSyncFuture};
@@ -17,6 +18,7 @@ pub(crate) struct AppMcpBridge {
     config_manager: Arc<ConfigManager>,
     open_graph_scheduler: Arc<OpenGraphScheduler>,
     clean_delete_drain_notifier: Arc<Notify>,
+    protected_paths: Vec<PathBuf>,
 }
 
 impl AppMcpBridge {
@@ -31,7 +33,13 @@ impl AppMcpBridge {
             config_manager,
             open_graph_scheduler,
             clean_delete_drain_notifier,
+            protected_paths: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_protected_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.protected_paths = paths;
+        self
     }
 }
 
@@ -47,13 +55,13 @@ impl McpAppBridge for AppMcpBridge {
         Box::pin(async move {
             if is_file_type {
                 sender
-                    .send_file_paste(paste_id, &target)
+                    .send_file_paste_with_policy(paste_id, &target, false)
                     .await
                     .map(|_| ())
                     .map_err(|err| format_client_api_error(&err))
             } else {
                 sender
-                    .send_paste(paste_id, &target)
+                    .send_paste_with_policy(paste_id, &target, false)
                     .await
                     .map_err(|err| format_client_api_error(&err))
             }
@@ -75,6 +83,18 @@ impl McpAppBridge for AppMcpBridge {
             .sync
             .max_non_file_paste_size_mib;
         Some(non_file_limit_bytes(max_mb))
+    }
+
+    fn protected_paths(&self) -> Vec<PathBuf> {
+        let mut paths = self.protected_paths.clone();
+        let storage = self.config_manager.current().storage;
+        if !storage.use_default_path {
+            let custom = storage.custom_path.trim();
+            if !custom.is_empty() {
+                paths.push(PathBuf::from(custom));
+            }
+        }
+        paths
     }
 }
 

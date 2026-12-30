@@ -19,7 +19,10 @@ use serde_json::{Map, Value, json};
 use crate::bridge::{McpAppBridge, McpSyncFuture};
 use crate::formatter::McpPasteItemFormatter;
 
-use super::clipboard::build_paste_data;
+use super::clipboard::{
+    MCP_FILE_TREE_MAX_DEPTH, MCP_FILE_TREE_MAX_ENTRIES, MCP_FILE_TREE_MAX_SINGLE_FILE_BYTES,
+    build_paste_data,
+};
 use super::*;
 
 #[derive(Default)]
@@ -29,6 +32,7 @@ struct RecordingBridge {
     deleted_count: AtomicUsize,
     url_edited_ids: Mutex<Vec<i64>>,
     max_non_file_bytes: Mutex<Option<i64>>,
+    protected_paths: Mutex<Vec<PathBuf>>,
 }
 
 impl RecordingBridge {
@@ -42,6 +46,10 @@ impl RecordingBridge {
 
     fn set_max_non_file_bytes(&self, limit: Option<i64>) {
         *self.max_non_file_bytes.lock().unwrap() = limit;
+    }
+
+    fn set_protected_paths(&self, paths: Vec<PathBuf>) {
+        *self.protected_paths.lock().unwrap() = paths;
     }
 
     fn url_edited_ids(&self) -> Vec<i64> {
@@ -79,6 +87,10 @@ impl McpAppBridge for RecordingBridge {
 
     fn max_non_file_paste_bytes(&self) -> Option<i64> {
         *self.max_non_file_bytes.lock().unwrap()
+    }
+
+    fn protected_paths(&self) -> Vec<PathBuf> {
+        self.protected_paths.lock().unwrap().clone()
     }
 }
 
@@ -278,15 +290,15 @@ fn build_paste_data_rejects_empty_files_empty_dirs_and_control_only_urls() {
     std::fs::write(&empty_png, b"").unwrap();
 
     assert!(
-        build_paste_data("inst", empty_dir.to_str().unwrap(), "file").is_err(),
+        build_paste_data("inst", empty_dir.to_str().unwrap(), "file", &[]).is_err(),
         "empty directory must be rejected"
     );
     assert!(
-        build_paste_data("inst", empty_file.to_str().unwrap(), "file").is_err(),
+        build_paste_data("inst", empty_file.to_str().unwrap(), "file", &[]).is_err(),
         "0-byte file must be rejected"
     );
     assert!(
-        build_paste_data("inst", empty_png.to_str().unwrap(), "image").is_err(),
+        build_paste_data("inst", empty_png.to_str().unwrap(), "image", &[]).is_err(),
         "0-byte image must be rejected"
     );
     #[cfg(unix)]
@@ -294,13 +306,13 @@ fn build_paste_data_rejects_empty_files_empty_dirs_and_control_only_urls() {
         let empty_file_link = dir.path().join("alias.txt");
         std::os::unix::fs::symlink(&empty_file, &empty_file_link).unwrap();
         assert!(
-            build_paste_data("inst", empty_file_link.to_str().unwrap(), "file").is_err(),
+            build_paste_data("inst", empty_file_link.to_str().unwrap(), "file", &[]).is_err(),
             "symlink to 0-byte file must be rejected"
         );
         let empty_png_link = dir.path().join("alias.png");
         std::os::unix::fs::symlink(&empty_png, &empty_png_link).unwrap();
         assert!(
-            build_paste_data("inst", empty_png_link.to_str().unwrap(), "image").is_err(),
+            build_paste_data("inst", empty_png_link.to_str().unwrap(), "image", &[]).is_err(),
             "symlink to 0-byte image must be rejected"
         );
     }
@@ -309,30 +321,30 @@ fn build_paste_data_rejects_empty_files_empty_dirs_and_control_only_urls() {
         "Rust str::trim leaves ASCII separators intact"
     );
     assert!(
-        build_paste_data("inst", "\u{001C}\u{001F}", "url").is_err(),
+        build_paste_data("inst", "\u{001C}\u{001F}", "url", &[]).is_err(),
         "ASCII-separator-only URL trimming to empty via kotlin_trim must be rejected"
     );
     assert!(
-        build_paste_data("inst", "relative/file.txt", "file").is_err(),
+        build_paste_data("inst", "relative/file.txt", "file", &[]).is_err(),
         "relative file path must be rejected"
     );
     assert!(
-        build_paste_data("inst", "/definitely/missing/file.png", "image").is_err(),
+        build_paste_data("inst", "/definitely/missing/file.png", "image", &[]).is_err(),
         "missing image path must be rejected"
     );
     assert!(
-        build_paste_data("inst", "/tmp/not-image.txt", "image").is_err(),
+        build_paste_data("inst", "/tmp/not-image.txt", "image", &[]).is_err(),
         "unsupported image extension must be rejected"
     );
     let img_dir = dir.path().join("folder.png");
     std::fs::create_dir(&img_dir).unwrap();
     assert!(
-        build_paste_data("inst", img_dir.to_str().unwrap(), "image").is_err(),
+        build_paste_data("inst", img_dir.to_str().unwrap(), "image", &[]).is_err(),
         "directory named *.png must be rejected as image"
     );
-    assert!(build_paste_data("inst", "<div>   </div>", "html").is_err());
-    assert!(build_paste_data("inst", "not rtf", "rtf").is_err());
-    assert!(build_paste_data("inst", "not-a-color", "color").is_err());
+    assert!(build_paste_data("inst", "<div>   </div>", "html", &[]).is_err());
+    assert!(build_paste_data("inst", "not rtf", "rtf", &[]).is_err());
+    assert!(build_paste_data("inst", "not-a-color", "color", &[]).is_err());
 }
 
 #[test]
@@ -579,7 +591,8 @@ async fn edit_paste_item_updates_text_html_rtf_color_url_and_title_with_cas() {
     }
 
     // 4. Title-only edit works on a file paste (whereas content edit is rejected).
-    let file_path = h.data_dir.join("doc.txt");
+    let external_dir = tempfile::tempdir().unwrap();
+    let file_path = external_dir.path().join("doc.txt");
     std::fs::write(&file_path, b"hello file").unwrap();
     let add_file = h
         .call(
@@ -763,7 +776,8 @@ async fn edit_paste_item_enforces_validation_and_security_boundaries() {
 #[tokio::test]
 async fn delete_paste_item_soft_deletes_and_enforces_boundaries() {
     let h = ToolHarness::new();
-    let external_file = h.data_dir.join("keep_me.txt");
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_file = external_dir.path().join("keep_me.txt");
     std::fs::write(&external_file, b"precious user file").unwrap();
 
     let add_res = h
@@ -1116,7 +1130,8 @@ async fn sync_paste_to_device_routes_local_pastes_and_enforces_security_boundari
     );
     h.paste_dao.mark_delete_paste_data(deleted_id).unwrap();
 
-    let file_path = h.data_dir.join("send.txt");
+    let external_dir = tempfile::tempdir().unwrap();
+    let file_path = external_dir.path().join("send.txt");
     std::fs::write(&file_path, b"file payload").unwrap();
     let add_file = h
         .call(
@@ -1267,4 +1282,237 @@ async fn sync_paste_to_device_routes_local_pastes_and_enforces_security_boundari
         .await;
     assert_eq!(unavailable.is_error, Some(true));
     assert!(first_text(&unavailable).contains("unavailable"));
+}
+
+#[tokio::test]
+async fn add_to_clipboard_rejects_symlinks_special_files_oversized_trees_and_protected_dirs() {
+    let h = ToolHarness::new();
+    let config_root = tempfile::tempdir().unwrap();
+    let config_dir = config_root.path().join("CrossPasteConfig");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let secure_data = config_dir.join("secure.data");
+    std::fs::write(&secure_data, b"encrypted-device-key").unwrap();
+    let config_json = config_dir.join("config.json");
+    std::fs::write(&config_json, b"{}").unwrap();
+    h.bridge.set_protected_paths(vec![config_dir.clone()]);
+
+    let external_dir = tempfile::tempdir().unwrap();
+    let normal_file = external_dir.path().join("note.txt");
+    std::fs::write(&normal_file, b"hello world").unwrap();
+    let normal_png = external_dir.path().join("pic.png");
+    std::fs::write(&normal_png, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+    // 1. Paths inside CrossPaste's storage root (`h.data_dir`) or configured protected dirs are denied.
+    let db_path = h.data_dir.join(DB_NAME);
+    let data_subdir_file = h.data_dir.join("nested").join("secret.txt");
+    std::fs::create_dir_all(data_subdir_file.parent().unwrap()).unwrap();
+    std::fs::write(&data_subdir_file, b"internal").unwrap();
+    let traversed_secure = config_root
+        .path()
+        .join("sibling")
+        .join("..")
+        .join("CrossPasteConfig")
+        .join("secure.data");
+
+    for denied in [
+        db_path.clone(),
+        data_subdir_file,
+        h.data_dir.clone(),
+        secure_data.clone(),
+        config_json,
+        config_dir.clone(),
+        traversed_secure,
+        // Parent directory containing CrossPaste's config dir must also be rejected so a recursive
+        // directory walk cannot index `secure.data`.
+        config_root.path().to_path_buf(),
+    ] {
+        let res = h
+            .call(
+                "add_to_clipboard",
+                json!({"content": denied.to_string_lossy(), "type": "file"}),
+            )
+            .await;
+        assert_eq!(
+            res.is_error,
+            Some(true),
+            "protected path {} must be rejected",
+            denied.display()
+        );
+        assert!(
+            first_text(&res).contains("Access denied"),
+            "unexpected error for {}: {}",
+            denied.display(),
+            first_text(&res)
+        );
+    }
+
+    // 2. Symlinks (direct file/image/dir, trailing-slash dir, nested in dir, and symlink ancestor
+    //    into CrossPaste config dir) and special files (FIFO / /dev/zero) are rejected.
+    #[cfg(unix)]
+    {
+        let file_link = external_dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&normal_file, &file_link).unwrap();
+        let img_link = external_dir.path().join("link.png");
+        std::os::unix::fs::symlink(&normal_png, &img_link).unwrap();
+        let real_sub = external_dir.path().join("real_sub");
+        std::fs::create_dir(&real_sub).unwrap();
+        std::fs::write(real_sub.join("a.txt"), b"abc").unwrap();
+        let dir_link = external_dir.path().join("dir_link");
+        std::os::unix::fs::symlink(&real_sub, &dir_link).unwrap();
+        let dir_link_trailing = format!("{}/", dir_link.display());
+
+        let dir_with_nested_link = external_dir.path().join("nested_link_dir");
+        std::fs::create_dir(&dir_with_nested_link).unwrap();
+        std::fs::write(dir_with_nested_link.join("ok.txt"), b"ok").unwrap();
+        std::os::unix::fs::symlink(&normal_file, dir_with_nested_link.join("escape.txt")).unwrap();
+
+        let alias_to_config = external_dir.path().join("cfg_alias");
+        std::os::unix::fs::symlink(&config_dir, &alias_to_config).unwrap();
+        let via_alias = alias_to_config.join("secure.data");
+
+        for (item_type, target) in [
+            ("file", file_link.to_string_lossy().into_owned()),
+            ("image", img_link.to_string_lossy().into_owned()),
+            ("file", dir_link.to_string_lossy().into_owned()),
+            ("file", dir_link_trailing),
+            ("file", dir_with_nested_link.to_string_lossy().into_owned()),
+            ("file", via_alias.to_string_lossy().into_owned()),
+        ] {
+            let res = h
+                .call(
+                    "add_to_clipboard",
+                    json!({"content": target, "type": item_type}),
+                )
+                .await;
+            assert_eq!(
+                res.is_error,
+                Some(true),
+                "symlink target ({item_type}) {target} must be rejected"
+            );
+        }
+
+        // Named pipe (FIFO) at root and inside a directory must fail immediately without blocking.
+        let fifo_file = external_dir.path().join("pipe.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo_file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fifo_img = external_dir.path().join("pipe.png");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo_img)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let dir_with_fifo = external_dir.path().join("dir_with_fifo");
+        std::fs::create_dir(&dir_with_fifo).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir_with_fifo.join("inner.fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        for (item_type, target) in [
+            ("file", fifo_file.to_string_lossy().into_owned()),
+            ("image", fifo_img.to_string_lossy().into_owned()),
+            ("file", dir_with_fifo.to_string_lossy().into_owned()),
+            ("file", "/dev/zero".to_owned()),
+        ] {
+            let res = h
+                .call(
+                    "add_to_clipboard",
+                    json!({"content": target, "type": item_type}),
+                )
+                .await;
+            assert_eq!(
+                res.is_error,
+                Some(true),
+                "special file ({item_type}) {target} must be rejected"
+            );
+        }
+    }
+
+    // 3. Oversized directory depth, entry count, and single-file size are rejected.
+    let deep_root = external_dir.path().join("too_deep");
+    let mut cursor = deep_root.clone();
+    for level in 0..=MCP_FILE_TREE_MAX_DEPTH {
+        cursor = cursor.join(format!("d{level}"));
+    }
+    std::fs::create_dir_all(&cursor).unwrap();
+    std::fs::write(cursor.join("leaf.txt"), b"x").unwrap();
+    let deep_res = h
+        .call(
+            "add_to_clipboard",
+            json!({"content": deep_root.to_string_lossy(), "type": "file"}),
+        )
+        .await;
+    assert_eq!(deep_res.is_error, Some(true));
+    assert!(
+        first_text(&deep_res).contains("depth"),
+        "{}",
+        first_text(&deep_res)
+    );
+
+    let wide_root = external_dir.path().join("too_many_entries");
+    std::fs::create_dir(&wide_root).unwrap();
+    for i in 0..=MCP_FILE_TREE_MAX_ENTRIES {
+        std::fs::write(wide_root.join(format!("f{i}.txt")), b"1").unwrap();
+    }
+    let wide_res = h
+        .call(
+            "add_to_clipboard",
+            json!({"content": wide_root.to_string_lossy(), "type": "file"}),
+        )
+        .await;
+    assert_eq!(wide_res.is_error, Some(true));
+    assert!(
+        first_text(&wide_res).contains("entry count"),
+        "{}",
+        first_text(&wide_res)
+    );
+
+    let sparse_huge = external_dir.path().join("huge.bin");
+    let huge_f = std::fs::File::create(&sparse_huge).unwrap();
+    huge_f
+        .set_len(MCP_FILE_TREE_MAX_SINGLE_FILE_BYTES + 1)
+        .unwrap();
+    drop(huge_f);
+    let huge_res = h
+        .call(
+            "add_to_clipboard",
+            json!({"content": sparse_huge.to_string_lossy(), "type": "file"}),
+        )
+        .await;
+    assert_eq!(huge_res.is_error, Some(true));
+    assert!(
+        first_text(&huge_res).contains("single-file size"),
+        "{}",
+        first_text(&huge_res)
+    );
+
+    // 4. Normal regular file and regular directory outside protected paths still succeed.
+    let ok_file = h
+        .call(
+            "add_to_clipboard",
+            json!({"content": normal_file.to_string_lossy(), "type": "file"}),
+        )
+        .await;
+    assert!(ok_file.is_error.is_none(), "{}", first_text(&ok_file));
+
+    let ok_dir_path = external_dir.path().join("regular_folder");
+    std::fs::create_dir(&ok_dir_path).unwrap();
+    std::fs::write(ok_dir_path.join("hello.txt"), b"ok").unwrap();
+    let ok_dir = h
+        .call(
+            "add_to_clipboard",
+            json!({"content": ok_dir_path.to_string_lossy(), "type": "file"}),
+        )
+        .await;
+    assert!(ok_dir.is_error.is_none(), "{}", first_text(&ok_dir));
 }
