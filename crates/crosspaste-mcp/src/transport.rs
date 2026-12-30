@@ -216,7 +216,13 @@ impl Default for TransportLimits {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueError {
-    Full,
+    /// Buffered unread messages alone reached capacity (`messages.len() >= capacity`),
+    /// indicating a slow consumer whose session should be evicted.
+    BufferFull,
+    /// Unread messages are below capacity, but in-flight reserved slots bring
+    /// `messages.len() + reserved >= capacity`; reject only the excess request with 503
+    /// while keeping the healthy session and existing in-flight permits alive.
+    InFlightFull,
     Closed,
 }
 
@@ -254,8 +260,11 @@ impl SseQueueHandle {
         if inner.closed {
             return Err(QueueError::Closed);
         }
+        if inner.messages.len() >= inner.capacity {
+            return Err(QueueError::BufferFull);
+        }
         if inner.messages.len().saturating_add(inner.reserved) >= inner.capacity {
-            return Err(QueueError::Full);
+            return Err(QueueError::InFlightFull);
         }
         inner.reserved += 1;
         Ok(SseSendPermit {
@@ -1074,11 +1083,18 @@ async fn handle_legacy_post(
     let permit = if req.id.is_some() {
         match queue.try_reserve() {
             Ok(permit) => Some(permit),
-            Err(QueueError::Full) => {
+            Err(QueueError::BufferFull) => {
                 evict_sse_session(&state.sse_sessions, &session_id, &queue);
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "SSE stream buffer full; session closed",
+                )
+                    .into_response();
+            }
+            Err(QueueError::InFlightFull) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Too many in-flight requests for SSE session",
                 )
                     .into_response();
             }
@@ -1123,7 +1139,8 @@ fn try_send_sse_event(
 ) -> Result<(), QueueError> {
     match queue.try_send(event) {
         Ok(()) => Ok(()),
-        Err(err) => {
+        Err(QueueError::InFlightFull) => Err(QueueError::InFlightFull),
+        Err(err @ (QueueError::BufferFull | QueueError::Closed)) => {
             evict_sse_session(sse_sessions, session_id, queue);
             Err(err)
         }
@@ -1649,5 +1666,120 @@ mod tests {
         .expect("WriteTimeoutStream did not time out on stalled peer");
 
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn in_flight_reservations_reject_excess_post_without_closing_healthy_sse_session() {
+        let (_dir, paste_dao, dispatcher) = test_dispatcher();
+        let limits = TransportLimits {
+            max_sse_sessions: 1,
+            sse_channel_capacity: 2,
+            ..TransportLimits::default()
+        };
+        let state = TransportState::with_limits(dispatcher, 13130, limits);
+
+        // Open legacy SSE stream and consume the initial `endpoint` event (queue now empty).
+        let sse_resp = start_legacy_sse(state.clone(), "/");
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let mut data_stream = sse_resp.into_body().into_data_stream();
+        let first_frame = poll_fn(|cx| Pin::new(&mut data_stream).poll_next(cx))
+            .await
+            .expect("endpoint frame")
+            .unwrap();
+        let session_id = String::from_utf8(first_frame.to_vec())
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("data: /?sessionId="))
+            .expect("sessionId in endpoint frame")
+            .to_owned();
+
+        // Simulate 2 concurrent in-flight requests holding all capacity while messages.len() == 0.
+        let queue_handle = lock_or_recover(&state.sse_sessions)
+            .get(&session_id)
+            .expect("active sse session")
+            .queue
+            .clone();
+        let permit1 = queue_handle.try_reserve().expect("permit 1");
+        let permit2 = queue_handle.try_reserve().expect("permit 2");
+
+        // Excess mutating POST receives 503 WITHOUT executing the tool or evicting the session.
+        let add_body = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "add_to_clipboard", "arguments": {"content": "should not execute"}}
+        })
+        .to_string();
+        let excess = handle_legacy_post(
+            RequireJsonContentType,
+            State(state.clone()),
+            Query(SessionQuery {
+                session_id: Some(session_id.clone()),
+            }),
+            add_body,
+        )
+        .await;
+        assert_eq!(excess.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(paste_dao.get_latest_loaded_paste_data().unwrap().is_none());
+        assert!(!queue_handle.is_closed());
+        assert_eq!(lock_or_recover(&state.sse_sessions).len(), 1);
+
+        // Malformed JSON POST during in-flight saturation returns 400 and also preserves the session.
+        let parse_err = handle_legacy_post(
+            RequireJsonContentType,
+            State(state.clone()),
+            Query(SessionQuery {
+                session_id: Some(session_id.clone()),
+            }),
+            "{broken".to_owned(),
+        )
+        .await;
+        assert_eq!(parse_err.status(), StatusCode::BAD_REQUEST);
+        assert!(!queue_handle.is_closed());
+        assert_eq!(lock_or_recover(&state.sse_sessions).len(), 1);
+
+        // Both in-flight permits complete and deliver their responses cleanly on the open stream.
+        assert!(permit1.send("event: message\ndata: {\"id\":1}\n\n".to_owned()));
+        assert!(permit2.send("event: message\ndata: {\"id\":2}\n\n".to_owned()));
+
+        let msg1 = String::from_utf8(
+            poll_fn(|cx| Pin::new(&mut data_stream).poll_next(cx))
+                .await
+                .expect("msg 1")
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let msg2 = String::from_utf8(
+            poll_fn(|cx| Pin::new(&mut data_stream).poll_next(cx))
+                .await
+                .expect("msg 2")
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(msg1.contains("\"id\":1"), "{msg1}");
+        assert!(msg2.contains("\"id\":2"), "{msg2}");
+
+        // Session continues serving subsequent requests normally after in-flight permits drain.
+        let ok_ping = handle_legacy_post(
+            RequireJsonContentType,
+            State(state.clone()),
+            Query(SessionQuery {
+                session_id: Some(session_id),
+            }),
+            r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(ok_ping.status(), StatusCode::ACCEPTED);
+        let msg4 = String::from_utf8(
+            poll_fn(|cx| Pin::new(&mut data_stream).poll_next(cx))
+                .await
+                .expect("msg 4")
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(msg4.contains("\"id\":4"), "{msg4}");
     }
 }
