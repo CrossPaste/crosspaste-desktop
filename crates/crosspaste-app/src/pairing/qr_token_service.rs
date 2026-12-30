@@ -15,7 +15,7 @@
 //! QR code. Stopping the service immediately clears and zeroizes all slots, bumps the generation,
 //! and clears the revocation set.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -112,7 +112,6 @@ struct QrSlot {
     expires_at: i64,
     expires_at_mono: tokio::time::Instant,
     grace_until_mono: Option<tokio::time::Instant>,
-    proof_failures: u32,
     qr_uri: Option<String>,
 }
 
@@ -159,11 +158,52 @@ impl BoundedTokenSet {
 }
 
 #[derive(Default)]
+struct BoundedFailureMap {
+    order: VecDeque<[u8; QR_TOKEN_ID_LEN]>,
+    counts: HashMap<[u8; QR_TOKEN_ID_LEN], u32>,
+}
+
+impl BoundedFailureMap {
+    fn get(&self, token_id: &[u8; QR_TOKEN_ID_LEN]) -> u32 {
+        self.counts.get(token_id).copied().unwrap_or(0)
+    }
+
+    fn increment(&mut self, token_id: [u8; QR_TOKEN_ID_LEN]) -> u32 {
+        if let Some(count) = self.counts.get_mut(&token_id) {
+            *count = count.saturating_add(1);
+            return *count;
+        }
+        if self.order.len() >= MAX_REVOKED_QR_TOKENS
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.counts.remove(&evicted);
+        }
+        self.order.push_back(token_id);
+        self.counts.insert(token_id, 1);
+        1
+    }
+
+    fn remove(&mut self, token_id: &[u8; QR_TOKEN_ID_LEN]) {
+        if self.counts.remove(token_id).is_some()
+            && let Some(pos) = self.order.iter().position(|id| id == token_id)
+        {
+            self.order.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.counts.clear();
+    }
+}
+
+#[derive(Default)]
 struct Inner {
     active: bool,
     current_slot: Option<QrSlot>,
     grace_slot: Option<QrSlot>,
     revoked_qr_tokens: BoundedTokenSet,
+    proof_failures: BoundedFailureMap,
     generation: u64,
     rotation_task: Option<JoinHandle<()>>,
 }
@@ -184,6 +224,7 @@ impl Inner {
     }
 
     fn revoke_and_clear_slot(&mut self, qr_token_id: &[u8; QR_TOKEN_ID_LEN]) -> bool {
+        self.proof_failures.remove(qr_token_id);
         if self.active {
             self.revoked_qr_tokens.insert(*qr_token_id);
         }
@@ -204,6 +245,25 @@ impl Inner {
             self.grace_slot = None;
         }
         nudge
+    }
+
+    fn record_qr_proof_failure(
+        &mut self,
+        qr_token_id: &[u8; QR_TOKEN_ID_LEN],
+        generation: u64,
+    ) -> (bool, bool) {
+        if !self.active
+            || self.generation != generation
+            || self.revoked_qr_tokens.contains(qr_token_id)
+        {
+            return (false, false);
+        }
+        let failures = self.proof_failures.increment(*qr_token_id);
+        if failures >= MAX_QR_SLOT_PROOF_FAILURES {
+            let should_nudge = self.revoke_and_clear_slot(qr_token_id);
+            return (true, should_nudge);
+        }
+        (false, false)
     }
 }
 
@@ -416,40 +476,37 @@ impl QrTokenService {
             .map(|slot| slot.to_active_secret(generation))
     }
 
-    /// Records a failed QR-v3 proof against `qr_token_id`. Once [`MAX_QR_SLOT_PROOF_FAILURES`]
-    /// is reached, drops the slot without grace, records `qr_token_id` as revoked for the active
-    /// generation, and rotates a fresh QR code immediately.
-    /// Returns `true` when the slot was invalidated.
+    /// Records a failed QR-v3 proof against `qr_token_id` in the active generation. Once
+    /// [`MAX_QR_SLOT_PROOF_FAILURES`] is reached, drops the slot without grace (if still present),
+    /// records `qr_token_id` as revoked for the active generation, and rotates a fresh QR code
+    /// immediately if the active slot was cleared.
+    ///
+    /// Failure counts are stored independently of `current_slot`/`grace_slot` so in-flight
+    /// sessions whose proof window outlives the 5-second `grace_slot` still enforce the 3-failure
+    /// revocation threshold. Returns `true` when `qr_token_id` was invalidated by this failure.
     pub fn record_qr_proof_failure(&self, qr_token_id: &[u8; QR_TOKEN_ID_LEN]) -> bool {
         let (invalidated, should_nudge) = {
             let mut inner = lock(&self.inner);
-            let mut invalidated = false;
-            let mut should_nudge = false;
-            if let Some(slot) = inner.current_slot.as_mut()
-                && slot.qr_token_id == *qr_token_id
-            {
-                slot.proof_failures = slot.proof_failures.saturating_add(1);
-                if slot.proof_failures >= MAX_QR_SLOT_PROOF_FAILURES {
-                    inner.current_slot = None;
-                    if inner.active {
-                        inner.revoked_qr_tokens.insert(*qr_token_id);
-                    }
-                    invalidated = true;
-                    should_nudge = inner.active;
-                }
-            } else if let Some(slot) = inner.grace_slot.as_mut()
-                && slot.qr_token_id == *qr_token_id
-            {
-                slot.proof_failures = slot.proof_failures.saturating_add(1);
-                if slot.proof_failures >= MAX_QR_SLOT_PROOF_FAILURES {
-                    inner.grace_slot = None;
-                    if inner.active {
-                        inner.revoked_qr_tokens.insert(*qr_token_id);
-                    }
-                    invalidated = true;
-                }
-            }
-            (invalidated, should_nudge)
+            let generation = inner.generation;
+            inner.record_qr_proof_failure(qr_token_id, generation)
+        };
+        if should_nudge {
+            self.rotation_nudge.notify_one();
+        }
+        invalidated
+    }
+
+    /// Generation-scoped variant of [`Self::record_qr_proof_failure`] used by sessions that
+    /// captured `qr_generation` at creation time so a stale-generation failure cannot pollute a
+    /// restarted QR screen's failure counters.
+    pub fn record_qr_proof_failure_for_generation(
+        &self,
+        qr_token_id: &[u8; QR_TOKEN_ID_LEN],
+        generation: u64,
+    ) -> bool {
+        let (invalidated, should_nudge) = {
+            let mut inner = lock(&self.inner);
+            inner.record_qr_proof_failure(qr_token_id, generation)
         };
         if should_nudge {
             self.rotation_nudge.notify_one();
@@ -481,6 +538,7 @@ impl QrTokenService {
             inner.current_slot = None;
             inner.grace_slot = None;
             inner.revoked_qr_tokens.clear();
+            inner.proof_failures.clear();
             inner.generation = inner.generation.wrapping_add(1);
             if let Some(old_task) = inner.rotation_task.take() {
                 old_task.abort();
@@ -584,7 +642,9 @@ impl QrTokenService {
                         // already cleared from `current_slot` before nudging.
                         if let Some(mut previous) = inner.current_slot.take() {
                             if service.grace_millis > 0
-                                && previous.proof_failures < MAX_QR_SLOT_PROOF_FAILURES
+                                && !inner.revoked_qr_tokens.contains(&previous.qr_token_id)
+                                && inner.proof_failures.get(&previous.qr_token_id)
+                                    < MAX_QR_SLOT_PROOF_FAILURES
                             {
                                 previous.grace_until_mono = Some(now_mono + grace);
                                 inner.grace_slot = Some(previous);
@@ -609,7 +669,6 @@ impl QrTokenService {
                             expires_at,
                             expires_at_mono: deadline,
                             grace_until_mono: None,
-                            proof_failures: 0,
                             qr_uri,
                         });
                         Some(QrTokenState {
@@ -664,6 +723,7 @@ impl QrTokenService {
             inner.current_slot = None;
             inner.grace_slot = None;
             inner.revoked_qr_tokens.clear();
+            inner.proof_failures.clear();
             inner.generation = inner.generation.wrapping_add(1);
             inner.rotation_task.take()
         };
@@ -1277,5 +1337,93 @@ mod tests {
         assert!(!set.contains(&15u64.to_be_bytes()));
         assert!(set.contains(&16u64.to_be_bytes()));
         assert!(set.contains(&(MAX_REVOKED_QR_TOKENS as u64 + 15).to_be_bytes()));
+    }
+
+    #[tokio::test]
+    async fn proof_failures_persist_after_grace_slot_expiry_and_are_generation_scoped() {
+        let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: true,
+                network_interfaces: Vec::new(),
+            },
+            Box::new(|| {
+                vec![NetworkInterfaceInfo {
+                    name: "en0".to_owned(),
+                    host_address: "192.168.1.42".to_owned(),
+                    network_prefix_length: 24,
+                    is_likely_virtual: false,
+                    kind: Default::default(),
+                }]
+            }),
+        ));
+        let (_port_tx, port_rx) = watch::channel(54321u16);
+        let endpoint = EndpointInfoFactory::new(
+            port_rx,
+            Platform {
+                name: Platform::MACOS.to_owned(),
+                arch: "aarch64".to_owned(),
+                bit_mode: 64,
+                version: "15.0".to_owned(),
+            },
+        );
+        let sync_info_factory = Arc::new(SyncInfoFactory::new(
+            create_app_info("local-id".to_owned()),
+            endpoint,
+        ));
+        let service = Arc::new(
+            QrTokenService::with_lifetime(interfaces, sync_info_factory, 70, system_clock())
+                .with_grace_millis(40)
+                .with_sign_key_fingerprint([0x44; 32]),
+        );
+
+        let mut rx = service.subscribe();
+        service.start(&Handle::current());
+        let _ = wait_for_payload(&mut rx).await;
+        let first = service.current_qr_slot_for_test().expect("first slot");
+
+        // Record 2 proof failures while `first` is still active.
+        assert!(
+            !service.record_qr_proof_failure_for_generation(&first.qr_token_id, first.generation)
+        );
+        assert!(
+            !service.record_qr_proof_failure_for_generation(&first.qr_token_id, first.generation)
+        );
+
+        // Wait until natural rotation + natural grace expiry clears `grace_slot`.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if service.lookup_qr_secret(&first.qr_token_id).is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("first slot expired past grace");
+        let newer = service.current_qr_slot_for_test().expect("newer slot");
+        assert_ne!(newer.qr_token_id, first.qr_token_id);
+        assert!(service.is_qr_session_permitted(&first.qr_token_id, first.generation));
+
+        // The 3rd failure after `grace_slot` was discarded MUST still revoke `first` without
+        // disturbing the newer active slot.
+        assert!(
+            service.record_qr_proof_failure_for_generation(&first.qr_token_id, first.generation)
+        );
+        assert!(!service.is_qr_session_permitted(&first.qr_token_id, first.generation));
+        assert!(service.is_qr_session_permitted(&newer.qr_token_id, newer.generation));
+
+        // After `stop()` + `start()`, failures recorded against an older generation are ignored.
+        service.stop();
+        service.start(&Handle::current());
+        let _ = wait_for_payload(&mut rx).await;
+        let restarted = service.current_qr_slot_for_test().expect("restarted slot");
+        assert_ne!(restarted.generation, newer.generation);
+        assert!(
+            !service
+                .record_qr_proof_failure_for_generation(&restarted.qr_token_id, newer.generation)
+        );
+        assert!(service.is_qr_session_permitted(&restarted.qr_token_id, restarted.generation));
+
+        service.stop();
     }
 }

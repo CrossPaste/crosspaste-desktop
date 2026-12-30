@@ -152,12 +152,26 @@ impl PairingSessionStore {
     /// `PinAvailable`, `PakeNegotiating`, or `PeerConfirmed`), never aborting a session that has
     /// already entered `Committing` or reached a terminal state.
     pub async fn cancel_pre_commit(&self, session_id: &str) -> PairingSessionTransitionResult {
-        self.transition(session_id, &super::PRE_COMMIT_STATES, |current| {
-            PairingSession {
+        self.cancel_pre_commit_if(session_id, async |_| true).await
+    }
+
+    /// Guarded variant of [`Self::cancel_pre_commit`] that runs `before_transition` under the
+    /// per-session gate lock so callers can atomically re-verify preconditions (such as QR slot
+    /// permission) without cancelling a session that already entered `Committing`.
+    pub async fn cancel_pre_commit_if(
+        &self,
+        session_id: &str,
+        before_transition: impl AsyncFnOnce(&PairingSession) -> bool,
+    ) -> PairingSessionTransitionResult {
+        self.guarded_transition(
+            session_id,
+            &super::PRE_COMMIT_STATES,
+            before_transition,
+            |current| PairingSession {
                 state: Cancelled,
                 ..current.clone()
-            }
-        })
+            },
+        )
         .await
     }
 

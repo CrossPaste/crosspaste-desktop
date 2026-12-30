@@ -476,14 +476,49 @@ impl PairingProtocolV3Service {
                     if replaced_peer_session {
                         return Err(PairingInvalidState);
                     }
-                    self.check_qr_slot_permit(&slot.qr_token_id, slot.generation)?;
-                    tracing::info!(
-                        "pairing v3 QR replacing stale session={}",
-                        short_id(&existing.session_id)
-                    );
-                    self.session_store.cancel(&existing.session_id).await;
-                    self.cleanup_runtime(&existing.session_id);
-                    replaced_peer_session = true;
+                    let mut qr_denial = None;
+                    let cancelled = self
+                        .session_store
+                        .cancel_pre_commit_if(&existing.session_id, async |_| {
+                            match self.check_qr_slot_permit(&slot.qr_token_id, slot.generation) {
+                                Ok(()) => true,
+                                Err(code) => {
+                                    qr_denial = Some(code);
+                                    false
+                                }
+                            }
+                        })
+                        .await;
+                    match cancelled {
+                        PairingSessionTransitionResult::Success(_) => {
+                            tracing::info!(
+                                "pairing v3 QR replacing stale session={}",
+                                short_id(&existing.session_id)
+                            );
+                            self.cleanup_runtime(&existing.session_id);
+                            replaced_peer_session = true;
+                        }
+                        PairingSessionTransitionResult::ActionFailed => {
+                            return Err(qr_denial.unwrap_or(PairingDisabled));
+                        }
+                        PairingSessionTransitionResult::InvalidState(state)
+                            if state.is_terminal() =>
+                        {
+                            self.check_qr_slot_permit(&slot.qr_token_id, slot.generation)?;
+                            replaced_peer_session = true;
+                        }
+                        PairingSessionTransitionResult::NotFound => {
+                            self.check_qr_slot_permit(&slot.qr_token_id, slot.generation)?;
+                            replaced_peer_session = true;
+                        }
+                        PairingSessionTransitionResult::InvalidState(_) => {
+                            // `existing` already entered `Committing`: never cancel or detach its
+                            // runtime.
+                            self.check_qr_slot_permit(&slot.qr_token_id, slot.generation)?;
+                            return Err(PairingInvalidState);
+                        }
+                        _ => return Err(PairingInvalidState),
+                    }
                 }
                 PairingSessionCreateResult::IdentityConflict(_) => {
                     return Err(PairingIdentityInvalid);
@@ -741,6 +776,21 @@ impl PairingProtocolV3Service {
                 _ => return Err(PairingInvalidState),
             }
         }
+        #[cfg(test)]
+        if let Some(pause) = {
+            let mut guard = crate::pairing::lock(&self.after_begin_commit_pause);
+            if guard
+                .as_ref()
+                .is_some_and(|pause| pause.session_id == session_id)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        } {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
         let peer = session.peer_app_instance_id.as_str();
         if session.peer_tls_spki_sha256.is_none() && self.is_ratcheted_v4_peer(peer) {
             tracing::warn!(
@@ -929,16 +979,17 @@ impl PairingProtocolV3Service {
         session_id: &str,
         proof_attempt: ProofAttempt<'_>,
     ) -> PairingV3ErrorCode {
-        let qr_session_token = self
+        let qr_session = self
             .session_store
             .get(session_id)
             .filter(|s| s.mode == PairingMode::Qr)
-            .and_then(|s| s.qr_token_id);
-        if let Some(qr_token_id) = qr_session_token {
+            .map(|s| (s.qr_token_id, s.qr_generation));
+        if let Some((qr_token_id, qr_generation)) = qr_session {
             self.session_store.fail(session_id).await;
             self.cleanup_runtime(session_id);
-            if let Some(qr_service) = &self.qr_token_service
-                && qr_service.record_qr_proof_failure(&qr_token_id)
+            if let (Some(qr_token_id), Some(qr_generation), Some(qr_service)) =
+                (qr_token_id, qr_generation, &self.qr_token_service)
+                && qr_service.record_qr_proof_failure_for_generation(&qr_token_id, qr_generation)
             {
                 self.cancel_qr_sessions_for_token(&qr_token_id).await;
                 tracing::warn!(
