@@ -250,8 +250,7 @@ impl SyncManager {
             match tokio::task::spawn_blocking(move || dao.get_sync_runtime_info(&peer_id_lookup))
                 .await
             {
-                Ok(Ok(Some(info))) => info,
-                Ok(Ok(None)) => return ManualPairedOutcome::Skipped,
+                Ok(Ok(info)) => info,
                 Ok(Err(e)) => {
                     tracing::error!("failed to read sync runtime info for {app_instance_id}: {e}");
                     return ManualPairedOutcome::Skipped;
@@ -265,7 +264,9 @@ impl SyncManager {
             };
 
         if mode == ManualPairedTargetMode::ExplicitRepair
-            && current_info.connect_state == sync_state::CONNECTED
+            && current_info
+                .as_ref()
+                .is_some_and(|info| info.connect_state == sync_state::CONNECTED)
         {
             return ManualPairedOutcome::AlreadyConnected;
         }
@@ -299,7 +300,8 @@ impl SyncManager {
                 let peer_id_write = app_instance_id.clone();
                 let host_info = candidate.host_info.clone();
                 let verified_port = candidate.port;
-                let expected_create_time = current_info.create_time;
+                let expected_create_time = current_info.as_ref().map(|info| info.create_time);
+                let fallback_sync_info = sync_info.clone();
                 let persisted = tokio::task::spawn_blocking(move || {
                     let _write_gate = lock(&peer_write_gate);
                     {
@@ -313,34 +315,104 @@ impl SyncManager {
                     if !sync_resolver.pairing_key_still_matches(&peer_id_write, &key) {
                         return None;
                     }
-                    let current = match dao.get_sync_runtime_info(&peer_id_write) {
-                        Ok(Some(row)) if row.create_time == expected_create_time => row,
-                        _ => return None,
+                    let existing = match dao.get_sync_runtime_info(&peer_id_write) {
+                        Ok(row) => row,
+                        Err(e) => {
+                            tracing::error!(
+                                "failed to re-read sync runtime info for {peer_id_write}: {e}"
+                            );
+                            return None;
+                        }
                     };
-                    let write_ok = if let Some(auth_info) = authenticated_sync_info {
-                        let connect_info = ConnectInfo {
-                            network_prefix_length: host_info.network_prefix_length,
-                            host_address: host_info.host_address.clone(),
-                        };
-                        match dao.insert_or_update_sync_info(&auth_info, Some(&connect_info)) {
-                            Ok(()) => true,
-                            Err(e) => {
-                                tracing::error!(
-                                    "failed to save authenticated SyncInfo for {peer_id_write}: {e}"
-                                );
-                                false
+                    let connect_info = ConnectInfo {
+                        network_prefix_length: host_info.network_prefix_length,
+                        host_address: host_info.host_address.clone(),
+                    };
+                    let write_ok = match (expected_create_time, existing) {
+                        (Some(expected_ct), Some(current)) if current.create_time == expected_ct => {
+                            if let Some(auth_info) = authenticated_sync_info {
+                                match dao.insert_or_update_sync_info(&auth_info, Some(&connect_info))
+                                {
+                                    Ok(()) => true,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "failed to save authenticated SyncInfo for {peer_id_write}: {e}"
+                                        );
+                                        false
+                                    }
+                                }
+                            } else {
+                                match dao.update_discovered_endpoint(
+                                    &current,
+                                    &host_info,
+                                    verified_port,
+                                ) {
+                                    Ok(updated) => updated,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "failed to save verified endpoint for {peer_id_write}: {e}"
+                                        );
+                                        false
+                                    }
+                                }
                             }
                         }
-                    } else {
-                        match dao.update_discovered_endpoint(&current, &host_info, verified_port) {
-                            Ok(updated) => updated,
-                            Err(e) => {
-                                tracing::error!(
-                                    "failed to save verified endpoint for {peer_id_write}: {e}"
-                                );
-                                false
+                        // A paired key can exist without a `SyncRuntimeInfo` row (e.g. pairing
+                        // completed without nearby discovery or a `crosspaste-sync-info` header).
+                        // Once the target cryptographically proves key possession, recreate the
+                        // row (or merge into one concurrently created by an authenticated
+                        // heartbeat) from the mTLS-authenticated `SyncInfo` (v4) or the verified
+                        // endpoint (v3).
+                        (None, None) => {
+                            let to_insert = if let Some(auth_info) = authenticated_sync_info {
+                                auth_info
+                            } else {
+                                let mut verified_info = fallback_sync_info;
+                                verified_info.app_info.app_instance_id = peer_id_write.clone();
+                                verified_info.endpoint_info.host_info_list =
+                                    vec![host_info.clone()];
+                                verified_info.endpoint_info.port = i32::from(verified_port);
+                                verified_info
+                            };
+                            match dao.insert_or_update_sync_info(&to_insert, Some(&connect_info)) {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    tracing::error!(
+                                        "failed to recreate SyncRuntimeInfo for paired {peer_id_write}: {e}"
+                                    );
+                                    false
+                                }
                             }
                         }
+                        (None, Some(current)) => {
+                            if let Some(auth_info) = authenticated_sync_info {
+                                match dao.insert_or_update_sync_info(&auth_info, Some(&connect_info))
+                                {
+                                    Ok(()) => true,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "failed to save authenticated SyncInfo for {peer_id_write}: {e}"
+                                        );
+                                        false
+                                    }
+                                }
+                            } else {
+                                match dao.update_discovered_endpoint(
+                                    &current,
+                                    &host_info,
+                                    verified_port,
+                                ) {
+                                    Ok(updated) => updated,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "failed to save verified endpoint for {peer_id_write}: {e}"
+                                        );
+                                        false
+                                    }
+                                }
+                            }
+                        }
+                        _ => return None,
                     };
                     if !write_ok {
                         return None;
@@ -371,6 +443,15 @@ impl SyncManager {
                 candidate,
                 observed_server_spki,
             } => {
+                let Some(current_info) = current_info else {
+                    tracing::warn!(
+                        peer = %app_instance_id,
+                        endpoint = %target,
+                        ?mode,
+                        "Rejected unauthenticated manual target for paired key with no runtime row"
+                    );
+                    return ManualPairedOutcome::AuthenticationFailed;
+                };
                 let allow_provisional = match mode {
                     ManualPairedTargetMode::AddOrReconnect => {
                         current_info.connect_state == sync_state::UNVERIFIED

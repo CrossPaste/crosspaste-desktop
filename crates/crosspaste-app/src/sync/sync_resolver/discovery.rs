@@ -216,21 +216,12 @@ impl SyncResolver {
                                             .is_ok_and(|current| Arc::ptr_eq(&current, &key))
                                     {
                                         let dao = self.sync_runtime_info_dao.clone();
-                                        let peer_id = peer.clone();
-                                        let expected_create_time = info.create_time;
+                                        let info_for_update = info.clone();
                                         let host_for_update = host_info.clone();
                                         let hint_port = hint.port;
                                         tokio::task::spawn_blocking(move || {
-                                            let Some(current) =
-                                                dao.get_sync_runtime_info(&peer_id)?
-                                            else {
-                                                return Ok(false);
-                                            };
-                                            if current.create_time != expected_create_time {
-                                                return Ok(false);
-                                            }
                                             dao.update_discovered_endpoint(
-                                                &current,
+                                                &info_for_update,
                                                 &host_for_update,
                                                 hint_port,
                                             )

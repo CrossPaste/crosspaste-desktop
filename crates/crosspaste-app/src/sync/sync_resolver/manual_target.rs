@@ -28,6 +28,7 @@ use crate::net::ws::VerifiedEndpoint;
 
 use super::candidate::{CandidateEndpoint, telnet_indicates_v4_capable, verified_host_prefix};
 use super::handshake::CandidatePinRecovery;
+use super::state_machine::{PinMismatchBootstrapOutcome, classify_pin_mismatch_bootstrap};
 use super::{Result, SyncResolver};
 
 const MANUAL_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -196,7 +197,7 @@ impl SyncResolver {
                 }
                 self.note_telnet_v4_capability(peer_id, &telnet);
                 self.verify_authenticated_mtls_manual_target(
-                    peer_id, target, candidate, key, deadline,
+                    peer_id, target, candidate, key, deadline, true,
                 )
                 .await
             }
@@ -211,7 +212,7 @@ impl SyncResolver {
                         self.ws_sessions().close_plaintext_peer(peer_id);
                         self.forget_last_advertised(peer_id);
                         self.verify_authenticated_mtls_manual_target(
-                            peer_id, target, candidate, key, deadline,
+                            peer_id, target, candidate, key, deadline, false,
                         )
                         .await
                     }
@@ -238,6 +239,7 @@ impl SyncResolver {
         candidate: CandidateEndpoint,
         key: Arc<SecureMessageProcessor>,
         deadline: tokio::time::Instant,
+        check_unilateral_unpair: bool,
     ) -> ManualPairedProbeResult {
         let verified_ws = if self.ws_sessions().is_connected(peer_id) {
             None
@@ -257,6 +259,58 @@ impl SyncResolver {
                 .verify_endpoint(peer_id, target, &key)
                 .await
         {
+            if check_unilateral_unpair {
+                // The remote peer's TLS certificate still matched our pinned SPKI (e.g. the peer
+                // unilaterally deleted our pairing via `remove_device` while keeping its own TLS
+                // identity), so protected WS / endpointProof routes rejected us. Probe the pinned
+                // `/sync/tls/bootstrap/challenge` route to separate a genuine unilateral unpair
+                // (`DECRYPT_FAIL`) from transient network failures.
+                let bootstrap_result = self
+                    .sync_client_api
+                    .bootstrap_tls_pin(peer_id, target)
+                    .await;
+                match classify_pin_mismatch_bootstrap(&bootstrap_result) {
+                    PinMismatchBootstrapOutcome::PeerNotPaired => {
+                        let pinned_spki = self
+                            .secure_store
+                            .get_peer_transport_security(peer_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|entry| entry.pinned_spki_sha256);
+                        return ManualPairedProbeResult::UnauthenticatedEligibleForRepair {
+                            candidate,
+                            observed_server_spki: pinned_spki,
+                        };
+                    }
+                    PinMismatchBootstrapOutcome::Rotated => {
+                        // Peer still holds our key and completed idempotent bootstrap replay;
+                        // verify endpoint once over pinned mTLS.
+                        if self
+                            .sync_client_api
+                            .verify_endpoint(peer_id, target, &key)
+                            .await
+                        {
+                            let authenticated_sync_info = self
+                                .sync_client_api
+                                .sync_info_for_peer(target, Some(peer_id), false)
+                                .await
+                                .ok()
+                                .map(|(info, _)| {
+                                    prepare_manual_add_sync_info(info, &target.host, target.port)
+                                });
+                            return ManualPairedProbeResult::Authenticated(Box::new(
+                                AuthenticatedManualTarget {
+                                    candidate,
+                                    authenticated_sync_info,
+                                    verified_ws: None,
+                                    key,
+                                },
+                            ));
+                        }
+                    }
+                    PinMismatchBootstrapOutcome::Failed => {}
+                }
+            }
             return ManualPairedProbeResult::Failed;
         }
         let authenticated_sync_info = self
@@ -318,7 +372,7 @@ impl SyncResolver {
                     self.forget_last_advertised(peer_id);
                     return self
                         .verify_authenticated_mtls_manual_target(
-                            peer_id, target, candidate, key, deadline,
+                            peer_id, target, candidate, key, deadline, false,
                         )
                         .await;
                 }

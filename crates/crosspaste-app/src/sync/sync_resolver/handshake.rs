@@ -5,15 +5,17 @@
 //! asynchronous network probes, persistence writes, and timers.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crosspaste_core::dto::sync::HostInfo;
-use crosspaste_crypto::SpkiSha256;
+use crosspaste_crypto::{SecureMessageProcessor, SpkiSha256};
 use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
 
 use crate::net::HostAndPort;
 use crate::net::sync_api::{MAX_TRANSPORT_VERSION, VersionRelation};
 use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetProbeOutcome};
+use crate::net::ws::VerifiedEndpoint;
 use crate::sync::sync_event::ResolveCallback;
 
 use super::candidate::CandidateEndpoint;
@@ -614,10 +616,29 @@ impl SyncResolver {
         endpoint: &CandidateEndpoint,
         callback: &ResolveCallback,
     ) -> Result<i32> {
+        self.authenticate_endpoint_with_ws(info, endpoint, None, callback)
+            .await
+    }
+
+    async fn authenticate_endpoint_with_ws(
+        &self,
+        info: &SyncRuntimeInfo,
+        endpoint: &CandidateEndpoint,
+        verified_ws: Option<VerifiedEndpoint>,
+        callback: &ResolveCallback,
+    ) -> Result<i32> {
         let host = &endpoint.host_info.host_address;
         let prefix = Some(endpoint.host_info.network_prefix_length);
         if !endpoint.from_discovery {
-            return self.authenticate(info, host, prefix, callback).await;
+            let state = self.authenticate(info, host, prefix, callback).await?;
+            if state == sync_state::CONNECTED
+                && let Some(socket) = verified_ws
+                && !self.ws_sessions().is_connected(&info.app_instance_id)
+            {
+                self.ws_connector
+                    .use_verified_endpoint(&info.app_instance_id, socket);
+            }
+            return Ok(state);
         }
         let app_instance_id = &info.app_instance_id;
         if !self.secure_store.exist_crypt_public_key(app_instance_id)? {
@@ -644,14 +665,21 @@ impl SyncResolver {
                     self.clear_discovered_pin_mismatches(app_instance_id);
                     self.clear_provisional_unverified_target(app_instance_id);
                     self.clear_unverified_observed_spki(app_instance_id);
-                    let connected_info = SyncRuntimeInfo {
-                        port: i32::from(endpoint.port),
-                        connect_host_address: Some(host.clone()),
-                        connect_network_prefix_length: prefix,
-                        connect_state: sync_state::CONNECTED,
-                        ..info.clone()
-                    };
-                    self.attempt_websocket_upgrade(&connected_info, host);
+                    if let Some(socket) = verified_ws
+                        && !self.ws_sessions().is_connected(app_instance_id)
+                    {
+                        self.ws_connector
+                            .use_verified_endpoint(app_instance_id, socket);
+                    } else {
+                        let connected_info = SyncRuntimeInfo {
+                            port: i32::from(endpoint.port),
+                            connect_host_address: Some(host.clone()),
+                            connect_network_prefix_length: prefix,
+                            connect_state: sync_state::CONNECTED,
+                            ..info.clone()
+                        };
+                        self.attempt_websocket_upgrade(&connected_info, host);
+                    }
                 }
                 Ok(state)
             }
@@ -664,6 +692,12 @@ impl SyncResolver {
                     .peer_min_transport_version(app_instance_id)
                     .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION);
                 if authenticated_by_mtls {
+                    if info.connect_state == sync_state::UNVERIFIED {
+                        // A ratcheted peer that kept its TLS certificate after unilaterally
+                        // unpairing us stays UNVERIFIED while awaiting Pairing v3 re-verification,
+                        // preserving local credentials and the provisional target.
+                        return Ok(info.connect_state);
+                    }
                     tracing::info!(
                         "heartbeat key mismatch {app_instance_id} on pinned provisional endpoint {host}:{}, re-authenticating",
                         endpoint.port
@@ -693,12 +727,61 @@ impl SyncResolver {
                     .await
             }
             AuthenticateDecision::MarkDisconnected => {
+                if info.connect_state == sync_state::UNVERIFIED
+                    && self
+                        .secure_store
+                        .peer_min_transport_version(app_instance_id)
+                        .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION)
+                {
+                    // When a ratcheted peer kept its TLS cert after unilaterally unpairing us,
+                    // `/sync/heartbeat` returns 401 UNTRUSTED_IDENTITY (mapped to DISCONNECTED).
+                    // Probe pinned `/sync/tls/bootstrap/challenge`: if it confirms `DECRYPT_FAIL`,
+                    // stay UNVERIFIED and preserve the provisional target until Pairing v3 runs.
+                    let bootstrap_result = self
+                        .sync_client_api
+                        .bootstrap_tls_pin(app_instance_id, &endpoint.host_and_port())
+                        .await;
+                    if matches!(
+                        classify_pin_mismatch_bootstrap(&bootstrap_result),
+                        PinMismatchBootstrapOutcome::PeerNotPaired
+                    ) {
+                        return Ok(info.connect_state);
+                    }
+                }
                 self.clear_provisional_unverified_target(app_instance_id);
                 self.clear_unverified_observed_spki(app_instance_id);
                 self.update_connect_state_async(info, sync_state::DISCONNECTED)
                     .await
             }
         }
+    }
+
+    async fn verify_v3_endpoint_with_ws_or_http(
+        &self,
+        peer_id: &str,
+        target: &HostAndPort,
+        key: &Arc<SecureMessageProcessor>,
+    ) -> (bool, Option<VerifiedEndpoint>) {
+        let socket = if self.ws_sessions().is_connected(peer_id) {
+            None
+        } else {
+            tokio::time::timeout(
+                SLOW_TIMEOUT,
+                self.ws_connector
+                    .verify_endpoint(peer_id, target, key.clone()),
+            )
+            .await
+            .ok()
+            .flatten()
+        };
+        if socket.is_some() {
+            return (true, socket);
+        }
+        let http_ok = self
+            .sync_client_api
+            .verify_endpoint(peer_id, target, key)
+            .await;
+        (http_ok, None)
     }
 
     /// Heartbeats `host` with the trusted key, or, without one, offers the device for pairing.
@@ -1169,14 +1252,20 @@ impl SyncResolver {
                     .get_message_processor(&info.app_instance_id)
                 {
                     // If Pairing v3 just completed (saving the new key) or the target already holds
-                    // our shared key, authenticate and persist the verified endpoint.
-                    if self
-                        .sync_client_api
-                        .verify_endpoint(&info.app_instance_id, &prov_target, &key)
-                        .await
-                    {
+                    // our shared key, authenticate and persist the verified endpoint. Reuse the
+                    // same bounded WebSocket proof + HTTP proof fallback used during initial manual
+                    // probing so legacy Kotlin peers (which have `/ws/sync` but no HTTP
+                    // `/sync/heartbeat/proof/{nonce}` route) recover cleanly.
+                    let (prov_verified, prov_ws) = self
+                        .verify_v3_endpoint_with_ws_or_http(
+                            &info.app_instance_id,
+                            &prov_target,
+                            &key,
+                        )
+                        .await;
+                    if prov_verified {
                         return self
-                            .authenticate_endpoint(info, &provisional, callback)
+                            .authenticate_endpoint_with_ws(info, &provisional, prov_ws, callback)
                             .await;
                     }
                     // Otherwise check whether the authentic stored peer returned on its known address
@@ -1184,24 +1273,34 @@ impl SyncResolver {
                     if let Some(stored_host) = &info.connect_host_address
                         && stored_port > 0
                         && !self.is_self_endpoint(stored_host, stored_port)
-                        && self
-                            .sync_client_api
-                            .verify_endpoint(
+                    {
+                        let stored_target = HostAndPort::new(stored_host, stored_port);
+                        let (stored_verified, stored_ws) = self
+                            .verify_v3_endpoint_with_ws_or_http(
                                 &info.app_instance_id,
-                                &HostAndPort::new(stored_host, stored_port),
+                                &stored_target,
                                 &key,
                             )
-                            .await
-                    {
-                        self.clear_provisional_unverified_target(&info.app_instance_id);
-                        return self
-                            .authenticate(
-                                info,
-                                stored_host,
-                                info.connect_network_prefix_length,
-                                callback,
-                            )
                             .await;
+                        if stored_verified {
+                            self.clear_provisional_unverified_target(&info.app_instance_id);
+                            let state = self
+                                .authenticate(
+                                    info,
+                                    stored_host,
+                                    info.connect_network_prefix_length,
+                                    callback,
+                                )
+                                .await?;
+                            if state == sync_state::CONNECTED
+                                && let Some(socket) = stored_ws
+                                && !self.ws_sessions().is_connected(&info.app_instance_id)
+                            {
+                                self.ws_connector
+                                    .use_verified_endpoint(&info.app_instance_id, socket);
+                            }
+                            return Ok(state);
+                        }
                     }
                 }
                 let telnet = self

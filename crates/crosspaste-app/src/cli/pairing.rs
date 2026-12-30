@@ -300,11 +300,26 @@ impl CliPairingService {
                 {
                     ManualPairedOutcome::AuthenticatedConnected
                     | ManualPairedOutcome::AlreadyConnected
-                    | ManualPairedOutcome::ProvisionalRepairReady => self
-                        .sync_manager
-                        .get_sync_handler(&peer_id)
-                        .map(|handler| handler.current_sync_runtime_info())
-                        .or_else(|| self.find_runtime_info(&peer_id)),
+                    | ManualPairedOutcome::ProvisionalRepairReady => {
+                        let immediate = self
+                            .sync_manager
+                            .get_sync_handler(&peer_id)
+                            .map(|handler| handler.current_sync_runtime_info())
+                            .or_else(|| self.find_runtime_info(&peer_id));
+                        match immediate {
+                            Some(info) => Some(info),
+                            None => await_pairable_state_on_rx(
+                                rx,
+                                &self.sync_manager,
+                                &peer_id,
+                                None,
+                                false,
+                                Duration::from_secs(2),
+                            )
+                            .await
+                            .or_else(|| self.find_runtime_info(&peer_id)),
+                        }
+                    }
                     ManualPairedOutcome::AuthenticationFailed => {
                         return AddDeviceOutcome::IdentityMismatch(format!(
                             "Endpoint {target} did not authenticate as paired device '{peer_id}'; existing pairing was preserved. If the device was reinstalled, run 'crosspaste pair --address {target}' to re-pair."
