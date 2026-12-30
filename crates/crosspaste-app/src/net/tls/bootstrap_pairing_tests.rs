@@ -4920,9 +4920,74 @@ async fn manual_add_recovers_missing_runtime_row_for_authenticated_paired_key_an
     assert_eq!(recovered.port, i32::from(real_b.port));
     assert_eq!(recovered.connect_host_address.as_deref(), Some(LOOPBACK));
 
+    // 3. Legacy v3 orphaned key with tampered unauthenticated initial SyncInfo (e.g. forged
+    //    `platform = ChromeExtension` and `device_name`): endpoint proof succeeds, so the row is
+    //    recreated with ONLY the verified endpoint + neutral placeholder metadata — NEVER the
+    //    tampered unauthenticated fields.
+    const PEER_V3_ORPHAN_ID: &str = "v3-orphan-a-server";
+    let real_v3 = Step6Peer::start(PEER_V3_ORPHAN_ID, false).await;
+    peer_a
+        .secure_store
+        .save_crypt_public_key(
+            PEER_V3_ORPHAN_ID,
+            &real_v3
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+    real_v3
+        .secure_store
+        .save_crypt_public_key(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+    let mut tampered_v3_sync_info = real_v3.sync_info_for_peer();
+    tampered_v3_sync_info.app_info.app_version = "9.9.9-evil".into();
+    tampered_v3_sync_info.app_info.user_name = "evil-user".into();
+    tampered_v3_sync_info.endpoint_info.device_id = "forged-device-id".into();
+    tampered_v3_sync_info.endpoint_info.device_name = "TamperedName".into();
+    tampered_v3_sync_info.endpoint_info.platform = Platform {
+        name: Platform::CHROME_EXTENSION.to_owned(),
+        arch: "wasm".into(),
+        bit_mode: 32,
+        version: "0".into(),
+    };
+
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .reconcile_paired_manual_endpoint(
+                &tampered_v3_sync_info,
+                &real_v3.endpoint(),
+                ManualPairedTargetMode::AddOrReconnect,
+            )
+            .await,
+        ManualPairedOutcome::AuthenticatedConnected
+    );
+    let recovered_v3 = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_V3_ORPHAN_ID)
+        .unwrap()
+        .expect("verified v3 manual add must recreate missing SyncRuntimeInfo row");
+    assert_eq!(recovered_v3.connect_state, sync_state::CONNECTED);
+    assert_eq!(recovered_v3.port, i32::from(real_v3.port));
+    assert_eq!(recovered_v3.connect_host_address.as_deref(), Some(LOOPBACK));
+    assert_eq!(recovered_v3.platform.name, Platform::UNKNOWN_OS);
+    assert!(!recovered_v3.platform.is_extension());
+    assert_eq!(recovered_v3.device_name, PEER_V3_ORPHAN_ID);
+    assert_eq!(recovered_v3.device_id, "Unknown");
+    assert!(recovered_v3.app_version.is_empty());
+    assert!(recovered_v3.user_name.is_empty());
+
     peer_a.stop().await;
     real_b.stop().await;
     spoof_b.stop().await;
+    real_v3.stop().await;
 }
 
 /// Regression test for Codex P1 #3: when Peer B unilaterally removes Peer A (deleting Peer A's

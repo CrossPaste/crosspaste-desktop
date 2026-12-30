@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use crosspaste_core::dto::sync::SyncInfo;
+use crosspaste_core::app_info::AppInfo;
+use crosspaste_core::dto::sync::{EndpointInfo, SyncInfo};
+use crosspaste_core::platform::Platform;
 use crosspaste_storage::sync::{ConnectInfo, SyncRuntimeInfo, sync_state};
 use tokio::task::JoinSet;
 
@@ -301,7 +303,6 @@ impl SyncManager {
                 let host_info = candidate.host_info.clone();
                 let verified_port = candidate.port;
                 let expected_create_time = current_info.as_ref().map(|info| info.create_time);
-                let fallback_sync_info = sync_info.clone();
                 let persisted = tokio::task::spawn_blocking(move || {
                     let _write_gate = lock(&peer_write_gate);
                     {
@@ -360,20 +361,34 @@ impl SyncManager {
                         // A paired key can exist without a `SyncRuntimeInfo` row (e.g. pairing
                         // completed without nearby discovery or a `crosspaste-sync-info` header).
                         // Once the target cryptographically proves key possession, recreate the
-                        // row (or merge into one concurrently created by an authenticated
-                        // heartbeat) from the mTLS-authenticated `SyncInfo` (v4) or the verified
-                        // endpoint (v3).
+                        // row from mTLS-authenticated `SyncInfo` when available; otherwise insert
+                        // ONLY the verified identity + endpoint with neutral placeholder metadata
+                        // (never copying unauthenticated fields from the initial `/sync/syncInfo`),
+                        // letting subsequent authenticated heartbeats populate real metadata.
                         (None, None) => {
-                            let to_insert = if let Some(auth_info) = authenticated_sync_info {
-                                auth_info
-                            } else {
-                                let mut verified_info = fallback_sync_info;
-                                verified_info.app_info.app_instance_id = peer_id_write.clone();
-                                verified_info.endpoint_info.host_info_list =
-                                    vec![host_info.clone()];
-                                verified_info.endpoint_info.port = i32::from(verified_port);
-                                verified_info
-                            };
+                            let to_insert = authenticated_sync_info.unwrap_or_else(|| SyncInfo {
+                                app_info: AppInfo {
+                                    app_instance_id: peer_id_write.clone(),
+                                    app_version: String::new(),
+                                    app_revision: String::new(),
+                                    user_name: String::new(),
+                                    pairing_version: None,
+                                    max_transport_version: None,
+                                    tls_cert_spki_sha256: None,
+                                },
+                                endpoint_info: EndpointInfo {
+                                    device_id: "Unknown".to_owned(),
+                                    device_name: peer_id_write.clone(),
+                                    platform: Platform {
+                                        name: Platform::UNKNOWN_OS.to_owned(),
+                                        arch: String::new(),
+                                        bit_mode: 0,
+                                        version: String::new(),
+                                    },
+                                    host_info_list: vec![host_info.clone()],
+                                    port: i32::from(verified_port),
+                                },
+                            });
                             match dao.insert_or_update_sync_info(&to_insert, Some(&connect_info)) {
                                 Ok(()) => true,
                                 Err(e) => {
