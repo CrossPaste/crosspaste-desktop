@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
@@ -88,9 +89,20 @@ public sealed class AppLifecycleController : IDisposable
                     {
                         started.Shutdown();
                     }
+                    catch (Exception ex)
+                    {
+                        Trace.TraceWarning($"[AppLifecycleController] Discarded host shutdown failed: {ex.Message}");
+                    }
                     finally
                     {
-                        started.Dispose();
+                        try
+                        {
+                            started.Dispose();
+                        }
+                        catch (Exception ex)
+                        {
+                            Trace.TraceWarning($"[AppLifecycleController] Discarded host dispose failed: {ex.Message}");
+                        }
                     }
                     _dispatcher.TryEnqueue(() => onStateChanged(new HostLifecycleState.Stopped()));
                     return;
@@ -161,7 +173,14 @@ public sealed class AppLifecycleController : IDisposable
             }
             finally
             {
-                staleHost.Dispose();
+                try
+                {
+                    staleHost.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Trace.TraceWarning($"[AppLifecycleController] Stale host dispose failed during restart: {ex.Message}");
+                }
             }
         }
 
@@ -193,13 +212,34 @@ public sealed class AppLifecycleController : IDisposable
             {
                 hostToStop.Shutdown();
             }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[AppLifecycleController] Host shutdown failed: {ex.Message}");
+            }
             finally
             {
-                hostToStop.Dispose();
+                try
+                {
+                    hostToStop.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Trace.TraceWarning($"[AppLifecycleController] Host dispose failed: {ex.Message}");
+                }
             }
         });
 
-        shutdownTask.Wait(timeout ?? TimeSpan.FromSeconds(10));
+        try
+        {
+            if (!shutdownTask.Wait(timeout ?? TimeSpan.FromSeconds(10)))
+            {
+                Trace.TraceWarning("[AppLifecycleController] Host shutdown timed out.");
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[AppLifecycleController] Waiting for host shutdown failed: {ex.Message}");
+        }
     }
 
     public void Dispose()

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices.WindowsRuntime;
 using CrossPaste.Core;
@@ -435,57 +436,67 @@ internal sealed partial class PasteCardControl
             return;
         }
 
-        if (!_isSelected)
+        try
         {
-            _callbacks.OnSelect(_card.Id, false);
+            if (!_isSelected)
+            {
+                _callbacks.OnSelect(_card.Id, false);
+            }
+
+            var cardId = _card.Id;
+            var initialTags = _callbacks.OnGetCachedPasteTags(cardId) ?? new HashSet<long>();
+            var initialDevices = _connectedDevices;
+            // Populate synchronously before WinUI measures and opens the flyout so the very first
+            // right-click never opens empty, then update in place if fresh async results differ.
+            RebuildContextMenu(flyout, initialTags, initialDevices, batchImagePaths: null);
+
+            var shouldShowSyncTo = !_card.IsRemote;
+            var tagsTask = _callbacks.OnLoadPasteTagsAsync(cardId);
+            var devicesTask = shouldShowSyncTo
+                ? _callbacks.OnLoadConnectedDevicesAsync()
+                : Task.FromResult<IReadOnlyList<ConnectedDeviceViewModel>>(_connectedDevices);
+            Task<PasteDetailViewModel?>? detailTask = !_card.IsLoading
+                && _card.Kind == PasteKind.Image
+                && (_card.FileCount ?? 1) > 1
+                ? _callbacks.OnLoadPasteDetailAsync(cardId)
+                : null;
+
+            if (detailTask is not null)
+            {
+                await Task.WhenAll(tagsTask, devicesTask, detailTask);
+            }
+            else
+            {
+                await Task.WhenAll(tagsTask, devicesTask);
+            }
+
+            var freshTags = await tagsTask;
+            var freshDevices = await devicesTask;
+            var batchPaths = detailTask is not null ? (await detailTask)?.FilePaths : null;
+
+            if (_card.Id != cardId || !flyout.IsOpen)
+            {
+                return;
+            }
+
+            _connectedDevices = freshDevices;
+
+            var tagsChanged = freshTags.Count != initialTags.Count || !freshTags.SetEquals(initialTags);
+            var devicesChanged = freshDevices.Count != initialDevices.Count
+                || !freshDevices.Select(d => d.AppInstanceId).SequenceEqual(initialDevices.Select(d => d.AppInstanceId));
+            var ocrChanged = batchPaths is not null
+                && WindowsOcrEligibility.CanExtractText(_card, batchPaths) != WindowsOcrEligibility.CanExtractText(_card, null);
+
+            if (tagsChanged || devicesChanged || ocrChanged)
+            {
+                RebuildContextMenu(flyout, freshTags, freshDevices, batchPaths);
+            }
         }
-
-        var cardId = _card.Id;
-        var initialTags = _callbacks.OnGetCachedPasteTags(cardId) ?? new HashSet<long>();
-        var initialDevices = _connectedDevices;
-        // Populate synchronously before WinUI measures and opens the flyout so the very first
-        // right-click never opens empty, then update in place if fresh async results differ.
-        RebuildContextMenu(flyout, initialTags, initialDevices, batchImagePaths: null);
-
-        var shouldShowSyncTo = !_card.IsRemote;
-        var tagsTask = _callbacks.OnLoadPasteTagsAsync(cardId);
-        var devicesTask = shouldShowSyncTo
-            ? _callbacks.OnLoadConnectedDevicesAsync()
-            : Task.FromResult<IReadOnlyList<ConnectedDeviceViewModel>>(_connectedDevices);
-        Task<PasteDetailViewModel?>? detailTask = !_card.IsLoading
-            && _card.Kind == PasteKind.Image
-            && (_card.FileCount ?? 1) > 1
-            ? _callbacks.OnLoadPasteDetailAsync(cardId)
-            : null;
-
-        if (detailTask is not null)
+        catch (Exception ex)
         {
-            await Task.WhenAll(tagsTask, devicesTask, detailTask);
-        }
-        else
-        {
-            await Task.WhenAll(tagsTask, devicesTask);
-        }
-
-        if (_card.Id != cardId || !flyout.IsOpen)
-        {
-            return;
-        }
-
-        var freshTags = tagsTask.Result;
-        var freshDevices = devicesTask.Result;
-        var batchPaths = detailTask?.Result?.FilePaths;
-        _connectedDevices = freshDevices;
-
-        var tagsChanged = freshTags.Count != initialTags.Count || !freshTags.SetEquals(initialTags);
-        var devicesChanged = freshDevices.Count != initialDevices.Count
-            || !freshDevices.Select(d => d.AppInstanceId).SequenceEqual(initialDevices.Select(d => d.AppInstanceId));
-        var ocrChanged = batchPaths is not null
-            && WindowsOcrEligibility.CanExtractText(_card, batchPaths) != WindowsOcrEligibility.CanExtractText(_card, null);
-
-        if (tagsChanged || devicesChanged || ocrChanged)
-        {
-            RebuildContextMenu(flyout, freshTags, freshDevices, batchPaths);
+            // Swallow transient teardown, card-recycling, or host-disposal races so an async void
+            // flyout event handler can never crash the WinUI process.
+            Trace.TraceWarning($"[PasteCardControl] ContextFlyout_Opening failed: {ex.Message}");
         }
     }
 
