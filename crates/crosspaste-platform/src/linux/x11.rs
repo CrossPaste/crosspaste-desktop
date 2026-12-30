@@ -405,11 +405,10 @@ impl X11Backend {
         // If we are the current CLIPBOARD owner, read directly from our in-memory payloads to
         // avoid unnecessary X11 round trips.
         if let Some(own_payloads) = self.read_own_payloads() {
-            let max_bytes = options.max_read_bytes;
             let mimes: Vec<String> = own_payloads.iter().map(|(m, _)| m.clone()).collect();
             let map: HashMap<&str, &Arc<Vec<u8>>> =
                 own_payloads.iter().map(|(m, b)| (m.as_str(), b)).collect();
-            return build_contents_from_reader_with_options(&mimes, options, |mime| {
+            return build_contents_from_reader_with_options(&mimes, options, |mime, max_bytes| {
                 match map.get(mime) {
                     Some(bytes) if bytes.len() > max_bytes => {
                         warn!(
@@ -1249,9 +1248,10 @@ fn read_external_clipboard(
                 timestamp: timestamp_before,
             };
 
-            let max_bytes = options.max_read_bytes;
-            let read_result =
-                build_contents_from_reader_with_options(&targets, options, |target_name| {
+            let read_result = build_contents_from_reader_with_options(
+                &targets,
+                options,
+                |target_name, max_bytes| {
                     convert_and_read_target(
                         &conn,
                         window,
@@ -1261,7 +1261,8 @@ fn read_external_clipboard(
                         incr_atom,
                         max_bytes,
                     )
-                });
+                },
+            );
 
             read_result.filter(|_| {
                 let owner_after = current_selection_owner(&conn, clipboard).unwrap_or(0);

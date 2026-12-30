@@ -234,11 +234,24 @@ impl PasteSyncService {
             .send_relay_unchecked(local_paste_id, source, seen);
     }
 
+    pub fn live_max_non_file_bytes(&self) -> i64 {
+        self.config_manager
+            .as_ref()
+            .map_or(self.max_non_file_bytes, |m| {
+                non_file_limit_bytes(m.current().sync.max_non_file_paste_size_mib)
+            })
+    }
+
     pub async fn receive_live<'a>(
         &self,
-        paste: PasteData,
+        mut paste: PasteData,
         seen: impl Iterator<Item = &'a str>,
     ) -> Result<(), Code> {
+        let max_non_file_bytes = self.live_max_non_file_bytes();
+        crosspaste_core::paste::native_formats::sanitize_native_formats_in_paste_with_non_file_limit(
+            &mut paste,
+            max_non_file_bytes,
+        );
         let source = paste.app_instance_id.clone();
         let icon_source = paste.source.clone();
         let has_url_item = paste
@@ -247,12 +260,6 @@ impl PasteSyncService {
         let seen = sanitize_relay_seen(seen, MAX_RELAY_IDS);
         let dao = self.dao.clone();
         let peers = self.peers.clone();
-        let max_non_file_bytes = self
-            .config_manager
-            .as_ref()
-            .map_or(self.max_non_file_bytes, |m| {
-                non_file_limit_bytes(m.current().sync.max_non_file_paste_size_mib)
-            });
         let enable_relay = self.live_enable_relay();
         let sync_queue = self.sync_queue.clone();
         let recent = self.recent.clone();
@@ -357,7 +364,11 @@ impl WsLivePasteHandler for PasteSyncService {
         relay_seen: Vec<String>,
     ) -> WsReceiveFuture<'a> {
         Box::pin(async move {
-            crate::sync::paste_receive::bind_peer(&mut paste, &peer);
+            crate::sync::paste_receive::bind_peer_with_limit(
+                &mut paste,
+                &peer,
+                self.live_max_non_file_bytes(),
+            );
             self.receive_live(paste, relay_seen.iter().map(String::as_str))
                 .await
         })

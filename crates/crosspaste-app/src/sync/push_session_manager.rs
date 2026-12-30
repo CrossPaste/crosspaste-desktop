@@ -143,6 +143,10 @@ impl PushSessionManager {
         if !paste.is_file_type() {
             return Err(Code::PUSH_NOT_FILE_TYPE);
         }
+        crosspaste_core::paste::native_formats::sanitize_native_formats_in_paste(
+            &mut paste,
+            crosspaste_core::paste::native_formats::MAX_NATIVE_FORMATS_TOTAL_BYTES,
+        );
         let slot = self
             .slots
             .clone()

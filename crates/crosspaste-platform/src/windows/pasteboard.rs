@@ -314,6 +314,9 @@ impl Pasteboard for WindowsPasteboard {
                         continue;
                     }
                     let remaining = collector.remaining_bytes().min(max_bytes);
+                    if remaining == 0 {
+                        break;
+                    }
                     if let Some(bytes) = read_clipboard_bytes_bounded(fmt_id, remaining) {
                         collector.push(canonical_id.to_owned(), bytes);
                     }

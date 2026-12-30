@@ -286,10 +286,10 @@ impl WaylandBackend {
             return None;
         }
 
-        let max_bytes = options.max_read_bytes;
-        let snapshot = build_contents_from_reader_with_options(&mime_types, options, |mime| {
-            self.read_mime(expected_change_count, mime, max_bytes)
-        })?;
+        let snapshot =
+            build_contents_from_reader_with_options(&mime_types, options, |mime, max_bytes| {
+                self.read_mime(expected_change_count, mime, max_bytes)
+            })?;
 
         // Discard if a newer selection replaced this one mid-read.
         if self.change_count() != expected_change_count {
