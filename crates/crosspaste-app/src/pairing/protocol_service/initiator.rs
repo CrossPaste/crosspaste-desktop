@@ -119,6 +119,7 @@ impl PairingProtocolV3Service {
             role: PakeRole::Initiator,
             mode: PairingMode::ManualPin,
             qr_token_id: None,
+            qr_generation: None,
             request_id: hex(&intent.request_id),
             peer_app_instance_id: target_app_instance_id.to_owned(),
             peer_display_name: target_display_name.to_owned(),
@@ -315,6 +316,7 @@ impl PairingProtocolV3Service {
             role: PakeRole::Initiator,
             mode: PairingMode::Qr,
             qr_token_id: Some(uri.qr_token_id),
+            qr_generation: None,
             request_id: hex(&intent.request_id),
             peer_app_instance_id: uri.app_instance_id.clone(),
             peer_display_name: uri
