@@ -1409,6 +1409,78 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             self.assertIn("bad key!", proc4b.stderr)
             self.assertFalse(patched4b.exists())
 
+            # Case 5: native Windows python3.exe / jq.exe emitting CRLF under Git Bash
+            real_jq = shutil.which("jq")
+            assert real_jq is not None
+            crlf_bin = tmp_dir / "crlf-bin"
+            crlf_bin.mkdir()
+            shutil.copy2(fake_msstore, crlf_bin / "msstore")
+
+            crlf_py = crlf_bin / "python3"
+            crlf_py.write_text(
+                f"#!{sys.executable}\n"
+                "import subprocess, sys\n"
+                f"proc = subprocess.run([{sys.executable!r}, *sys.argv[1:]], capture_output=True)\n"
+                "sys.stdout.buffer.write(proc.stdout.replace(b'\\n', b'\\r\\n'))\n"
+                "sys.stderr.buffer.write(proc.stderr)\n"
+                "sys.exit(proc.returncode)\n",
+                encoding="utf-8",
+            )
+            crlf_py.chmod(0o755)
+
+            crlf_jq = crlf_bin / "jq"
+            crlf_jq.write_text(
+                f"#!{sys.executable}\n"
+                "import subprocess, sys\n"
+                f"proc = subprocess.run([{real_jq!r}, *sys.argv[1:]], capture_output=True)\n"
+                "sys.stdout.buffer.write(proc.stdout.replace(b'\\n', b'\\r\\n'))\n"
+                "sys.stderr.buffer.write(proc.stderr)\n"
+                "sys.exit(proc.returncode)\n",
+                encoding="utf-8",
+            )
+            crlf_jq.chmod(0o755)
+
+            patched5 = tmp_dir / "crlf-patched.json"
+            calls5 = tmp_dir / "crlf-calls.log"
+            env5 = {
+                **os.environ,
+                "PATH": f"{crlf_bin}:{os.environ.get('PATH', '')}",
+                "FAKE_SUBMISSION_JSON": json.dumps(
+                    {
+                        "Status": "PendingCommit",
+                        "Listings": {
+                            "en": {"BaseListing": {"ReleaseNotes": "old-en"}},
+                            "zh": {"BaseListing": {"ReleaseNotes": "old-zh"}},
+                            "it-it": {"BaseListing": {"ReleaseNotes": "old-it"}},
+                        },
+                    }
+                ),
+                "FAKE_PATCHED_OUT": str(patched5),
+                "FAKE_CALLS_LOG": str(calls5),
+            }
+            proc5 = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.3190",
+                    "--package",
+                    str(bundle_path),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                ],
+                env=env5,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc5.returncode, 0, f"stderr={proc5.stderr}\nstdout={proc5.stdout}")
+            self.assertIn("falling back to 'en'", proc5.stderr)
+            data5 = json.loads(patched5.read_text(encoding="utf-8"))
+            self.assertIn("Native desktop architecture", data5["Listings"]["en"]["BaseListing"]["ReleaseNotes"])
+            self.assertIn("原生桌面架构", data5["Listings"]["zh"]["BaseListing"]["ReleaseNotes"])
+            self.assertNotIn("\r", data5["Listings"]["zh"]["BaseListing"]["ReleaseNotes"])
+
 
 class MsStoreListingsUpdateTests(unittest.TestCase):
     @staticmethod

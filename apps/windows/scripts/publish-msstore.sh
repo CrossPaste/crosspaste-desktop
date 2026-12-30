@@ -664,38 +664,44 @@ PY
         | if .ended then . else flush(.) end
         | .out
       )
-  ' "$file"
+  ' "$file" | tr -d '\r'
 }
 
 NOTES_EN="$(release_notes "$WHATS_NEW_DIR/en.md")"
+NOTES_EN="${NOTES_EN//$'\r'/}"
 [[ -n "$NOTES_EN" ]] || { echo "No '# [$BASE_VERSION]' section found in $WHATS_NEW_DIR/en.md." >&2; exit 1; }
 
 NOTES_MAP_JSON='{}'
 NOTES_SUMMARY=""
+NOTE_TMP="$WORK_DIR/note-current.txt"
 for md_file in "$WHATS_NEW_DIR"/*.md; do
   [[ -f "$md_file" ]] || continue
   stem="${md_file##*/}"
   stem="${stem%.md}"
   notes_text="$(release_notes "$md_file")"
+  notes_text="${notes_text//$'\r'/}"
   if [[ -z "$notes_text" ]]; then
     echo "WARNING: no '# [$BASE_VERSION]' section in $md_file — skipping dedicated '$stem' notes." >&2
     continue
   fi
   if command -v python3 >/dev/null 2>&1; then
-    read -r char_len u16_len < <(printf '%s' "$notes_text" | python3 -c 'import sys; s = sys.stdin.buffer.read().decode("utf-8"); print(len(s), len(s.encode("utf-16-le")) // 2)')
+    read -r char_len u16_len < <(printf '%s' "$notes_text" | python3 -c 'import sys; s = sys.stdin.buffer.read().decode("utf-8"); u16 = len(s.encode("utf-16-le")) // 2; sys.stdout.buffer.write(f"{len(s)} {u16}\n".encode("ascii"))' | tr -d '\r')
   else
-    char_len="$(printf '%s' "$notes_text" | jq -jRs 'length')"
-    u16_len="$(printf '%s' "$notes_text" | jq -jRs 'explode | map(if . > 65535 then 2 else 1 end) | add // 0')"
+    char_len="$(printf '%s' "$notes_text" | jq -jRs 'length' | tr -d '\r')"
+    u16_len="$(printf '%s' "$notes_text" | jq -jRs 'explode | map(if . > 65535 then 2 else 1 end) | add // 0' | tr -d '\r')"
   fi
+  char_len="${char_len%$'\r'}"
+  u16_len="${u16_len%$'\r'}"
   if [[ "$u16_len" -gt "$RELEASE_NOTES_MAX" ]]; then
     echo "Release notes for '$stem' exceed $RELEASE_NOTES_MAX UTF-16 code units ($u16_len)." >&2
     exit 1
   fi
-  NOTES_MAP_JSON="$(jq -c --arg k "$stem" --arg v "$notes_text" '. + {($k): $v}' <<<"$NOTES_MAP_JSON")"
+  printf '%s' "$notes_text" > "$NOTE_TMP"
+  NOTES_MAP_JSON="$(jq -c --arg k "$stem" --rawfile v "$NOTE_TMP" '. + {($k): $v}' <<<"$NOTES_MAP_JSON" | tr -d '\r')"
   NOTES_SUMMARY+="$(printf '  %-8s chars=%d utf16=%d\n' "$stem" "$char_len" "$u16_len")"$'\n'
 done
 
-NOTES_ZH="$(jq -r '.zh // ""' <<<"$NOTES_MAP_JSON")"
+NOTES_ZH="$(jq -r '.zh // ""' <<<"$NOTES_MAP_JSON" | tr -d '\r')"
 echo "--- en-us release notes (${#NOTES_EN} chars) ---"
 echo "$NOTES_EN"
 echo "--- zh-cn release notes ---"
@@ -721,16 +727,16 @@ msstore submission get "$PRODUCT_ID" | tr -d '\r' | sed -e $'s/\x1b\\[[0-9;]*m//
 jq -e . "$SUBMISSION_FILE" >/dev/null || { echo "Could not parse submission JSON from 'msstore submission get'." >&2; exit 1; }
 
 jq -e '.Status and .Status != "Published"' "$SUBMISSION_FILE" >/dev/null || {
-  echo "Fetched submission is not a pending draft (Status=$(jq -r .Status "$SUBMISSION_FILE")); aborting before touching metadata." >&2
+  echo "Fetched submission is not a pending draft (Status=$(jq -r .Status "$SUBMISSION_FILE" | tr -d '\r')); aborting before touching metadata." >&2
   exit 1
 }
 
 jq -e '.Listings | type == "object"' "$SUBMISSION_FILE" >/dev/null || {
-  echo "Submission JSON missing object 'Listings' (top-level keys: $(jq -r 'keys | join(", ")' "$SUBMISSION_FILE")); refusing to guess." >&2
+  echo "Submission JSON missing object 'Listings' (top-level keys: $(jq -r 'keys | join(", ")' "$SUBMISSION_FILE" | tr -d '\r')); refusing to guess." >&2
   exit 1
 }
 
-LISTING_KEYS="$(jq -r '.Listings | keys | join(", ")' "$SUBMISSION_FILE")"
+LISTING_KEYS="$(jq -r '.Listings | keys | join(", ")' "$SUBMISSION_FILE" | tr -d '\r')"
 echo "Found submission listing locales: ${LISTING_KEYS:-<none>}"
 
 PLAN_FILE="$WORK_DIR/plan.json"
@@ -773,31 +779,33 @@ jq -c --slurpfile notes "$NOTES_MAP_FILE" '
             end
         end
     )
-' "$SUBMISSION_FILE" > "$PLAN_FILE"
+' "$SUBMISSION_FILE" | tr -d '\r' > "$PLAN_FILE"
 
 while IFS= read -r row; do
+  row="${row%$'\r'}"
   [[ -n "$row" ]] || continue
-  lkey="$(jq -r '.listingKey' <<<"$row")"
-  reason="$(jq -r '.reason' <<<"$row")"
+  lkey="$(jq -r '.listingKey' <<<"$row" | tr -d '\r')"
+  reason="$(jq -r '.reason' <<<"$row" | tr -d '\r')"
   echo "WARNING: skipping listing '$lkey' ($reason)." >&2
-done < <(jq -c '.[] | select(.action == "skip")' "$PLAN_FILE")
+done < <(jq -c '.[] | select(.action == "skip")' "$PLAN_FILE" | tr -d '\r')
 
-PATCH_COUNT="$(jq '[.[] | select(.action == "patch")] | length' "$PLAN_FILE")"
+PATCH_COUNT="$(jq '[.[] | select(.action == "patch")] | length' "$PLAN_FILE" | tr -d '\r')"
 if [[ "$PATCH_COUNT" -eq 0 ]]; then
   echo "No valid BCP-47 listing with BaseListing found in submission (found keys: ${LISTING_KEYS:-<none>}); refusing to guess." >&2
   exit 1
 fi
 
 while IFS= read -r row; do
+  row="${row%$'\r'}"
   [[ -n "$row" ]] || continue
-  lkey="$(jq -r '.listingKey' <<<"$row")"
-  src="$(jq -r '.sourceLocale' <<<"$row")"
-  fb="$(jq -r '.fallback' <<<"$row")"
+  lkey="$(jq -r '.listingKey' <<<"$row" | tr -d '\r')"
+  src="$(jq -r '.sourceLocale' <<<"$row" | tr -d '\r')"
+  fb="$(jq -r '.fallback' <<<"$row" | tr -d '\r')"
   if [[ "$fb" == "true" ]]; then
     echo "WARNING: no dedicated whats-new translation for listing '$lkey' — falling back to '$src'." >&2
   fi
   echo "Patching release notes: $lkey <- $src"
-done < <(jq -c '.[] | select(.action == "patch")' "$PLAN_FILE")
+done < <(jq -c '.[] | select(.action == "patch")' "$PLAN_FILE" | tr -d '\r')
 
 PATCHED_FILE="$WORK_DIR/patched-submission.json"
 jq -c --slurpfile notes "$NOTES_MAP_FILE" --slurpfile plan "$PLAN_FILE" '
@@ -806,7 +814,7 @@ jq -c --slurpfile notes "$NOTES_MAP_FILE" --slurpfile plan "$PLAN_FILE" '
       .;
       .Listings[$item.listingKey].BaseListing.ReleaseNotes = $notesMap[$item.sourceLocale]
     )
-' "$SUBMISSION_FILE" > "$PATCHED_FILE"
+' "$SUBMISSION_FILE" | tr -d '\r' > "$PATCHED_FILE"
 
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$PATCHED_FILE" "$NOTES_MAP_FILE" "$PLAN_FILE" "$RELEASE_NOTES_MAX" <<'PY'
