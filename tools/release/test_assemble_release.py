@@ -7,6 +7,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -253,19 +254,21 @@ class TestOssPathIsolation(unittest.TestCase):
 
 class TestUnifiedReleaseAssembly(unittest.TestCase):
     def test_full_three_platform_stage_and_verify_roundtrip(self) -> None:
+        ws_version = ar.read_workspace_version(REPO_ROOT / "Cargo.toml")
+        full_version = f"{ws_version}.1"
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
-            base_url = "https://oss.crosspaste.com/native-releases/3.0.0.1"
-            mac = _make_macos_bundle(tmp / "mac", version="3.0.0", revision=1, base_url=base_url)
-            win = _make_windows_bundle(tmp / "win", version="3.0.0", revision=1, base_url=base_url)
-            lin = _make_linux_bundle(tmp / "lin", version="3.0.0", revision=1)
+            base_url = f"https://oss.crosspaste.com/native-releases/{full_version}"
+            mac = _make_macos_bundle(tmp / "mac", version=ws_version, revision=1, base_url=base_url)
+            win = _make_windows_bundle(tmp / "win", version=ws_version, revision=1, base_url=base_url)
+            lin = _make_linux_bundle(tmp / "lin", version=ws_version, revision=1)
             out = tmp / "staged"
 
             rc = ar.main(
                 [
                     "stage",
                     "--version",
-                    "3.0.0",
+                    ws_version,
                     "--revision",
                     "1",
                     "--cargo-toml",
@@ -290,8 +293,8 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
             meta_dir = out / "site-staging" / "meta"
             rel_dir = out / "release"
 
-            self.assertTrue((pkg_dir / "debian" / "pool" / "main" / "c" / "crosspaste" / "crosspaste_3.0.0-1_amd64.deb").is_file())
-            self.assertTrue((pkg_dir / "rpm" / "crosspaste-3.0.0-1.x86_64.rpm").is_file())
+            self.assertTrue((pkg_dir / "debian" / "pool" / "main" / "c" / "crosspaste" / f"crosspaste_{ws_version}-1_amd64.deb").is_file())
+            self.assertTrue((pkg_dir / "rpm" / f"crosspaste-{ws_version}-1.x86_64.rpm").is_file())
             self.assertTrue((meta_dir / "debian" / "dists" / "stable" / "InRelease").is_file())
             self.assertTrue((meta_dir / "debian" / "crosspaste-archive-keyring.gpg").is_file())
             self.assertTrue((meta_dir / "rpm" / "repodata" / "repomd.xml.asc").is_file())
@@ -304,7 +307,7 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
             self.assertTrue((meta_dir / "metadata.properties").is_file())
             self.assertTrue((meta_dir / "desktop.json").is_file())
             self.assertTrue((meta_dir / "manifest.json").is_file())
-            self.assertEqual((out / "site-staging" / "staging-complete").read_text(encoding="utf-8").strip(), "3.0.0.1")
+            self.assertEqual((out / "site-staging" / "staging-complete").read_text(encoding="utf-8").strip(), full_version)
 
             # NetSparkle_Ed25519.pub must NOT leak into flat downloadable release/ dir.
             self.assertFalse((rel_dir / "NetSparkle_Ed25519.pub").exists())
@@ -312,7 +315,7 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
             checksum_text = (rel_dir / "checksum.txt").read_text(encoding="utf-8")
             self.assertRegex(
                 checksum_text,
-                r"(?m)^[0-9a-f]{64}  crosspaste-3\.0\.0-1-windows-amd64\.zip$",
+                rf"(?m)^[0-9a-f]{{64}}  crosspaste-{re.escape(ws_version)}-1-windows-amd64\.zip$",
             )
 
             # Full verification passes.
@@ -325,7 +328,7 @@ class TestUnifiedReleaseAssembly(unittest.TestCase):
                         "--release-dir",
                         str(rel_dir),
                         "--version",
-                        "3.0.0",
+                        ws_version,
                         "--revision",
                         "1",
                         "--channel",
@@ -1098,11 +1101,13 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
             )
 
     def test_render_github_release_notes_extracts_changelog_and_preview_banner(self) -> None:
+        ws_version = ar.read_workspace_version(REPO_ROOT / "Cargo.toml")
+        full_version = f"{ws_version}.1"
         repo_changelog = REPO_ROOT / "CHANGELOG.md"
         prod_notes = ar.render_github_release_notes(
             changelog_path=repo_changelog,
-            version="3.0.0",
-            full_version="3.0.0.1",
+            version=ws_version,
+            full_version=full_version,
             channel="production",
             prerelease=False,
         )
@@ -1135,9 +1140,9 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
                         "--changelog",
                         str(repo_changelog),
                         "--version",
-                        "3.0.0",
+                        ws_version,
                         "--full-version",
-                        "3.0.0.1",
+                        full_version,
                         "--channel",
                         "native-preview",
                         "--prerelease",
@@ -1150,7 +1155,7 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
                 0,
             )
             preview_notes = out_md.read_text(encoding="utf-8")
-            self.assertIn("Pre-release preview (`3.0.0.1`)", preview_notes)
+            self.assertIn(f"Pre-release preview (`{full_version}`)", preview_notes)
             self.assertIn("`linux, macos, windows` (2 downloadable artifact(s) + `checksum.txt`)", preview_notes)
 
             # Missing changelog section must fail.

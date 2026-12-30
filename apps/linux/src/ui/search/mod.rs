@@ -149,8 +149,9 @@ fn action_requires_host_ready(action: ShortcutAction) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ColdStartTriggerPlan {
-    start_minimized: bool,
+    present_search_window: bool,
     open_main_window: bool,
+    allow_first_launch_main_window: bool,
     deferred_action: Option<ShortcutAction>,
 }
 
@@ -160,13 +161,15 @@ fn plan_cold_start_trigger(
 ) -> ColdStartTriggerPlan {
     match trigger_action {
         Some(ShortcutAction::ShowMain) => ColdStartTriggerPlan {
-            start_minimized: true,
+            present_search_window: false,
             open_main_window: true,
+            allow_first_launch_main_window: false,
             deferred_action: None,
         },
         Some(ShortcutAction::HideWindow) => ColdStartTriggerPlan {
-            start_minimized: true,
+            present_search_window: false,
             open_main_window: false,
+            allow_first_launch_main_window: false,
             deferred_action: None,
         },
         Some(
@@ -178,13 +181,21 @@ fn plan_cold_start_trigger(
             | ShortcutAction::TogglePasteboardMonitoring
             | ShortcutAction::ToggleEncrypt),
         ) => ColdStartTriggerPlan {
-            start_minimized: true,
+            present_search_window: false,
             open_main_window: false,
+            allow_first_launch_main_window: false,
             deferred_action: Some(action),
         },
-        Some(ShortcutAction::ShowSearch | ShortcutAction::Paste) | None => ColdStartTriggerPlan {
-            start_minimized: explicit_minimize,
+        Some(ShortcutAction::ShowSearch) => ColdStartTriggerPlan {
+            present_search_window: !explicit_minimize,
             open_main_window: false,
+            allow_first_launch_main_window: false,
+            deferred_action: None,
+        },
+        Some(ShortcutAction::Paste) | None => ColdStartTriggerPlan {
+            present_search_window: false,
+            open_main_window: false,
+            allow_first_launch_main_window: !explicit_minimize,
             deferred_action: None,
         },
     }
@@ -453,7 +464,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
             (*caps_for_cmd).clone(),
             coordinator_for_cmd.clone(),
             hold_for_cmd.clone(),
-            plan.start_minimized,
+            plan.allow_first_launch_main_window,
         );
         ACTIVE_SHELL.with(|slot| {
             *slot.borrow_mut() = Some(shell.clone());
@@ -468,11 +479,16 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
             });
         }
 
-        if plan.start_minimized {
-            *hold_for_cmd.borrow_mut() = Some(app.hold());
+        if plan.present_search_window {
+            shell.present();
+        } else {
+            if hold_for_cmd.borrow().is_none() {
+                *hold_for_cmd.borrow_mut() = Some(app.hold());
+            }
             info!(
                 session = %caps_for_cmd.short_badge(),
-                "Started minimized; service host running without an open search window"
+                minimized = options.start_minimized,
+                "Started in background; service host running without an open search window"
             );
             if plan.open_main_window {
                 shell.open_main_window(
@@ -481,8 +497,6 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
                     activation_token,
                 );
             }
-        } else {
-            shell.present();
         }
 
         shell.start_host();
@@ -625,7 +639,7 @@ struct ShellController {
     focus_grace_source: RefCell<Option<glib::SourceId>>,
     last_focus_loss_hide_at: Cell<Option<Instant>>,
     shown_limited_capture_toast: Cell<bool>,
-    start_minimized: bool,
+    allow_first_launch_main_window: bool,
     main_window: RefCell<Option<Rc<MainWindowController>>>,
     height_preview_override: Cell<Option<u32>>,
     first_launch_completed: Cell<bool>,

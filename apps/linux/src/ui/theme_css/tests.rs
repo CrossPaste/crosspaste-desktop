@@ -152,6 +152,7 @@ fn main_window_undecorated_and_settings_css_rules_present() {
         assert!(css.contains(".cp-transfer-bottom-bar"));
         assert!(css.contains("progressbar.cp-transfer-progress"));
         assert!(css.contains("button.cp-transfer-action-btn"));
+        assert!(css.contains("button.cp-dialog-error-text-btn"));
         assert!(css.contains("button.cp-dialog-tonal-btn"));
         assert!(css.contains(".cp-dialog-title-sm"));
         assert!(css.contains(".cp-code-text"));

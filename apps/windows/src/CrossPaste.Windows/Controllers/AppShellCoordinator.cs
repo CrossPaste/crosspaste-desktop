@@ -753,10 +753,6 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
                     {
                         _trayController.ScheduleFirstLaunchTrayGuide(_launchOptions.StartMinimized);
                     }
-                    else
-                    {
-                        _searchWindow.ShowPanel();
-                    }
                 }
                 break;
 

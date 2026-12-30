@@ -128,21 +128,7 @@ public struct MainWindowView: View {
             ShortcutsModalOverlay(
                 localeStore: localeStore,
                 shortcutsStore: shortcutsStore,
-                notificationStore: notificationStore,
-                isShowingStartupGrantPrompt: settingsStore.isShowingGrantAccessibilityPrompt(
-                    hasBlockingModal: devicesStore.activeDialog != nil
-                        || devicesStore.snapshot.unverifiedDevice != nil
-                        || accountStore.isSignInModalVisible
-                        || accountStore.snapshot.removedFromAccount
-                        || storageStore.isMigrating
-                        || updateStore.showUpdateDialog
-                ),
-                onDismissStartupGrantPrompt: {
-                    settingsStore.dismissGrantAccessibilityPrompt()
-                },
-                onAccessibilityGrantedConfirm: {
-                    settingsStore.dismissGrantAccessibilityPrompt()
-                }
+                notificationStore: notificationStore
             )
 
             StorageModalOverlay(
@@ -197,19 +183,16 @@ public struct MainWindowView: View {
         }
         .onAppear {
             if isWindowVisible {
-                settingsStore.probeAccessibilityPermissionIfNeeded()
                 settingsStore.probeCliToolStatusIfNeeded()
             }
         }
         .onChange(of: settingsStore.isAttached) { _, attached in
             if attached && isWindowVisible {
-                settingsStore.probeAccessibilityPermissionIfNeeded()
                 settingsStore.probeCliToolStatusIfNeeded()
             }
         }
         .onChange(of: isWindowVisible) { _, visible in
             if visible {
-                settingsStore.probeAccessibilityPermissionIfNeeded()
                 settingsStore.probeCliToolStatusIfNeeded()
             }
         }
@@ -485,6 +468,7 @@ public struct MainWindowView: View {
             PasteboardSettingsView(
                 localeStore: localeStore,
                 settingsStore: settingsStore,
+                shortcutsStore: shortcutsStore,
                 router: router
             )
         case .sourceControl:

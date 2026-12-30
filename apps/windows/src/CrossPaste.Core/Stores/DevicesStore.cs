@@ -301,7 +301,7 @@ public sealed class DevicesStore : IDisposable
         set => _offlineExpanded = value;
     }
 
-    public static DevicesSnapshot DefaultSnapshot(string appVersion = "3.0.0") => new(
+    public static DevicesSnapshot DefaultSnapshot(string appVersion = "3.0.1") => new(
         Revision: 0,
         LocalDevice: new LocalDeviceViewModel(
             AppInstanceId: string.Empty,

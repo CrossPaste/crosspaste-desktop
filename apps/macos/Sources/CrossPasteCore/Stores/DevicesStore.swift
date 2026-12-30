@@ -143,7 +143,7 @@ public final class DevicesStore: ObservableObject {
                 appInstanceId: "",
                 deviceName: Host.current().localizedName ?? "Mac",
                 userName: NSUserName(),
-                appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.0",
+                appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.1",
                 deviceId: "",
                 platformKind: .macos,
                 platformDisplayName: "macOS",

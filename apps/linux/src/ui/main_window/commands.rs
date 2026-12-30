@@ -1036,9 +1036,9 @@ impl MainWindowController {
         action: ShortcutAction,
         keys: Vec<ShortcutKeyViewModel>,
         modal_seq: u64,
-    ) {
+    ) -> bool {
         if !self.shell.is_host_running() {
-            return;
+            return false;
         }
         let codes: Vec<i32> = keys.into_iter().map(|k| k.code).collect();
         let shell = self.shell.clone();
@@ -1051,6 +1051,7 @@ impl MainWindowController {
                 result,
             });
         });
+        true
     }
 
     pub fn spawn_load_saved_notifications(self: &Rc<Self>) {

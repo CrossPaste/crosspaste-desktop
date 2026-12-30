@@ -1223,6 +1223,7 @@ public sealed class CoreLogicTests
         Assert.False(LaunchOptions.Parse(Array.Empty<string>()).StartMinimized);
         Assert.True(LaunchOptions.Parse(["--minimize"]).StartMinimized);
         Assert.True(LaunchOptions.Parse(["--MINIMIZE"]).StartMinimized);
+        Assert.True(LaunchOptions.Parse(Array.Empty<string>(), activatedByStartupTask: true).StartMinimized);
     }
 
     [Fact]

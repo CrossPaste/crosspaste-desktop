@@ -64,8 +64,7 @@ public struct ShortcutKeysView: View {
 
     @Environment(\.crossPasteTheme) private var theme
     private let permissionChecker: AccessibilityPermissionChecking
-    @State private var isTrusted: Bool
-    @State private var promptedThisVisit: Bool = false
+    @State private var trustScope: AccessibilityTrustScope
 
     public init(
         localeStore: LocaleStore,
@@ -75,14 +74,14 @@ public struct ShortcutKeysView: View {
         self.localeStore = localeStore
         self.shortcutsStore = shortcutsStore
         self.permissionChecker = permissionChecker
-        self._isTrusted = State(initialValue: permissionChecker.isAccessibilityTrusted())
+        self._trustScope = State(initialValue: permissionChecker.accessibilityTrustScope())
     }
 
     public var body: some View {
         MainWindowScrollView {
             VStack(spacing: CrossPasteUISize.tiny) {
-                if !isTrusted {
-                    accessibilityBanner
+                if trustScope != .allApplications {
+                    autoPastePermissionBanner
                 }
 
                 SettingSectionHeader(title: localeStore.t("paste_action"))
@@ -149,39 +148,50 @@ public struct ShortcutKeysView: View {
             .padding(.bottom, CrossPasteUISize.medium)
         }
         .onAppear {
-            let trusted = permissionChecker.isAccessibilityTrusted()
-            isTrusted = trusted
-            if !trusted && !promptedThisVisit {
-                promptedThisVisit = true
-                shortcutsStore.showGrantAccessibilityDialog = true
-            }
+            trustScope = permissionChecker.accessibilityTrustScope()
         }
         .onChange(of: shortcutsStore.showGrantAccessibilityDialog) { _, isShowing in
             if !isShowing {
-                isTrusted = permissionChecker.isAccessibilityTrusted()
+                trustScope = permissionChecker.accessibilityTrustScope()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            isTrusted = permissionChecker.isAccessibilityTrusted()
+            trustScope = permissionChecker.accessibilityTrustScope()
         }
     }
 
-    private var accessibilityBanner: some View {
-        HStack(spacing: 10) {
+    private var autoPastePermissionBanner: some View {
+        let isPartial = trustScope == .selectedApplications
+        let titleKey = isPartial
+            ? "auto_paste_permission_partial_title"
+            : "accessibility_permission_title"
+        let descKey = isPartial
+            ? "auto_paste_permission_partial_desc"
+            : "auto_paste_permission_banner_desc"
+        let buttonKey = isPartial
+            ? "auto_paste_permission_manage_btn"
+            : "auto_paste_permission_setup_btn"
+
+        return HStack(spacing: 10) {
             CrossPasteIconView(.approval, size: 20)
-                .foregroundStyle(theme.warningColor)
+                .foregroundStyle(theme.infoColor)
             VStack(alignment: .leading, spacing: 2) {
-                Text(localeStore.t("accessibility_permission_title"))
+                Text(localeStore.t(titleKey))
                     .font(theme.font(size: 13, weight: .semibold))
-                    .foregroundStyle(theme.warningOnContainer)
-                Text(localeStore.t("accessibility_permission_desc"))
-                    .font(theme.font(size: 11.5))
-                    .foregroundStyle(theme.warningOnContainer.opacity(0.85))
-                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(theme.infoOnContainer)
+                Text(
+                    localeStore.t(
+                        descKey,
+                        ["shortcut": shortcutsStore.pasteShortcutDisplayString]
+                    )
+                )
+                .font(theme.font(size: 11.5))
+                .foregroundStyle(theme.infoOnContainer.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Button(localeStore.t("accessibility_permission_btn")) {
-                PasteActionController.openAccessibilitySettings()
+            Button(localeStore.t(buttonKey)) {
+                shortcutsStore.showGrantAccessibilityDialog = true
             }
             .controlSize(.small)
         }
@@ -191,7 +201,7 @@ public struct ShortcutKeysView: View {
                 cornerRadius: CrossPasteUISize.small2X,
                 style: .continuous
             )
-            .fill(theme.warningContainer)
+            .fill(theme.infoContainer)
         )
     }
 }
@@ -239,31 +249,22 @@ public struct ShortcutsModalOverlay: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var shortcutsStore: ShortcutsStore
     @ObservedObject public var notificationStore: NotificationStore
-    public let isShowingStartupGrantPrompt: Bool
-    public let onDismissStartupGrantPrompt: () -> Void
-    public let onAccessibilityGrantedConfirm: () -> Void
 
     @Environment(\.crossPasteTheme) private var theme
 
     public init(
         localeStore: LocaleStore,
         shortcutsStore: ShortcutsStore,
-        notificationStore: NotificationStore,
-        isShowingStartupGrantPrompt: Bool = false,
-        onDismissStartupGrantPrompt: @escaping () -> Void = {},
-        onAccessibilityGrantedConfirm: @escaping () -> Void = {}
+        notificationStore: NotificationStore
     ) {
         self.localeStore = localeStore
         self.shortcutsStore = shortcutsStore
         self.notificationStore = notificationStore
-        self.isShowingStartupGrantPrompt = isShowingStartupGrantPrompt
-        self.onDismissStartupGrantPrompt = onDismissStartupGrantPrompt
-        self.onAccessibilityGrantedConfirm = onAccessibilityGrantedConfirm
     }
 
     public var body: some View {
         if let action = shortcutsStore.activeEditingAction {
-            modalContainer(dismissOnClickOutside: true) {
+            modalContainer(width: 380, dismissOnClickOutside: true) {
                 shortcutsStore.endEditing()
             } content: {
                 SetShortcutKeysDialogView(
@@ -276,31 +277,25 @@ public struct ShortcutsModalOverlay: View {
                 }
                 .id(action)
             }
-        } else if shortcutsStore.showGrantAccessibilityDialog || isShowingStartupGrantPrompt {
-            let dismissForStartup = isShowingStartupGrantPrompt
-            modalContainer(dismissOnClickOutside: false) {
+        } else if shortcutsStore.showGrantAccessibilityDialog {
+            modalContainer(width: 380, dismissOnClickOutside: true) {
                 shortcutsStore.showGrantAccessibilityDialog = false
-                if dismissForStartup {
-                    onDismissStartupGrantPrompt()
-                }
             } content: {
                 GrantAccessibilityDialogView(
                     localeStore: localeStore,
+                    pasteShortcutDisplay: shortcutsStore.pasteShortcutDisplayString,
                     onGrantedConfirm: {
                         shortcutsStore.showGrantAccessibilityDialog = false
-                        onAccessibilityGrantedConfirm()
                     }
                 ) {
                     shortcutsStore.showGrantAccessibilityDialog = false
-                    if dismissForStartup {
-                        onDismissStartupGrantPrompt()
-                    }
                 }
             }
         }
     }
 
     private func modalContainer<Content: View>(
+        width: CGFloat = 360,
         dismissOnClickOutside: Bool,
         onDismiss: @escaping () -> Void,
         @ViewBuilder content: () -> Content
@@ -316,7 +311,7 @@ public struct ShortcutsModalOverlay: View {
                 }
 
             content()
-                .frame(width: 360)
+                .frame(width: width)
                 .background(
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .fill(theme.surfaceContainerHigh)
@@ -336,7 +331,8 @@ public struct ShortcutsModalOverlay: View {
     }
 }
 
-/// 1:1 macOS implementation of Kotlin `SetShortcutKeysDialog.kt` (`dialogWidth = 360`).
+/// macOS shortcut editor dialog based on Kotlin `SetShortcutKeysDialog.kt` (`width = 380`),
+/// extended with an explicit leading `Clear` button for assigned shortcuts (issue #5490).
 public struct SetShortcutKeysDialogView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var shortcutsStore: ShortcutsStore
@@ -402,15 +398,25 @@ public struct SetShortcutKeysDialogView: View {
                 .padding(.horizontal, CrossPasteUISize.medium)
                 .frame(maxWidth: .infinity)
                 .frame(height: 44)
+                .background(theme.surfaceContainer)
+                .clipShape(boxShape)
                 .overlay(
-                    boxShape.stroke(theme.onSurface, lineWidth: CrossPasteUISize.tiny5X)
+                    boxShape.stroke(theme.primary, lineWidth: 1.5)
                 )
             }
             .padding(.top, CrossPasteUISize.medium)
             .padding(.bottom, CrossPasteUISize.xLarge)
 
-            // Actions (`Cancel` text button + `Confirm` tonal button)
+            // Actions (leading `Clear` when assigned + trailing `Cancel` and `Confirm`)
             HStack(spacing: CrossPasteUISize.tiny) {
+                if canClear {
+                    CrossPasteDialogButton(
+                        title: localeStore.t("shortcut_clear"),
+                        type: .errorText
+                    ) {
+                        clearSelection()
+                    }
+                }
                 Spacer(minLength: 0)
                 CrossPasteDialogButton(
                     title: localeStore.t("cancel"),
@@ -420,7 +426,8 @@ public struct SetShortcutKeysDialogView: View {
                 }
                 CrossPasteDialogButton(
                     title: localeStore.t("confirm"),
-                    type: .tonal
+                    type: .tonal,
+                    isEnabled: canConfirm
                 ) {
                     confirmSelection()
                 }
@@ -433,6 +440,25 @@ public struct SetShortcutKeysDialogView: View {
         .onDisappear {
             removeMonitors()
         }
+    }
+
+    public static func canClear(
+        action: ShortcutAction,
+        existingKeys: [ShortcutKeyViewModel]
+    ) -> Bool {
+        action != .paste && !existingKeys.isEmpty
+    }
+
+    public static func canConfirm(capturedKeys: [ShortcutKeyViewModel]) -> Bool {
+        !capturedKeys.isEmpty
+    }
+
+    private var canClear: Bool {
+        Self.canClear(action: action, existingKeys: shortcutsStore.keys(for: action))
+    }
+
+    private var canConfirm: Bool {
+        Self.canConfirm(capturedKeys: capturedKeys)
     }
 
     /// Validates `capturedKeys` against macOS runtime dispatch rules and persists via
@@ -483,9 +509,25 @@ public struct SetShortcutKeysDialogView: View {
     }
 
     private func confirmSelection() {
+        guard canConfirm else { return }
         let saved = Self.submitCapturedKeys(
             action: action,
             capturedKeys: capturedKeys,
+            localeStore: localeStore,
+            shortcutsStore: shortcutsStore,
+            notificationStore: notificationStore
+        )
+        if saved {
+            capturedKeys = []
+            onDismiss()
+        }
+    }
+
+    private func clearSelection() {
+        guard canClear else { return }
+        let saved = Self.submitCapturedKeys(
+            action: action,
+            capturedKeys: [],
             localeStore: localeStore,
             shortcutsStore: shortcutsStore,
             notificationStore: notificationStore
@@ -541,30 +583,66 @@ public struct SetShortcutKeysDialogView: View {
     }
 }
 
-/// 1:1 macOS implementation of Kotlin `GrantAccessibilityDialog.kt` (`dialogWidth = 360`).
+/// User-triggered macOS Auto-Paste permission guidance dialog (evolved from Kotlin
+/// `GrantAccessibilityDialog.kt`, updated for Carbon zero-permission global hotkeys and macOS
+/// 27 / 27.3 Privacy & Security pane naming).
 public struct GrantAccessibilityDialogView: View {
     @ObservedObject public var localeStore: LocaleStore
+    public let pasteShortcutDisplay: String
     public let onGrantedConfirm: (() -> Void)?
     public let onDismiss: () -> Void
 
     private let permissionChecker: AccessibilityPermissionChecking
+    private let permissionPane: MacOSAutoPastePermissionPane
 
     @Environment(\.crossPasteTheme) private var theme
-    @State private var isGranted: Bool = false
+    @State private var initialTrustScope: AccessibilityTrustScope
+    @State private var currentTrustScope: AccessibilityTrustScope
 
     public init(
         localeStore: LocaleStore,
+        pasteShortcutDisplay: String = "⌘V",
         permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
+        permissionPane: MacOSAutoPastePermissionPane = .resolve(),
         onGrantedConfirm: (() -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.localeStore = localeStore
+        self.pasteShortcutDisplay = pasteShortcutDisplay
         self.permissionChecker = permissionChecker
+        self.permissionPane = permissionPane
         self.onGrantedConfirm = onGrantedConfirm
         self.onDismiss = onDismiss
+        let initial = permissionChecker.accessibilityTrustScope()
+        self._initialTrustScope = State(initialValue: initial)
+        self._currentTrustScope = State(initialValue: initial)
+    }
+
+    /// Returns `true` when the user newly elevated Auto-Paste permission while this dialog is open:
+    /// - Opened from `.denied` -> elevated to `.selectedApplications` or `.allApplications`.
+    /// - Opened from `.selectedApplications` -> elevated to `.allApplications`.
+    /// When opened to manage existing permissions without elevating further, keeps "Open System
+    /// Settings" available so the user can inspect or add apps.
+    public static func hasNewlyElevatedTrust(
+        initial: AccessibilityTrustScope,
+        current: AccessibilityTrustScope
+    ) -> Bool {
+        switch initial {
+        case .denied:
+            return current != .denied
+        case .selectedApplications:
+            return current == .allApplications
+        case .allApplications:
+            return false
+        }
+    }
+
+    private var hasNewlyElevatedTrust: Bool {
+        Self.hasNewlyElevatedTrust(initial: initialTrustScope, current: currentTrustScope)
     }
 
     public var body: some View {
+        let settingsPath = localeStore.t(permissionPane.settingsPathLocalizationKey)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: CrossPasteUISize.medium) {
                 CrossPasteIconView(.approval, size: CrossPasteUISize.xLarge)
@@ -576,13 +654,45 @@ public struct GrantAccessibilityDialogView: View {
             }
             .padding(.top, CrossPasteUISize.tiny)
 
-            Text(localeStore.t("accessibility_permission_desc"))
+            VStack(alignment: .leading, spacing: CrossPasteUISize.small2X) {
+                Text(
+                    localeStore.t(
+                        "accessibility_permission_desc",
+                        [
+                            "path": settingsPath,
+                            "shortcut": pasteShortcutDisplay,
+                        ]
+                    )
+                )
                 .font(theme.font(size: 13.5, weight: .regular))
                 .foregroundStyle(theme.onSurfaceVariant)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, CrossPasteUISize.medium)
-                .padding(.bottom, CrossPasteUISize.xLarge)
+
+                if permissionPane.supportsPerAppSelection {
+                    HStack(alignment: .top, spacing: CrossPasteUISize.tiny) {
+                        CrossPasteIconView(.info, size: 15)
+                            .foregroundStyle(theme.infoColor)
+                            .padding(.top, 1)
+                        Text(localeStore.t("auto_paste_permission_macos27_3_tip"))
+                            .font(theme.font(size: 12, weight: .regular))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                            .lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(
+                            cornerRadius: CrossPasteUISize.tiny,
+                            style: .continuous
+                        )
+                        .fill(theme.surfaceContainer)
+                    )
+                }
+            }
+            .padding(.top, CrossPasteUISize.medium)
+            .padding(.bottom, CrossPasteUISize.xLarge)
 
             HStack(spacing: CrossPasteUISize.tiny) {
                 Spacer(minLength: 0)
@@ -592,7 +702,7 @@ public struct GrantAccessibilityDialogView: View {
                 ) {
                     onDismiss()
                 }
-                if isGranted {
+                if hasNewlyElevatedTrust {
                     CrossPasteDialogButton(
                         title: localeStore.t("confirm"),
                         type: .filled
@@ -614,10 +724,14 @@ public struct GrantAccessibilityDialogView: View {
             }
         }
         .padding(CrossPasteUISize.xLarge)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            currentTrustScope = permissionChecker.accessibilityTrustScope()
+        }
         .task {
             while !Task.isCancelled {
-                if permissionChecker.isAccessibilityTrusted() {
-                    isGranted = true
+                let scope = permissionChecker.accessibilityTrustScope()
+                currentTrustScope = scope
+                if Self.hasNewlyElevatedTrust(initial: initialTrustScope, current: scope) {
                     break
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)

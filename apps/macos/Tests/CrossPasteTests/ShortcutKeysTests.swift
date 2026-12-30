@@ -276,7 +276,14 @@ final class ShortcutKeysTests: XCTestCase {
         )
         XCTAssertEqual(shortcutsStore.keys(for: .pastePlainText).map(\.label), ["⇧", "⌘", "T"])
 
-        // Empty capture clears the binding.
+        // Clear button visibility & Confirm button enablement guards.
+        XCTAssertFalse(SetShortcutKeysDialogView.canClear(action: .paste, existingKeys: originalSearch))
+        XCTAssertFalse(SetShortcutKeysDialogView.canClear(action: .pastePlainText, existingKeys: []))
+        XCTAssertTrue(SetShortcutKeysDialogView.canClear(action: .showSearch, existingKeys: originalSearch))
+        XCTAssertFalse(SetShortcutKeysDialogView.canConfirm(capturedKeys: []))
+        XCTAssertTrue(SetShortcutKeysDialogView.canConfirm(capturedKeys: originalSearch))
+
+        // Empty capture clears the binding (invoked by the explicit Clear button).
         XCTAssertTrue(
             SetShortcutKeysDialogView.submitCapturedKeys(
                 action: .pastePlainText,
@@ -364,47 +371,123 @@ final class ShortcutKeysTests: XCTestCase {
         let notificationStore = NotificationStore()
 
         for theme in [CrossPasteTheme.light, CrossPasteTheme.dark] {
-            let page = ShortcutKeysView(
-                localeStore: localeStore,
-                shortcutsStore: shortcutsStore,
-                permissionChecker: AlwaysTrustedChecker()
-            )
-            .environment(\.crossPasteTheme, theme)
+            for scope in [
+                AccessibilityTrustScope.denied,
+                .selectedApplications,
+                .allApplications,
+            ] {
+                let page = ShortcutKeysView(
+                    localeStore: localeStore,
+                    shortcutsStore: shortcutsStore,
+                    permissionChecker: ScopedPermissionChecker(scope: scope)
+                )
+                .environment(\.crossPasteTheme, theme)
 
-            let host = NSHostingView(rootView: page)
-            host.frame = NSRect(x: 0, y: 0, width: 440, height: 636)
-            host.layoutSubtreeIfNeeded()
-            XCTAssertGreaterThan(host.fittingSize.height, 0)
+                let host = NSHostingView(rootView: page)
+                host.frame = NSRect(x: 0, y: 0, width: 440, height: 636)
+                host.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(host.fittingSize.height, 0)
+                // Visiting Shortcuts must never auto-open the Auto-Paste guidance modal.
+                XCTAssertFalse(shortcutsStore.showGrantAccessibilityDialog)
+            }
 
-            let dialog = SetShortcutKeysDialogView(
-                localeStore: localeStore,
-                shortcutsStore: shortcutsStore,
-                notificationStore: notificationStore,
-                action: .pastePlainText,
-                onDismiss: {}
-            )
-            .environment(\.crossPasteTheme, theme)
+            for action in [ShortcutAction.pastePlainText, ShortcutAction.showSearch] {
+                let dialog = SetShortcutKeysDialogView(
+                    localeStore: localeStore,
+                    shortcutsStore: shortcutsStore,
+                    notificationStore: notificationStore,
+                    action: action,
+                    onDismiss: {}
+                )
+                .environment(\.crossPasteTheme, theme)
 
-            let dialogHost = NSHostingView(rootView: dialog)
-            dialogHost.frame = NSRect(x: 0, y: 0, width: 360, height: 280)
-            dialogHost.layoutSubtreeIfNeeded()
-            XCTAssertGreaterThan(dialogHost.fittingSize.height, 0)
+                let dialogHost = NSHostingView(rootView: dialog)
+                dialogHost.frame = NSRect(x: 0, y: 0, width: 380, height: 280)
+                dialogHost.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(dialogHost.fittingSize.height, 0)
+            }
 
-            let accessDialog = GrantAccessibilityDialogView(
-                localeStore: localeStore,
-                permissionChecker: AlwaysTrustedChecker(),
-                onDismiss: {}
-            )
-            .environment(\.crossPasteTheme, theme)
+            for pane in [
+                MacOSAutoPastePermissionPane.accessibilityLegacy,
+                .deviceControlAndDataAccess,
+                .systemAndAppProtectionOverride,
+            ] {
+                let accessDialog = GrantAccessibilityDialogView(
+                    localeStore: localeStore,
+                    permissionChecker: ScopedPermissionChecker(scope: .denied),
+                    permissionPane: pane,
+                    onDismiss: {}
+                )
+                .environment(\.crossPasteTheme, theme)
 
-            let accessHost = NSHostingView(rootView: accessDialog)
-            accessHost.frame = NSRect(x: 0, y: 0, width: 360, height: 240)
-            accessHost.layoutSubtreeIfNeeded()
-            XCTAssertGreaterThan(accessHost.fittingSize.height, 0)
+                let accessHost = NSHostingView(rootView: accessDialog)
+                accessHost.frame = NSRect(x: 0, y: 0, width: 380, height: 280)
+                accessHost.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(accessHost.fittingSize.height, 0)
+            }
         }
+    }
+
+    func testAutoPastePermissionPaneVersionResolutionAndTrustElevationLogic() {
+        XCTAssertEqual(
+            MacOSAutoPastePermissionPane.resolve(
+                for: OperatingSystemVersion(majorVersion: 14, minorVersion: 6, patchVersion: 0)
+            ),
+            .accessibilityLegacy
+        )
+        XCTAssertEqual(
+            MacOSAutoPastePermissionPane.resolve(
+                for: OperatingSystemVersion(majorVersion: 26, minorVersion: 4, patchVersion: 0)
+            ),
+            .accessibilityLegacy
+        )
+        XCTAssertEqual(
+            MacOSAutoPastePermissionPane.resolve(
+                for: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+            ),
+            .deviceControlAndDataAccess
+        )
+        XCTAssertEqual(
+            MacOSAutoPastePermissionPane.resolve(
+                for: OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)
+            ),
+            .deviceControlAndDataAccess
+        )
+        XCTAssertEqual(
+            MacOSAutoPastePermissionPane.resolve(
+                for: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+            ),
+            .systemAndAppProtectionOverride
+        )
+        XCTAssertEqual(
+            MacOSAutoPastePermissionPane.resolve(
+                for: OperatingSystemVersion(majorVersion: 28, minorVersion: 0, patchVersion: 0)
+            ),
+            .systemAndAppProtectionOverride
+        )
+
+        XCTAssertFalse(MacOSAutoPastePermissionPane.accessibilityLegacy.supportsPerAppSelection)
+        XCTAssertFalse(MacOSAutoPastePermissionPane.deviceControlAndDataAccess.supportsPerAppSelection)
+        XCTAssertTrue(MacOSAutoPastePermissionPane.systemAndAppProtectionOverride.supportsPerAppSelection)
+
+        // Opened from denied: elevating to either selected apps or all apps flips to Confirm.
+        XCTAssertFalse(GrantAccessibilityDialogView.hasNewlyElevatedTrust(initial: .denied, current: .denied))
+        XCTAssertTrue(GrantAccessibilityDialogView.hasNewlyElevatedTrust(initial: .denied, current: .selectedApplications))
+        XCTAssertTrue(GrantAccessibilityDialogView.hasNewlyElevatedTrust(initial: .denied, current: .allApplications))
+
+        // Opened from selected apps (Manage): stays Open System Settings until elevated to all apps.
+        XCTAssertFalse(GrantAccessibilityDialogView.hasNewlyElevatedTrust(initial: .selectedApplications, current: .denied))
+        XCTAssertFalse(GrantAccessibilityDialogView.hasNewlyElevatedTrust(initial: .selectedApplications, current: .selectedApplications))
+        XCTAssertTrue(GrantAccessibilityDialogView.hasNewlyElevatedTrust(initial: .selectedApplications, current: .allApplications))
+
+        // Opened from all apps: stays Open System Settings so user can inspect or revoke access.
+        XCTAssertFalse(GrantAccessibilityDialogView.hasNewlyElevatedTrust(initial: .allApplications, current: .allApplications))
+        XCTAssertFalse(GrantAccessibilityDialogView.hasNewlyElevatedTrust(initial: .allApplications, current: .selectedApplications))
     }
 }
 
-private struct AlwaysTrustedChecker: AccessibilityPermissionChecking {
-    func isAccessibilityTrusted() -> Bool { true }
+private struct ScopedPermissionChecker: AccessibilityPermissionChecking {
+    let scope: AccessibilityTrustScope
+    func isAccessibilityTrusted() -> Bool { scope != .denied }
+    func accessibilityTrustScope() -> AccessibilityTrustScope { scope }
 }

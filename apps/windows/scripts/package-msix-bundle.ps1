@@ -127,6 +127,7 @@ foreach ($rawPath in $MsixPaths) {
         $ns.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
         $ns.AddNamespace("uap3", "http://schemas.microsoft.com/appx/manifest/uap/windows10/3")
         $ns.AddNamespace("uap8", "http://schemas.microsoft.com/appx/manifest/uap/windows10/8")
+        $ns.AddNamespace("desktop", "http://schemas.microsoft.com/appx/manifest/desktop/windows10")
         $ns.AddNamespace("desktop2", "http://schemas.microsoft.com/appx/manifest/desktop/windows10/2")
 
         $identityNode = $doc.SelectSingleNode("/m:Package/m:Identity", $ns)
@@ -163,6 +164,14 @@ foreach ($rawPath in $MsixPaths) {
         $apps = $doc.SelectNodes("/m:Package/m:Applications/m:Application", $ns)
         if ($apps.Count -ne 1) {
             throw "Input MSIX '$leafName' expected exactly 1 <Application>, got $($apps.Count)."
+        }
+        $startupExt = $doc.SelectSingleNode("//desktop:Extension[@Category='windows.startupTask']", $ns)
+        if ($null -eq $startupExt -or $startupExt.Attributes["Executable"].Value -ne "CrossPaste.exe" -or $startupExt.Attributes["EntryPoint"].Value -ne "Windows.FullTrustApplication") {
+            throw "Input MSIX '$leafName' windows.startupTask must target CrossPaste.exe with EntryPoint Windows.FullTrustApplication."
+        }
+        $startupTask = $startupExt.SelectSingleNode("./desktop:StartupTask", $ns)
+        if ($null -eq $startupTask -or $startupTask.Attributes["TaskId"].Value -ne "CrossPasteStartupTask" -or $startupTask.Attributes["Enabled"].Value -ne "false" -or $startupTask.Attributes["DisplayName"].Value -ne "CrossPaste") {
+            throw "Input MSIX '$leafName' desktop:StartupTask attributes mismatch."
         }
         $aliasExt = $doc.SelectSingleNode("//uap3:Extension[@Category='windows.appExecutionAlias']", $ns)
         if ($null -eq $aliasExt -or $aliasExt.Attributes["Executable"].Value -ne "bin\crosspaste-cli.exe") {

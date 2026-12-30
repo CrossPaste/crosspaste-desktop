@@ -50,9 +50,6 @@ public struct InstallCliModalOverlay: View {
     private var hasBlockingModal: Bool {
         shortcutsStore.showGrantAccessibilityDialog
             || hasHigherPriorityModal
-            || settingsStore.isAccessibilityStartupPromptPendingOrShowing(
-                hasBlockingModal: hasHigherPriorityModal
-            )
     }
 
     public var body: some View {

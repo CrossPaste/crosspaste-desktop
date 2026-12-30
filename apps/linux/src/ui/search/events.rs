@@ -849,18 +849,20 @@ impl ShellController {
                 if let Some(handle) = self.tray_handle.borrow().as_ref() {
                     handle.update_labels(self.build_tray_labels());
                 }
-                // First-launch onboarding: open Main Window once on brand-new installs.
+                // First-launch onboarding: record completion unconditionally on brand-new
+                // installs so tutorial entry points stay available even for `--trigger` starts,
+                // while only auto-opening the Main Window on direct non-minimized launches.
                 let is_first_launch = self.shell_coordinator.is_first_launch();
                 if is_first_launch
                     && !self.first_launch_completed.replace(true)
                     && let Some(mw) = self.main_window.borrow().as_ref().cloned()
                 {
                     mw.set_first_launch_completed(true);
-                    if !self.start_minimized {
-                        mw.show_route(MainWindowRoute::Devices, MainWindowTrigger::User, None);
+                    if self.allow_first_launch_main_window {
+                        mw.show_route(MainWindowRoute::Devices, MainWindowTrigger::System, None);
                     }
                 }
-                if !self.start_minimized || self.window.is_visible() {
+                if self.window.is_visible() {
                     self.attach_history();
                 }
                 self.start_periodic_update_checks();
