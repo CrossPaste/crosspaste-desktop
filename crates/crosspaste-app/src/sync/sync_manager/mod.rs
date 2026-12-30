@@ -45,6 +45,45 @@ pub enum UpsertUnpairedOutcome {
     Skipped,
 }
 
+/// Intent of a manual `<host>[:port]` operation targeting an already-paired peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualPairedTargetMode {
+    /// Manual device add / reconnect (GUI "Add Device" / CLI `device add`).
+    ///
+    /// Authenticates `target` using existing credentials before persisting any endpoint change.
+    /// When authentication fails and the peer is already `UNVERIFIED`, replaces its in-memory
+    /// provisional re-pairing target with `target` (clearing stale discovery mismatches) without
+    /// modifying SQLite endpoints or revoking pairing keys.
+    AddOrReconnect,
+    /// Explicit manual re-pairing flow (CLI `pair --address <host>[:port]`).
+    ///
+    /// Authenticates `target` first (connecting directly if existing credentials still work).
+    /// Otherwise, if the peer is not `CONNECTED` and `target` is eligible for Pairing v3,
+    /// stages `target` as an in-memory provisional `UNVERIFIED` target without modifying SQLite
+    /// `port`/`host_info_list` or revoking existing keys.
+    ExplicitRepair,
+}
+
+/// Outcome of reconciling a manual `<host>[:port]` target for an already-paired peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualPairedOutcome {
+    /// Target cryptographically proved possession of the existing pairing credentials; the
+    /// verified endpoint was persisted and the peer is `CONNECTED`.
+    AuthenticatedConnected,
+    /// Peer is already `CONNECTED`; live connection and persisted state were left untouched.
+    AlreadyConnected,
+    /// Existing credentials did not authenticate `target`, and `target` was staged as the
+    /// in-memory provisional `UNVERIFIED` re-pairing target without overwriting SQLite
+    /// `port`/`host_info_list` or revoking existing keys.
+    ProvisionalRepairReady,
+    /// Target failed identity verification (or was unauthenticated outside an explicit re-pair
+    /// flow); persisted endpoints, state, and pairing keys were left untouched.
+    AuthenticationFailed,
+    /// Operation was skipped (self device, removal in progress, peer no longer paired, or storage
+    /// error).
+    Skipped,
+}
+
 #[derive(Default)]
 pub(super) struct RemovalState {
     pub(super) in_flight: HashSet<String>,

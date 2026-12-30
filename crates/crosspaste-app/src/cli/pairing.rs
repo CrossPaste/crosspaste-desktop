@@ -27,7 +27,9 @@ use crate::pairing::protocol_service::{
     PairingProtocolV3Service, PairingV3PinResult, PairingV3RefreshResult, PairingV3StartResult,
 };
 use crate::pairing::session_state::PairingSessionState;
-use crate::sync::sync_manager::{SyncManager, UpsertUnpairedOutcome};
+use crate::sync::sync_manager::{
+    ManualPairedOutcome, ManualPairedTargetMode, SyncManager, UpsertUnpairedOutcome,
+};
 
 use super::api::{
     CliDeviceAddResultDto, CliNearbyDeviceDto, CliPairRequestDto, CliPairSessionDto,
@@ -77,6 +79,7 @@ pub enum AddDeviceOutcome {
     InvalidAddress(String),
     SelfDevice(String),
     NotDiscoverable(String),
+    IdentityMismatch(String),
     Unreachable(String),
     Error(String),
 }
@@ -286,30 +289,47 @@ impl CliPairingService {
                 .await
                 .or_else(|| self.find_runtime_info(&peer_id)),
             UpsertUnpairedOutcome::AlreadyPaired => {
-                self.sync_manager
-                    .update_sync_info_and_reconnect_async(&effective_sync_info)
-                    .await;
-                let needs_refresh = self
-                    .find_runtime_info(&peer_id)
-                    .is_none_or(|info| info.connect_state != sync_state::CONNECTED);
-                if needs_refresh {
-                    let _ = tokio::time::timeout(
-                        ADD_RESOLVE_TIMEOUT,
-                        self.sync_manager.refresh_one(&peer_id),
-                    )
-                    .await;
-                    await_pairable_state_on_rx(
-                        rx,
-                        &self.sync_manager,
-                        &peer_id,
-                        None,
-                        false,
-                        Duration::from_secs(2),
+                match self
+                    .sync_manager
+                    .reconcile_paired_manual_endpoint(
+                        &effective_sync_info,
+                        &target,
+                        ManualPairedTargetMode::AddOrReconnect,
                     )
                     .await
-                    .or_else(|| self.find_runtime_info(&peer_id))
-                } else {
-                    self.find_runtime_info(&peer_id)
+                {
+                    ManualPairedOutcome::AuthenticatedConnected
+                    | ManualPairedOutcome::AlreadyConnected
+                    | ManualPairedOutcome::ProvisionalRepairReady => {
+                        let immediate = self
+                            .sync_manager
+                            .get_sync_handler(&peer_id)
+                            .map(|handler| handler.current_sync_runtime_info())
+                            .or_else(|| self.find_runtime_info(&peer_id));
+                        match immediate {
+                            Some(info) => Some(info),
+                            None => await_pairable_state_on_rx(
+                                rx,
+                                &self.sync_manager,
+                                &peer_id,
+                                None,
+                                false,
+                                Duration::from_secs(2),
+                            )
+                            .await
+                            .or_else(|| self.find_runtime_info(&peer_id)),
+                        }
+                    }
+                    ManualPairedOutcome::AuthenticationFailed => {
+                        return AddDeviceOutcome::IdentityMismatch(format!(
+                            "Endpoint {target} did not authenticate as paired device '{peer_id}'; existing pairing was preserved. If the device was reinstalled, run 'crosspaste pair --address {target}' to re-pair."
+                        ));
+                    }
+                    ManualPairedOutcome::Skipped => {
+                        return AddDeviceOutcome::Error(
+                            "Device removal is currently in progress; retry in a moment.".into(),
+                        );
+                    }
                 }
             }
             UpsertUnpairedOutcome::Skipped => {
@@ -329,21 +349,28 @@ impl CliPairingService {
             })
             .unwrap_or(&effective_sync_info.endpoint_info.device_name)
             .to_owned();
-        let host = resolved
-            .as_ref()
-            .and_then(|info| info.connect_host_address.as_deref())
-            .filter(|h| !h.is_empty())
-            .unwrap_or(&target.host)
-            .to_owned();
-        let port = resolved
-            .as_ref()
-            .map(|info| info.port)
-            .filter(|&p| p > 0)
-            .unwrap_or_else(|| i32::from(target.port));
         let connect_state = resolved
             .as_ref()
             .map(|info| info.connect_state)
             .unwrap_or(sync_state::DISCONNECTED);
+        let provisional_endpoint = (connect_state == sync_state::UNVERIFIED)
+            .then(|| self.sync_manager.provisional_unverified_endpoint(&peer_id))
+            .flatten();
+        let host = provisional_endpoint
+            .as_ref()
+            .map(|ep| ep.host.clone())
+            .or_else(|| {
+                resolved
+                    .as_ref()
+                    .and_then(|info| info.connect_host_address.clone())
+                    .filter(|h| !h.is_empty())
+            })
+            .unwrap_or_else(|| target.host.clone());
+        let port = provisional_endpoint
+            .as_ref()
+            .map(|ep| i32::from(ep.port))
+            .or_else(|| resolved.as_ref().map(|info| info.port).filter(|&p| p > 0))
+            .unwrap_or_else(|| i32::from(target.port));
         let already_paired = upsert == UpsertUnpairedOutcome::AlreadyPaired
             && connect_state != sync_state::UNVERIFIED;
         let message = if already_paired {
@@ -436,13 +463,45 @@ impl CliPairingService {
                     .await
             }
             UpsertUnpairedOutcome::AlreadyPaired => {
-                self.sync_manager
-                    .update_sync_info_and_reconnect_async(&effective_sync_info)
-                    .await;
-                let _ =
-                    tokio::time::timeout(RESOLVE_TIMEOUT, self.sync_manager.refresh_one(&peer_id))
-                        .await;
-                self.await_pairable_state(&peer_id).await
+                match self
+                    .sync_manager
+                    .reconcile_paired_manual_endpoint(
+                        &effective_sync_info,
+                        &target,
+                        ManualPairedTargetMode::ExplicitRepair,
+                    )
+                    .await
+                {
+                    ManualPairedOutcome::AuthenticatedConnected
+                    | ManualPairedOutcome::AlreadyConnected => {
+                        return InitiateOutcome::AlreadyPaired("Device is already paired.".into());
+                    }
+                    ManualPairedOutcome::ProvisionalRepairReady => {
+                        let immediate = self
+                            .sync_manager
+                            .get_sync_handler(&peer_id)
+                            .map(|handler| handler.current_sync_runtime_info())
+                            .filter(|info| info.connect_state == sync_state::UNVERIFIED)
+                            .or_else(|| {
+                                self.find_runtime_info(&peer_id)
+                                    .filter(|info| info.connect_state == sync_state::UNVERIFIED)
+                            });
+                        match immediate {
+                            Some(info) => Some(info),
+                            None => self.await_pairable_state(&peer_id).await,
+                        }
+                    }
+                    ManualPairedOutcome::AuthenticationFailed => {
+                        return InitiateOutcome::Unavailable(format!(
+                            "Could not verify device identity at {target}; existing pairing was preserved."
+                        ));
+                    }
+                    ManualPairedOutcome::Skipped => {
+                        return InitiateOutcome::Unavailable(
+                            "Device removal is currently in progress; retry in a moment.".into(),
+                        );
+                    }
+                }
             }
             UpsertUnpairedOutcome::Skipped => {
                 return InitiateOutcome::Unavailable(

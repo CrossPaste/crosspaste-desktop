@@ -25,7 +25,9 @@ use crosspaste_app::pairing::qr_token_service::QrTokenService;
 use crosspaste_app::pairing::session_state::PairingSessionState as AppPairingSessionState;
 use crosspaste_app::platform_utils::platform;
 use crosspaste_app::secure::SecureStore;
-use crosspaste_app::sync::sync_manager::{SyncManager, UpsertUnpairedOutcome};
+use crosspaste_app::sync::sync_manager::{
+    ManualPairedOutcome, ManualPairedTargetMode, SyncManager, UpsertUnpairedOutcome,
+};
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::exception::StandardErrorCode;
 use tokio::runtime::Handle;
@@ -672,9 +674,10 @@ impl DevicesService {
     /// - New peers are inserted and immediately queued for Pairing v3 verification.
     /// - Existing `UNVERIFIED` (not-yet-paired) peers have their stale endpoint replaced
     ///   with the newly fetched `SyncInfo` so a port change before first pairing recovers cleanly.
-    /// - Existing paired peers merge the newly reachable endpoint via
-    ///   `update_sync_info_and_reconnect` (without forcing `CONNECTED`) and immediately trigger
-    ///   `fast_reconnect()` if currently `DISCONNECTED` (matching Kotlin `#5350`).
+    /// - Existing paired peers probe `host:port` cryptographically via
+    ///   `reconcile_paired_manual_endpoint` (never overwriting persisted endpoints or revoking
+    ///   keys with unauthenticated `/sync/syncInfo`), and replace stale provisional re-pairing
+    ///   targets when the peer is already `UNVERIFIED`.
     /// - When dialed by hostname, falls back to a resolved-IPv4 query for older discoverable peers
     ///   (e.g. Kotlin `2.3.2.2845`) that only match literal IP `Host` headers, and prepends the
     ///   dialed hostname ahead of advertised IPs once discoverability is confirmed.
@@ -741,8 +744,40 @@ impl DevicesService {
                         self.sync_manager.to_verify(&peer_id);
                     }
                     UpsertUnpairedOutcome::AlreadyPaired => {
-                        self.sync_manager
-                            .update_sync_info_and_reconnect(&effective_sync_info);
+                        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+                        let reconcile = self.runtime.block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = wait_cancelled(&mut host_cancel_rx) => Err(UiError::HostStopped),
+                                outcome = self.sync_manager.reconcile_paired_manual_endpoint(
+                                    &effective_sync_info,
+                                    &target,
+                                    ManualPairedTargetMode::AddOrReconnect,
+                                ) => Ok(outcome),
+                            }
+                        })?;
+                        match reconcile {
+                            ManualPairedOutcome::AuthenticatedConnected
+                            | ManualPairedOutcome::AlreadyConnected
+                            | ManualPairedOutcome::Skipped => {}
+                            ManualPairedOutcome::ProvisionalRepairReady => {
+                                self.sync_manager.to_verify(&peer_id);
+                            }
+                            ManualPairedOutcome::AuthenticationFailed => {
+                                let title = self.localization.translate("add_device_failed", &[]);
+                                let message =
+                                    self.localization.translate("add_device_check_address", &[]);
+                                self.notifications.send(
+                                    title,
+                                    Some(message),
+                                    NotificationMessageType::Error,
+                                    Some(DEFAULT_NOTIFICATION_DURATION_MS),
+                                );
+                                return Err(UiError::InvalidInput(
+                                    "paired device identity verification failed".to_owned(),
+                                ));
+                            }
+                        }
                     }
                     UpsertUnpairedOutcome::Skipped => {}
                 }

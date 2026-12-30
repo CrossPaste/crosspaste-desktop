@@ -28,10 +28,6 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 
-use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PREFIX};
-use crosspaste_core::dto::push::{
-    FILE_PUSH_PATH, ICON_PUSH_PREFIX, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH,
-};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_crypto::{SecureMessageProcessor, SpkiSha256};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -46,7 +42,7 @@ use crate::net::plugin::encrypted_http_body::{
     decrypt_json_response, too_large,
 };
 use crate::net::response::has_content_type;
-use crate::net::sync_api::{ENDPOINT_PROOF_PREFIX, MAX_TRANSPORT_VERSION};
+use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::net::tls::{build_pinned_client_config, build_unpinned_client_config};
 use crate::secure::SecureStore;
 
@@ -154,7 +150,7 @@ pub struct PasteClient {
 
 impl PasteClient {
     pub fn new(app_instance_id: String, secure_store: Arc<SecureStore>) -> Self {
-        let plaintext_client = base_client_builder(false)
+        let plaintext_client = base_client_builder()
             // Plaintext LAN client never needs OS CA roots; bypassing OS root loading avoids
             // startup panics on minimal Linux hosts without `ca-certificates`.
             .tls_certs_only([])
@@ -163,7 +159,7 @@ impl PasteClient {
 
         let (unpinned_tls_fast_config, _) =
             build_unpinned_client_config(None).expect("unpinned TLS 1.3 client config builds");
-        let unpinned_tls_fast_client = base_client_builder(true)
+        let unpinned_tls_fast_client = base_client_builder()
             .connect_timeout(FAST_TLS_PROBE_CONNECT_TIMEOUT)
             .tls_backend_preconfigured(unpinned_tls_fast_config)
             .build()
@@ -171,7 +167,7 @@ impl PasteClient {
 
         let (unpinned_tls_config, _) =
             build_unpinned_client_config(None).expect("unpinned TLS 1.3 client config builds");
-        let unpinned_tls_client = base_client_builder(true)
+        let unpinned_tls_client = base_client_builder()
             .connect_timeout(STANDARD_TLS_PROBE_CONNECT_TIMEOUT)
             .tls_backend_preconfigured(unpinned_tls_config)
             .build()
@@ -242,7 +238,7 @@ impl PasteClient {
     ) -> ClientApiResult<Cow<'_, reqwest::Client>> {
         match resolved {
             ResolvedProbeTarget::IpLiteral => Ok(Cow::Borrowed(&self.plaintext_client)),
-            ResolvedProbeTarget::Domain { domain, addrs } => base_client_builder(false)
+            ResolvedProbeTarget::Domain { domain, addrs } => base_client_builder()
                 .tls_certs_only([])
                 .resolve_to_addrs(domain, addrs)
                 .build()
@@ -280,7 +276,7 @@ impl PasteClient {
                     tracing::error!("Failed to build unpinned TLS client config: {e}");
                     TlsProbeError::Terminal(ClientApiError::UnknownError)
                 })?;
-                let mut builder = base_client_builder(true)
+                let mut builder = base_client_builder()
                     .connect_timeout(connect_budget)
                     .tls_backend_preconfigured(tls_config);
                 if let ResolvedProbeTarget::Domain { domain, addrs } = resolved {
@@ -457,7 +453,7 @@ impl PasteClient {
                 );
                 ClientApiError::UnknownError
             })?;
-        let client = base_client_builder(true)
+        let client = base_client_builder()
             .tls_backend_preconfigured(tls_config)
             .build()
             .map_err(|e| {
@@ -809,7 +805,7 @@ impl PasteClient {
                 tracing::error!("Failed to build unpinned TLS client config: {e}");
                 ClientApiError::UnknownError
             })?;
-        let client = base_client_builder(true)
+        let client = base_client_builder()
             .tls_backend_preconfigured(tls_config)
             .build()
             .map_err(|e| {
@@ -889,7 +885,7 @@ impl PasteClient {
                     tracing::error!("Failed to build session-pinned mTLS client config: {e}");
                     ClientApiError::UnknownError
                 })?;
-        let client = base_client_builder(true)
+        let client = base_client_builder()
             .tls_backend_preconfigured(tls_config)
             .build()
             .map_err(|e| {
@@ -939,7 +935,7 @@ impl PasteClient {
                 tracing::error!("Failed to build recording mTLS client config: {e}");
                 TlsProbeError::Terminal(ClientApiError::UnknownError)
             })?;
-        let mut builder = base_client_builder(true)
+        let mut builder = base_client_builder()
             .connect_timeout(tls_probe_connect_timeout(timeout))
             .tls_backend_preconfigured(tls_config);
         if let ResolvedProbeTarget::Domain { domain, addrs } = resolved {
@@ -1011,7 +1007,7 @@ impl PasteClient {
                     tracing::error!("Failed to build session-pinned mTLS client config: {e}");
                     ClientApiError::UnknownError
                 })?;
-        let client = base_client_builder(true)
+        let client = base_client_builder()
             .tls_backend_preconfigured(tls_config)
             .build()
             .map_err(|e| {
@@ -1187,37 +1183,16 @@ impl PasteClient {
     }
 }
 
-fn base_client_builder(tls_only: bool) -> reqwest::ClientBuilder {
+fn base_client_builder() -> reqwest::ClientBuilder {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    let default_redirects = reqwest::redirect::Policy::default();
     reqwest::Client::builder()
         .no_proxy()
         .default_headers(headers)
         .timeout(DEFAULT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            // Never allow redirects on TLS LAN clients (prevents scheme downgrades or cross-host
-            // redirection) and keep file transfers and discovery proofs on the selected endpoint.
-            if tls_only
-                || (attempt
-                    .previous()
-                    .first()
-                    .is_some_and(|prev| prev.scheme() == "https")
-                    && attempt.url().scheme() != "https")
-                || attempt.previous().first().is_some_and(|url| {
-                    matches!(
-                        url.path(),
-                        PUSH_PREPARE_PATH | FILE_PUSH_PATH | PUSH_COMPLETE_PATH | FILE_PULL_PATH
-                    ) || url.path().starts_with(ICON_PULL_PREFIX)
-                        || url.path().starts_with(ICON_PUSH_PREFIX)
-                        || url.path().starts_with(ENDPOINT_PROOF_PREFIX)
-                })
-            {
-                attempt.stop()
-            } else {
-                default_redirects.redirect(attempt)
-            }
-        }))
+        // CrossPaste LAN sync never uses HTTP redirects; disabling them unconditionally prevents
+        // SSRF and cross-host identity borrowing via 3xx responses on plaintext and TLS clients.
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 fn is_https_url(url: &str) -> bool {
