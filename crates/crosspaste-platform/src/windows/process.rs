@@ -190,6 +190,40 @@ pub(crate) fn fallback_app_name(exe_path: &Path) -> String {
     }
 }
 
+/// Validates that `[ptr, ptr + len_bytes)` falls completely inside `buf` and returns the
+/// corresponding sub-slice derived from `buf` (preserving `buf`'s provenance and avoiding
+/// alignment assumptions on arbitrary PE version resources).
+fn slice_within_buffer(
+    buf: &[u8],
+    ptr: *const std::ffi::c_void,
+    len_bytes: usize,
+) -> Option<&[u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    let start = buf.as_ptr().addr();
+    let end = start.checked_add(buf.len())?;
+    let addr = ptr.addr();
+    if addr < start || addr > end {
+        return None;
+    }
+    let offset = addr - start;
+    let slice_end = offset.checked_add(len_bytes)?;
+    buf.get(offset..slice_end)
+}
+
+fn decode_utf16_ne_until_nul(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_ne_bytes)
+        .take_while(|&unit| unit != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
 fn get_file_description(exe_path: &Path) -> Option<String> {
     let wide_path = to_wide_nul(&exe_path.to_string_lossy());
     let mut handle = 0u32;
@@ -199,8 +233,10 @@ fn get_file_description(exe_path: &Path) -> Option<String> {
         return None;
     }
 
-    let mut buffer = vec![0u8; size as usize];
-    // SAFETY: `buffer` has `size` writable bytes.
+    let byte_len = usize::try_from(size).ok()?;
+    // `VS_VERSIONINFO` requires 32-bit alignment; allocate as `Vec<u32>`.
+    let mut buffer = vec![0u32; byte_len.div_ceil(std::mem::size_of::<u32>())];
+    // SAFETY: `buffer` is 4-byte aligned and holds at least `size` writable bytes.
     unsafe {
         GetFileVersionInfoW(
             PCWSTR(wide_path.as_ptr()),
@@ -211,13 +247,16 @@ fn get_file_description(exe_path: &Path) -> Option<String> {
     }
     .ok()?;
 
+    // SAFETY: `buffer` is initialized and `byte_len <= buffer.len() * size_of::<u32>()`.
+    let raw_bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), byte_len) };
+
     let translation_query = to_wide_nul("\\VarFileInfo\\Translation");
     let mut trans_ptr: *mut std::ffi::c_void = ptr::null_mut();
     let mut trans_len = 0u32;
     // SAFETY: `buffer` contains valid version info filled by `GetFileVersionInfoW`.
     let has_trans = unsafe {
         VerQueryValueW(
-            buffer.as_ptr().cast(),
+            raw_bytes.as_ptr().cast(),
             PCWSTR(translation_query.as_ptr()),
             &mut trans_ptr,
             &mut trans_len,
@@ -228,20 +267,24 @@ fn get_file_description(exe_path: &Path) -> Option<String> {
         return None;
     }
 
-    let pair_count = (trans_len as usize) / 4;
-    // SAFETY: `VerQueryValueW` returned `trans_len` valid bytes inside `buffer` aligned to WORD pairs.
-    let pairs = unsafe { std::slice::from_raw_parts(trans_ptr.cast::<[u16; 2]>(), pair_count) };
-    let (lang, codepage) = select_lang_and_codepage(pairs)?;
+    let trans_bytes = slice_within_buffer(raw_bytes, trans_ptr, usize::try_from(trans_len).ok()?)?;
+    let pairs: Vec<[u16; 2]> = trans_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[b0, b1, b2, b3]| [u16::from_ne_bytes([b0, b1]), u16::from_ne_bytes([b2, b3])])
+        .collect();
+    let (lang, codepage) = select_lang_and_codepage(&pairs)?;
 
     let sub_block = to_wide_nul(&format!(
         "\\StringFileInfo\\{lang:04x}{codepage:04x}\\FileDescription"
     ));
     let mut desc_ptr: *mut std::ffi::c_void = ptr::null_mut();
     let mut desc_len = 0u32;
-    // SAFETY: `buffer` and `sub_block` are valid.
+    // SAFETY: `raw_bytes` and `sub_block` are valid.
     let has_desc = unsafe {
         VerQueryValueW(
-            buffer.as_ptr().cast(),
+            raw_bytes.as_ptr().cast(),
             PCWSTR(sub_block.as_ptr()),
             &mut desc_ptr,
             &mut desc_len,
@@ -252,10 +295,11 @@ fn get_file_description(exe_path: &Path) -> Option<String> {
         return None;
     }
 
-    // SAFETY: `VerQueryValueW` points to a UTF-16 string of `desc_len` code units inside `buffer`.
-    let slice = unsafe { std::slice::from_raw_parts(desc_ptr.cast::<u16>(), desc_len as usize) };
-    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    Some(String::from_utf16_lossy(&slice[..end]))
+    let desc_byte_len = usize::try_from(desc_len)
+        .ok()?
+        .checked_mul(std::mem::size_of::<u16>())?;
+    let desc_bytes = slice_within_buffer(raw_bytes, desc_ptr, desc_byte_len)?;
+    Some(decode_utf16_ne_until_nul(desc_bytes))
 }
 
 /// Prefers en-US Unicode (`0x0409` / `0x04B0`, i.e. 1033 / 1200) and otherwise picks the last
@@ -302,5 +346,22 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let name = get_app_name(&exe);
         assert!(!name.is_empty());
+    }
+
+    #[test]
+    fn slice_within_buffer_bounds_checks_and_decodes_unaligned_utf16() {
+        let mut buf = vec![0u8; 16];
+        let encoded: Vec<u8> = "Hi\0X".encode_utf16().flat_map(u16::to_ne_bytes).collect();
+        // Store UTF-16 at an odd offset to verify unaligned decoding works without UB.
+        buf[1..1 + encoded.len()].copy_from_slice(&encoded);
+
+        let sub = slice_within_buffer(&buf, buf[1..].as_ptr().cast(), encoded.len()).unwrap();
+        assert_eq!(decode_utf16_ne_until_nul(sub), "Hi");
+
+        // Reject out-of-bounds length, out-of-range pointer, and null pointer.
+        assert!(slice_within_buffer(&buf, buf[1..].as_ptr().cast(), buf.len()).is_none());
+        let outside = [0u8; 4];
+        assert!(slice_within_buffer(&buf, outside.as_ptr().cast(), 2).is_none());
+        assert!(slice_within_buffer(&buf, ptr::null(), 2).is_none());
     }
 }
