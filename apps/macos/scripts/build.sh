@@ -54,7 +54,7 @@ Options:
   --notary-key-id <id>          App Store Connect API Key ID (env: KEY_ID).
   --notary-issuer-id <uuid>     App Store Connect API Issuer ID (env: ISSUER_ID).
   --notary-profile <name>       xcrun notarytool keychain profile name.
-  --strip / --no-strip          Strip non-global symbols from release binaries (default: strip on release).
+  --strip / --no-strip          Strip unneeded symbols from release binaries (default: strip on release).
   --dist-dir <dir>              Output directory for .zip/.dmg packages (default: apps/macos/dist).
   -h, --help                    Show this help.
 EOF
@@ -347,9 +347,9 @@ cp "${CLI_BIN_PATH}" "${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/CrossPaste" "${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
 
 if [[ "${STRIP_BINARIES}" == "yes" ]]; then
-    echo "==> Stripping non-global symbols from release binaries..."
-    strip -x "${APP_BUNDLE}/Contents/MacOS/CrossPaste"
-    strip -x "${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
+    echo "==> Stripping symbols from release binaries..."
+    strip "${APP_BUNDLE}/Contents/MacOS/CrossPaste"
+    strip "${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
 fi
 
 cp "${MACOS_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
@@ -475,13 +475,12 @@ if [[ "${FORMATS}" == "dmg" || "${FORMATS}" == "all" ]]; then
     ditto "${APP_BUNDLE}" "${DMG_STAGE}/CrossPaste.app"
     ln -s /Applications "${DMG_STAGE}/Applications"
 
-    echo "==> Creating compressed UDZO disk image: ${DMG_PATH}..."
+    echo "==> Creating compressed ULMO (LZMA) disk image: ${DMG_PATH}..."
     hdiutil create \
         -volname "CrossPaste ${APP_VERSION}" \
         -srcfolder "${DMG_STAGE}" \
         -ov \
-        -format UDZO \
-        -imagekey zlib-level=9 \
+        -format ULMO \
         "${DMG_PATH}" >/dev/null
 
     "${SCRIPT_DIR}/sign-and-notarize.sh" dmg "${DMG_PATH}" ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"}

@@ -239,8 +239,8 @@ CLI_BIN="${STAGED_BIN_DIR}/crosspaste"
 install -m 755 "${RAW_GUI_BIN}" "${GUI_BIN}"
 install -m 755 "${RAW_CLI_BIN}" "${CLI_BIN}"
 if [[ "${DO_STRIP}" -eq 1 ]]; then
-    echo "==> Stripping debug/unneeded symbols from staged binaries..."
-    strip --strip-unneeded "${GUI_BIN}" "${CLI_BIN}"
+    echo "==> Stripping symbol tables from staged binaries..."
+    strip --strip-all "${GUI_BIN}" "${CLI_BIN}"
 fi
 
 # shellcheck source=apps/linux/scripts/gpg_signing_key.sh

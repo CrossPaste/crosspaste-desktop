@@ -99,4 +99,16 @@ mod tests {
         );
         assert_eq!(create_search_content(None, [""]), "");
     }
+
+    #[test]
+    fn thai_dictionary_segmentation_keeps_index_and_query_consistent() {
+        assert_eq!(create_search_terms("ประเทศไทย"), ["ประเทศไทย"]);
+        let indexed = create_search_terms("สวัสดีครับ");
+        let query = create_search_terms("สวัสดี");
+        assert_eq!(query, ["สวัสดี"]);
+        assert!(
+            indexed.iter().any(|word| word == &query[0]),
+            "indexed terms {indexed:?} must contain query term {query:?}"
+        );
+    }
 }

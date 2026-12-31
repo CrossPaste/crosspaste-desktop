@@ -198,6 +198,7 @@ if (-not $SkipBuild) {
     if ($PublishMode -eq "NativeAot") {
         $PublishArgs += "-p:PublishAot=true"
         $PublishArgs += "-p:PublishTrimmed=true"
+        $PublishArgs += "-p:OptimizationPreference=Size"
     } else {
         $PublishArgs += "-p:PublishAot=false"
     }

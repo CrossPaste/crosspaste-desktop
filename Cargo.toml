@@ -32,7 +32,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unic-langid = "0.9"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tempfile = "3"
 
 # Keep file/line info for workspace backtraces while stripping dependency debuginfo
@@ -50,6 +50,19 @@ debug = false
 # UniFFI metadata symbols intact during `uniffi-bindgen` extraction (platform packaging
 # scripts strip final executables after linking).
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
+
+# Preserve speed-focused optimization on hot cryptographic and compression crates.
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+[profile.release.package.p256]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3

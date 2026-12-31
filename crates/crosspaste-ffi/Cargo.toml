@@ -9,7 +9,8 @@ description = "Thin UniFFI bridge exposing crosspaste-ui-core to Swift and other
 
 [lib]
 name = "crosspaste_ffi"
-crate-type = ["staticlib", "cdylib", "lib"]
+# Omit `lib` (rlib) so Cargo applies release LTO to both `staticlib` (macOS) and `cdylib` (Windows).
+crate-type = ["staticlib", "cdylib"]
 
 [[bin]]
 name = "uniffi-bindgen"
