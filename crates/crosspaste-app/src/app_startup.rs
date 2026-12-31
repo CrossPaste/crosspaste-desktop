@@ -462,25 +462,39 @@ impl MacAppStartUpService {
 
     /// Removes a legacy `~/Library/LaunchAgents/<bundleID>.plist` left by 2.x/3.0.0/3.0.1 builds
     /// so macOS stops showing a developer-name entry under **App Background Activity**.
-    /// Returns `true` when a legacy plist was present and successfully removed.
-    pub fn cleanup_legacy_launch_agent_plist(&self) -> bool {
-        if !self.has_legacy_launch_agent_plist() {
-            return false;
+    ///
+    /// Returns:
+    /// - `Ok(true)` when a legacy plist was present and successfully deleted.
+    /// - `Ok(false)` when no legacy plist file existed.
+    /// - `Err(error)` when inspecting or deleting the legacy plist failed with an OS error.
+    pub fn cleanup_legacy_launch_agent_plist(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(&self.legacy_plist_path) {
+            Ok(meta) if meta.is_dir() => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                tracing::error!(
+                    path = %self.legacy_plist_path.display(),
+                    %error,
+                    "Failed to inspect legacy macOS LaunchAgent plist before removal"
+                );
+                return Err(error);
+            }
         }
         tracing::info!(
             path = %self.legacy_plist_path.display(),
             "Removing legacy macOS LaunchAgent plist"
         );
         match fs::remove_file(&self.legacy_plist_path) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => {
                 tracing::error!(
                     path = %self.legacy_plist_path.display(),
                     %error,
                     "Failed to remove legacy macOS LaunchAgent plist"
                 );
-                false
+                Err(error)
             }
         }
     }
@@ -589,44 +603,7 @@ impl MacAppStartUpService {
 
     #[cfg(target_os = "macos")]
     fn enable_login_item(&self) -> LaunchAtLoginSyncOutcome {
-        match mac_login_item::enable_main_app() {
-            Ok(mac_login_item::LoginItemStatus::Enabled) => {
-                tracing::info!("Enabled macOS SMAppService.mainApp login item");
-                LaunchAtLoginSyncOutcome::applied(true)
-            }
-            Ok(mac_login_item::LoginItemStatus::RequiresApproval) => {
-                tracing::warn!(
-                    "macOS SMAppService.mainApp login item requires approval in System Settings"
-                );
-                LaunchAtLoginSyncOutcome::blocked(
-                    true,
-                    false,
-                    LaunchAtLoginBlockedReason::RequiresApproval,
-                )
-            }
-            Ok(status) => {
-                tracing::warn!(
-                    ?status,
-                    "macOS SMAppService.mainApp remained disabled after register"
-                );
-                LaunchAtLoginSyncOutcome::failed(
-                    true,
-                    Some(false),
-                    "macOS did not enable launch at startup for CrossPaste.",
-                )
-            }
-            Err(error) => {
-                tracing::error!(
-                    %error,
-                    "Failed to register macOS SMAppService.mainApp login item"
-                );
-                LaunchAtLoginSyncOutcome::failed(
-                    true,
-                    None,
-                    format!("Failed to enable macOS launch at startup: {error}"),
-                )
-            }
-        }
+        map_macos_enable_result(mac_login_item::enable_main_app())
     }
 
     #[cfg(target_os = "macos")]
@@ -672,41 +649,9 @@ impl MacAppStartUpService {
                 "Launch at startup requires running CrossPaste from an installed .app bundle.",
             );
         }
-        let _ = self.cleanup_legacy_launch_agent_plist();
-        match mac_login_item::disable_main_app() {
-            Ok(
-                mac_login_item::LoginItemStatus::NotRegistered
-                | mac_login_item::LoginItemStatus::NotFound,
-            ) => {
-                tracing::info!("Unregistered macOS SMAppService.mainApp login item");
-                LaunchAtLoginSyncOutcome::applied(false)
-            }
-            Ok(mac_login_item::LoginItemStatus::RequiresApproval) => {
-                tracing::info!(
-                    "macOS SMAppService.mainApp is disabled (RequiresApproval) after unregister"
-                );
-                LaunchAtLoginSyncOutcome::applied(false)
-            }
-            Ok(mac_login_item::LoginItemStatus::Enabled) => {
-                tracing::warn!("macOS SMAppService.mainApp remained enabled after unregister");
-                LaunchAtLoginSyncOutcome::failed(
-                    false,
-                    Some(true),
-                    "macOS did not disable launch at startup for CrossPaste.",
-                )
-            }
-            Err(error) => {
-                tracing::error!(
-                    %error,
-                    "Failed to unregister macOS SMAppService.mainApp login item"
-                );
-                LaunchAtLoginSyncOutcome::failed(
-                    false,
-                    None,
-                    format!("Failed to disable macOS launch at startup: {error}"),
-                )
-            }
-        }
+        let legacy_cleanup = self.cleanup_legacy_launch_agent_plist();
+        let disable_result = mac_login_item::disable_main_app();
+        combine_macos_disable_results(legacy_cleanup, disable_result)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -720,6 +665,112 @@ impl MacAppStartUpService {
 
 #[cfg(target_os = "macos")]
 use crosspaste_platform::macos_login_item as mac_login_item;
+
+#[cfg(target_os = "macos")]
+fn map_macos_enable_result(
+    result: io::Result<mac_login_item::LoginItemStatus>,
+) -> LaunchAtLoginSyncOutcome {
+    match result {
+        Ok(mac_login_item::LoginItemStatus::Enabled) => {
+            tracing::info!("Enabled macOS SMAppService.mainApp login item");
+            LaunchAtLoginSyncOutcome::applied(true)
+        }
+        Ok(mac_login_item::LoginItemStatus::RequiresApproval) => {
+            tracing::warn!(
+                "macOS SMAppService.mainApp login item requires approval in System Settings"
+            );
+            LaunchAtLoginSyncOutcome::blocked(
+                true,
+                false,
+                LaunchAtLoginBlockedReason::RequiresApproval,
+            )
+        }
+        Ok(status) => {
+            tracing::warn!(
+                ?status,
+                "macOS SMAppService.mainApp did not confirm registration after register"
+            );
+            // Leave `effective_enabled` as `None` so legacy plist migration and `config.json`
+            // retain `enable_auto_start_up = true` for retry on the next startup.
+            LaunchAtLoginSyncOutcome::failed(
+                true,
+                None,
+                format!(
+                    "macOS did not confirm launch at startup for CrossPaste (status: {status:?})."
+                ),
+            )
+        }
+        Err(error) => {
+            tracing::error!(
+                %error,
+                "Failed to register macOS SMAppService.mainApp login item"
+            );
+            LaunchAtLoginSyncOutcome::failed(
+                true,
+                None,
+                format!("Failed to enable macOS launch at startup: {error}"),
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn combine_macos_disable_results(
+    legacy_cleanup: io::Result<bool>,
+    disable_result: io::Result<mac_login_item::LoginItemStatus>,
+) -> LaunchAtLoginSyncOutcome {
+    let service_outcome = match disable_result {
+        Ok(
+            mac_login_item::LoginItemStatus::NotRegistered
+            | mac_login_item::LoginItemStatus::NotFound,
+        ) => {
+            tracing::info!("Unregistered macOS SMAppService.mainApp login item");
+            LaunchAtLoginSyncOutcome::applied(false)
+        }
+        Ok(mac_login_item::LoginItemStatus::RequiresApproval) => {
+            tracing::info!(
+                "macOS SMAppService.mainApp is disabled (RequiresApproval) after unregister"
+            );
+            LaunchAtLoginSyncOutcome::applied(false)
+        }
+        Ok(mac_login_item::LoginItemStatus::Enabled) => {
+            tracing::warn!("macOS SMAppService.mainApp remained enabled after unregister");
+            LaunchAtLoginSyncOutcome::failed(
+                false,
+                Some(true),
+                "macOS did not disable launch at startup for CrossPaste.",
+            )
+        }
+        Err(error) => {
+            tracing::error!(
+                %error,
+                "Failed to unregister macOS SMAppService.mainApp login item"
+            );
+            LaunchAtLoginSyncOutcome::failed(
+                false,
+                None,
+                format!("Failed to disable macOS launch at startup: {error}"),
+            )
+        }
+    };
+    if let Err(cleanup_err) = legacy_cleanup {
+        if let Some(service_err) = service_outcome.rejection_message() {
+            return LaunchAtLoginSyncOutcome::failed(
+                false,
+                service_outcome.effective_enabled,
+                format!(
+                    "{service_err} (also failed to remove legacy LaunchAgent plist: {cleanup_err})"
+                ),
+            );
+        }
+        return LaunchAtLoginSyncOutcome::failed(
+            false,
+            None,
+            format!("Failed to remove legacy macOS LaunchAgent plist: {cleanup_err}"),
+        );
+    }
+    service_outcome
+}
 
 fn is_windows_drive_prefix(segment: &str) -> bool {
     let bytes = segment.as_bytes();
@@ -1807,18 +1858,118 @@ mod tests {
                 .join("Library/LaunchAgents/com.crosspaste.mac.plist")
         );
         assert!(!service.has_legacy_launch_agent_plist());
-        assert!(!service.cleanup_legacy_launch_agent_plist());
+        assert!(!service.cleanup_legacy_launch_agent_plist().unwrap());
 
         fs::create_dir_all(service.legacy_plist_path().parent().unwrap()).unwrap();
         fs::write(service.legacy_plist_path(), "<plist/>").unwrap();
         assert!(service.has_legacy_launch_agent_plist());
 
-        assert!(service.cleanup_legacy_launch_agent_plist());
+        assert!(service.cleanup_legacy_launch_agent_plist().unwrap());
         assert!(!service.has_legacy_launch_agent_plist());
         assert!(!service.legacy_plist_path().exists());
 
         // Cleaning up again when already absent is a no-op.
-        assert!(!service.cleanup_legacy_launch_agent_plist());
+        assert!(!service.cleanup_legacy_launch_agent_plist().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_unconfirmed_enable_preserves_legacy_plist_and_disable_surfaces_cleanup_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial = AppConfig::default();
+        initial.general.enable_auto_start_up = true;
+        let mgr = ConfigManager::for_user_dir(dir.path(), initial);
+
+        // Unconfirmed post-register statuses (`NotFound` / `NotRegistered`) must return
+        // `effective_enabled = None` so legacy plist migration and config remain intact for retry.
+        for status in [
+            mac_login_item::LoginItemStatus::NotFound,
+            mac_login_item::LoginItemStatus::NotRegistered,
+        ] {
+            let mut legacy_present = true;
+            let outcome = sync_launch_at_login_on_startup_with(&mgr, |configured| {
+                assert!(configured);
+                reconcile_macos_login_item_with(
+                    configured,
+                    false,
+                    legacy_present,
+                    false,
+                    || map_macos_enable_result(Ok(status)),
+                    || panic!("should not query while attempting migration enable"),
+                    || legacy_present = false,
+                )
+            });
+            assert_eq!(outcome.effective_enabled, None);
+            assert!(outcome.rejection_message().is_some());
+            assert!(legacy_present);
+            assert!(mgr.current().general.enable_auto_start_up);
+        }
+
+        // Failing to delete a legacy LaunchAgent plist must surface as a disable failure rather
+        // than falsely reporting success when `SMAppService.mainApp` is already unregistered.
+        let home = tempfile::tempdir().unwrap();
+        let service = MacAppStartUpService::new(home.path(), MACOS_BUNDLE_ID, true);
+        let agents_dir = service.legacy_plist_path().parent().unwrap();
+        fs::create_dir_all(agents_dir).unwrap();
+        fs::write(service.legacy_plist_path(), "<plist/>").unwrap();
+
+        let err_outcome = combine_macos_disable_results(
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "permission denied",
+            )),
+            Ok(mac_login_item::LoginItemStatus::NotRegistered),
+        );
+        assert_eq!(err_outcome.effective_enabled, None);
+        assert!(
+            err_outcome
+                .rejection_message()
+                .unwrap()
+                .contains("legacy macOS LaunchAgent plist")
+        );
+
+        let combined_outcome = combine_macos_disable_results(
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "permission denied",
+            )),
+            Ok(mac_login_item::LoginItemStatus::Enabled),
+        );
+        assert_eq!(combined_outcome.effective_enabled, Some(true));
+        assert!(
+            combined_outcome
+                .rejection_message()
+                .unwrap()
+                .contains("legacy LaunchAgent plist")
+        );
+
+        // Also exercise the real read-only LaunchAgents directory path on non-root hosts.
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        fs::set_permissions(agents_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreMode(agents_dir.to_path_buf());
+        match service.cleanup_legacy_launch_agent_plist() {
+            Err(err) => {
+                assert!(service.legacy_plist_path().exists());
+                let disable_outcome = combine_macos_disable_results(
+                    Err(err),
+                    Ok(mac_login_item::LoginItemStatus::NotRegistered),
+                );
+                assert!(disable_outcome.rejection_message().is_some());
+            }
+            Ok(true) => {
+                // Root users bypass POSIX directory mode 0o555; deterministic error propagation is
+                // already exercised by the `combine_macos_disable_results` assertions above.
+                assert!(!service.legacy_plist_path().exists());
+            }
+            Ok(false) => panic!("legacy plist existed before cleanup"),
+        }
     }
 
     #[test]
