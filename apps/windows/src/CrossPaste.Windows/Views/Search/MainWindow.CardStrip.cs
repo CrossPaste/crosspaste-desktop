@@ -683,6 +683,25 @@ public sealed partial class MainWindow
         UpdateToStartVisuals();
     }
 
+    internal (double CurrentX, double MaxX, double CardStride) GetScrollMetricsForPerf()
+    {
+        var metrics = new SearchWindowMetrics(EffectiveSearchWindowHeight);
+        return (
+            CardStripScrollViewer.HorizontalOffset,
+            CardStripScrollViewer.ScrollableWidth,
+            metrics.CardSize + SearchWindowMetrics.Padding
+        );
+    }
+
+    internal void ScrollToOffsetForPerf(double offsetX)
+    {
+        StopSmoothWheelAnimation();
+        CardStripScrollViewer.ChangeView(offsetX, null, null, disableAnimation: true);
+    }
+
+    internal (int ActiveCells, int RecycledPool) GetVirtualCardCountsForPerf() =>
+        (_cardControlsById.Count, _recycledCardPool.Count);
+
     private void ToStartButton_Click(object sender, RoutedEventArgs e)
     {
         StopSmoothWheelAnimation();

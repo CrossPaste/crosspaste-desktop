@@ -36,6 +36,10 @@ jobs:
           python3 -m unittest discover -s apps/linux/scripts -p "test_*.py"
       - name: Verify unified release staging and OSS publish tooling
         run: python3 -m unittest discover -s tools/release -p "test_*.py"
+      - name: Verify performance tooling and binary size dependency guards
+        run: |
+          python3 -m unittest discover -s tools/perf -p "test_*.py" -v
+          python3 tools/perf/binary_size_report.py --check-deps
       - name: Verify GitHub Actions helper scripts
         run: python3 -m unittest discover -s .github/scripts -p "test_*.py"
       - run: cargo fmt --all -- --check

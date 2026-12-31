@@ -223,6 +223,21 @@ jobs:
             apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste_*.deb
           fi
 
+      - name: Check Linux release binary & package size budgets (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          python3 tools/perf/binary_size_report.py \
+            --profile "linux-${{ matrix.arch }}" \
+            --markdown \
+            target-el9/release/crosspaste-thin \
+            target-el9/release/crosspaste-standalone \
+            target-el9/release/crosspaste-linux \
+            apps/linux/dist/crosspaste-*-linux-${{ matrix.arch }}.tar.gz \
+            apps/linux/dist/crosspaste_*_${{ matrix.deb_arch }}.deb \
+            apps/linux/dist/crosspaste-*.${{ matrix.rpm_arch }}.rpm \
+            apps/linux/dist/crosspaste-*-linux-${{ matrix.arch }}.AppImage \
+            | tee -a "${GITHUB_STEP_SUMMARY}"
+
       - name: Upload ${{ matrix.arch }} Linux artifacts
         uses: actions/upload-artifact@v7
         with:

@@ -81,6 +81,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
     private readonly TrayController _trayController;
     private readonly WindowsGlobalHotKeyManager _hotKeyManager;
     private readonly PastePanelWindowController _pastePanelController;
+    private readonly PerfScenarioRunner? _perfRunner = PerfScenarioRunner.FromEnvironment();
 
     private CrossPasteMainWindow? _managementWindow;
 
@@ -741,6 +742,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
                 AttachStoresToActiveHost(running.SyncStatus);
                 InstallPlatformHooks();
                 ApplyAllShellVisuals();
+                _perfRunner?.OnHostReady(isFirstLaunch, _searchWindow, _historyStore);
                 if (!_launchOptions.StartMinimized)
                 {
                     FirstLaunchHandler.HandleFirstLaunch(

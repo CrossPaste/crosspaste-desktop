@@ -12,6 +12,7 @@ mod events;
 pub mod horizontal_scrollbar;
 mod lifecycle;
 pub mod paste_card;
+mod perf_scenario;
 mod render;
 pub mod top_bar;
 
@@ -401,11 +402,16 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
     // consumes from the environment during option parsing) to the primary instance.
     let _ = gtk4::init();
 
+    let mut app_flags =
+        gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::SEND_ENVIRONMENT;
+    if perf_scenario::is_enabled() {
+        // Allow isolated benchmark runs (`CROSSPASTE_USER_DATA_DIR` + `CROSSPASTE_PERF_SCENARIO`)
+        // to coexist with an already-running desktop session without D-Bus application_id conflicts.
+        app_flags |= gio::ApplicationFlags::NON_UNIQUE;
+    }
     let app = gtk4::Application::builder()
         .application_id(APPLICATION_ID)
-        .flags(
-            gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::SEND_ENVIRONMENT,
-        )
+        .flags(app_flags)
         .build();
 
     let capabilities = Rc::new(capabilities);
@@ -618,6 +624,7 @@ struct ShellController {
     shown_limited_capture_toast: Cell<bool>,
     allow_first_launch_main_window: bool,
     main_window: RefCell<Option<Rc<MainWindowController>>>,
+    perf_scenario: RefCell<Option<perf_scenario::PerfScenarioState>>,
     height_preview_override: Cell<Option<u32>>,
     first_launch_completed: Cell<bool>,
     update_startup_source: RefCell<Option<glib::SourceId>>,

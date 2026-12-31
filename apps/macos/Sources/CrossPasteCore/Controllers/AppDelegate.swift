@@ -187,6 +187,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var statusMenu: NSMenu?
     private var trayMenuItemsByEntry: [TrayMenuEntry: NSMenuItem] = [:]
     private var signalSources: [DispatchSourceSignal] = []
+    private let perfRunner = PerfScenarioRunner.fromEnvironment()
 
     public init(launchOptions: LaunchOptions) {
         self.launchOptions = launchOptions
@@ -412,6 +413,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 "Host running (appInstanceId=\(appInstanceId), firstLaunch=\(isFirstLaunch), startMinimized=\(launchOptions.startMinimized), loginItem=\(launchedAsLoginItem), syncStatus=\(syncStatus))"
             )
             attachStoresToActiveHost(syncStatus: syncStatus)
+            perfRunner?.onHostReady(
+                firstLaunch: isFirstLaunch,
+                panelController: panelController,
+                store: store
+            )
             if !effectiveStartMinimized {
                 FirstLaunchHandler.handleFirstLaunch(
                     firstLaunch: isFirstLaunch,
