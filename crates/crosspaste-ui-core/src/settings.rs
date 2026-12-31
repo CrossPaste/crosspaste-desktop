@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crosspaste_app::app_startup::{
-    reconcile_launch_at_login_from_os, update_launch_at_login_atomically,
+    reconcile_launch_at_login_from_os_with_state, update_launch_at_login_atomically,
 };
 use crosspaste_app::config::{
     AppConfig, ConfigManager, PastePanelButtonSize as ConfigButtonSize, ProxyType,
@@ -394,18 +394,11 @@ impl SettingsService {
     /// Reconciles `enable_auto_start_up` against the live OS login-item / StartupTask state
     /// without invoking `register()`/`unregister()`, returning the latest snapshot.
     pub fn refresh_launch_at_login(&self) -> SettingsSnapshot {
-        if self.apply_launch_at_login
-            && reconcile_launch_at_login_from_os(&self.config_manager).is_some()
-            && self
-                .state_manager
-                .current()
-                .platform
-                .macos
-                .pending_login_item_registration
-        {
-            let _ = self.state_manager.update(|st| {
-                st.platform.macos.pending_login_item_registration = false;
-            });
+        if self.apply_launch_at_login {
+            let _ = reconcile_launch_at_login_from_os_with_state(
+                &self.config_manager,
+                &self.state_manager,
+            );
         }
         self.current_snapshot()
     }

@@ -241,6 +241,25 @@ pub fn reconcile_launch_at_login_from_os(config_manager: &ConfigManager) -> Opti
     })
 }
 
+/// State-aware variant of [`reconcile_launch_at_login_from_os`] that preserves a pending
+/// first-launch macOS login-item retry (`state.platform.macos.pendingLoginItemRegistration`)
+/// while the OS still reports unregistered (`false`) and the user's configured intent remains
+/// `enable_auto_start_up = true`.
+///
+/// Once the OS reports `true` (e.g. the user manually enabled CrossPaste in System Settings) or
+/// `enable_auto_start_up` is already `false`, the pending retry flag is cleared cleanly under
+/// the same `LAUNCH_AT_LOGIN_SYNC_LOCK`.
+pub fn reconcile_launch_at_login_from_os_with_state(
+    config_manager: &ConfigManager,
+    state_manager: &StateManager,
+) -> Option<bool> {
+    reconcile_launch_at_login_from_os_with_state_using(config_manager, state_manager, || {
+        DesktopAppStartUpService::for_current_app()
+            .ok()
+            .and_then(|startup| startup.query_os_auto_start_up())
+    })
+}
+
 fn reconcile_launch_at_login_from_os_with(
     config_manager: &ConfigManager,
     query_os: impl FnOnce() -> Option<bool>,
@@ -259,6 +278,53 @@ fn reconcile_launch_at_login_from_os_with(
             actual,
             %error,
             "Failed to reconcile enable_auto_start_up with live OS launch-at-login state"
+        );
+    }
+    Some(actual)
+}
+
+fn reconcile_launch_at_login_from_os_with_state_using(
+    config_manager: &ConfigManager,
+    state_manager: &StateManager,
+    query_os: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    let _guard = LAUNCH_AT_LOGIN_SYNC_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let actual = query_os()?;
+    let configured = config_manager.current().general.enable_auto_start_up;
+    let pending_retry = state_manager
+        .current()
+        .platform
+        .macos
+        .pending_login_item_registration;
+    if pending_retry && configured && !actual {
+        // Brand-new first launch failed to register (e.g. from a mounted DMG / App Translocation)
+        // and the next launch is scheduled to retry initial registration. Do not overwrite
+        // `enable_auto_start_up = true` or clear the retry flag just because the OS still reports
+        // `NotRegistered` (`false`) before the retry runs.
+        return Some(actual);
+    }
+    if configured != actual
+        && let Err(error) = config_manager.update(|cfg| {
+            cfg.general.enable_auto_start_up = actual;
+        })
+    {
+        tracing::warn!(
+            actual,
+            %error,
+            "Failed to reconcile enable_auto_start_up with live OS launch-at-login state"
+        );
+    }
+    if pending_retry
+        && let Err(error) = state_manager.update(|st| {
+            st.platform.macos.pending_login_item_registration = false;
+        })
+    {
+        tracing::warn!(
+            %error,
+            "Failed to clear pending_login_item_registration after OS reconciliation"
         );
     }
     Some(actual)
