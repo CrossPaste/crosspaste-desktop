@@ -40,7 +40,7 @@ struct IncompatibleDeviceSection: View {
 struct SyncControlSection: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var devicesStore: DevicesStore
-    let device: PairedDeviceViewModel
+    let device: DeviceUiModel
     @Environment(\.crossPasteTheme) private var theme
 
     var body: some View {
@@ -48,15 +48,17 @@ struct SyncControlSection: View {
             DeviceSectionHeader(title: localeStore.t("sync_control")) { EmptyView() }
 
             VStack(spacing: CrossPasteUISize.small2X) {
-                SyncControlSwitchRow(
-                    title: localeStore.t("allow_send_to"),
-                    subtitle: device.displayName,
-                    icon: .arrowForward,
-                    isOn: Binding(
-                        get: { device.allowSend },
-                        set: { devicesStore.updateAllowSend(appInstanceId: device.appInstanceId, allowSend: $0) }
+                if device.lan != nil {
+                    SyncControlSwitchRow(
+                        title: localeStore.t("allow_send_to"),
+                        subtitle: device.displayName,
+                        icon: .arrowForward,
+                        isOn: Binding(
+                            get: { device.allowSend },
+                            set: { devicesStore.updateAllowSend(appInstanceId: device.appInstanceId, allowSend: $0) }
+                        )
                     )
-                )
+                }
 
                 SyncControlSwitchRow(
                     title: localeStore.t("allow_receive_from"),

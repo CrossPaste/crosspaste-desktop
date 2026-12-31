@@ -7,12 +7,11 @@ use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider, key_fingerprint};
 use crosspaste_storage::paste::SqlPasteDao;
-use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
+use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 
 use crate::app_info_factory::PAIRING_VERSION;
 use crate::config::AppConfig;
 use crate::endpoint_info_factory::EndpointInfoFactory;
-use crate::net::HostAndPort;
 use crate::net::client_api::pairing_v3::PairingV3ClientApi;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::client_api::push::PushClientApi;
@@ -49,10 +48,12 @@ use crate::sync::paste_sync_queue::PasteSyncQueue;
 use crate::sync::paste_sync_service::{PasteSyncService, SyncJob};
 use crate::sync::progress::PasteSyncProgressManager;
 use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
+use crate::sync::remote_paste_ingest::RemotePasteIngest;
 use crate::sync::source_icon_pull::SourceIconPull;
 use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::sync_resolver::SyncResolver;
+use crate::sync::target_planner::{ManualSendKind, SyncTargetPlanner, TargetSelection};
 
 use super::paste::PasteSubsystem;
 use super::storage::StorageContext;
@@ -300,6 +301,21 @@ impl SyncSubsystem {
         paste: &PasteSubsystem,
         config: &AppConfig,
     ) -> Self {
+        let mut remote_ingest = RemotePasteIngest::new(
+            storage.paste_dao.clone(),
+            storage.sync_runtime_info_dao.clone(),
+            config,
+        )
+        .with_config_manager(storage.config_manager.clone())
+        .with_sync_manager(core.sync_manager.clone())
+        .with_sync_queue(core.paste_sync_queue.clone())
+        .with_icon_pull(core.icon_pull.clone())
+        .with_open_graph(paste.open_graph_scheduler.clone());
+        if let Some(pasteboard) = &paste.pasteboard_service {
+            remote_ingest = remote_ingest.with_pasteboard(pasteboard.clone());
+        }
+        let remote_ingest = Arc::new(remote_ingest);
+
         let mut paste_sync = PasteSyncService::new_with_queue(
             app_info.app_instance_id.clone(),
             storage.paste_dao.clone(),
@@ -313,7 +329,8 @@ impl SyncSubsystem {
         .with_icon_pull(core.icon_pull.clone())
         .with_config_manager(storage.config_manager.clone())
         .with_open_graph(paste.open_graph_scheduler.clone())
-        .with_file_push(core.file_push_service.clone());
+        .with_file_push(core.file_push_service.clone())
+        .with_remote_ingest(remote_ingest.clone());
         if let Some(pasteboard) = &paste.pasteboard_service {
             paste_sync = paste_sync.with_pasteboard(pasteboard.clone());
         }
@@ -330,7 +347,8 @@ impl SyncSubsystem {
         .with_config_manager(storage.config_manager.clone())
         .with_open_graph(paste.open_graph_scheduler.clone())
         .with_progress_manager(&core.sync_progress)
-        .with_sync_queue(core.paste_sync_queue.clone());
+        .with_sync_queue(core.paste_sync_queue.clone())
+        .with_remote_ingest(remote_ingest.clone());
         if let Some(pasteboard) = &paste.pasteboard_service {
             paste_pull_service = paste_pull_service.with_pasteboard(pasteboard.clone());
         }
@@ -365,7 +383,8 @@ impl SyncSubsystem {
         )
         .with_config_manager(storage.config_manager.clone())
         .with_progress_manager(core.sync_progress.clone())
-        .with_sync_queue(core.paste_sync_queue);
+        .with_sync_queue(core.paste_sync_queue)
+        .with_remote_ingest(remote_ingest.clone());
         if let Some(pasteboard) = &paste.pasteboard_service {
             push_sessions = push_sessions.with_pasteboard(pasteboard.clone());
         }
@@ -382,7 +401,8 @@ impl SyncSubsystem {
             .with_config_manager(storage.config_manager.clone())
             .with_secure_store(storage.secure_store.clone())
             .with_paste_sync(paste_sync.clone())
-            .with_file_pull(paste_pull_service.clone()),
+            .with_file_pull(paste_pull_service.clone())
+            .with_remote_ingest(remote_ingest),
         );
         let (show_pairing_code_tx, show_pairing_code_receiver) = tokio::sync::watch::channel(0u64);
         let sync_routing = Arc::new(SyncRouting {
@@ -475,6 +495,7 @@ impl SyncSubsystem {
 /// across async network I/O.
 #[derive(Clone)]
 pub struct PasteSender {
+    local_id: String,
     paste_sync: Arc<PasteSyncService>,
     paste_dao: Arc<SqlPasteDao>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
@@ -522,53 +543,33 @@ impl PasteSender {
         .await
         .map_err(|error| ClientApiError::with_code(Code::UNKNOWN_ERROR, error.to_string()))?
         .map_err(|error| ClientApiError::with_code(Code::UNKNOWN_ERROR, error.to_string()))?;
-        let info = info.ok_or_else(|| {
-            ClientApiError::with_code(Code::NOT_FOUND_APP_INSTANCE_ID, "Unknown device")
-        })?;
-        if !info.allow_send {
-            return Err(ClientApiError::with_code(
-                Code::SYNC_NOT_ALLOW_SEND_BY_USER,
-                "Sending to this device is disabled",
-            ));
-        }
-        let (Some(host), Ok(port)) = (info.connect_host_address, u16::try_from(info.port)) else {
-            return Err(ClientApiError::with_code(
+        // Explicit human manual sync ("Sync to" / CLI send-file) overrides auto-sync content-type
+        // and file-size settings (`#5472`) while preserving per-device `allow_send` and
+        // `CONNECTED` checks via `SyncTargetPlanner`; unauthenticated MCP callers pass
+        // `override_auto_sync_filters = false` to enforce live sync policy (`#5505`).
+        let selection = TargetSelection::explicit_or_none([peer.to_owned()]);
+        let sync_policy =
+            (!override_auto_sync_filters).then(|| self.paste_sync.live_paste_sync_config());
+        let planned = SyncTargetPlanner::plan_manual_send_with_policy(
+            &self.local_id,
+            paste.as_ref(),
+            info.as_ref(),
+            &selection,
+            ManualSendKind::File,
+            sync_policy.as_ref(),
+        )
+        .map_err(|code| ClientApiError::with_code(code, code.name()))?;
+        let address = planned.http_address.ok_or_else(|| {
+            ClientApiError::with_code(
                 Code::CANT_GET_SYNC_ADDRESS,
                 "Device has no connected address",
-            ));
-        };
-        if info.connect_state != sync_state::CONNECTED || host.is_empty() || port == 0 {
-            return Err(ClientApiError::with_code(
-                Code::CANT_GET_SYNC_ADDRESS,
-                "Device is not connected",
-            ));
-        }
-        let paste = paste.filter(|paste| !paste.remote).ok_or_else(|| {
-            ClientApiError::with_code(
-                Code::SYNC_PASTE_NOT_FOUND_DATA,
-                "Local paste is unavailable",
             )
         })?;
-        if !paste.is_file_type() {
-            return Err(ClientApiError::with_code(
-                Code::PUSH_NOT_FILE_TYPE,
-                "Expected a file or image paste",
-            ));
-        }
-        if !override_auto_sync_filters && !self.paste_sync.allows_paste(&paste) {
-            return Err(ClientApiError::with_code(
-                Code::SYNC_NOT_ALLOW_SEND_BY_APP,
-                "Sync blocked by configured content type or file size policy",
-            ));
-        }
-        // Explicit human manual sync ("Sync to" / CLI send-file) overrides auto-sync content-type
-        // and file-size settings while preserving per-device `allow_send`; unauthenticated MCP
-        // callers pass `override_auto_sync_filters = false` to enforce live sync policy.
         self.file_push_service
             .push_files_with_policy(
-                paste,
+                planned.paste.clone(),
                 peer,
-                &HostAndPort::new(host, port),
+                &address,
                 override_auto_sync_filters,
             )
             .await
@@ -578,6 +579,7 @@ impl PasteSender {
 impl SyncSubsystem {
     pub(super) fn paste_sender(&self, storage: &StorageContext) -> PasteSender {
         PasteSender {
+            local_id: self.sync_manager.local_app_instance_id().to_owned(),
             paste_sync: self.paste_sync.clone(),
             paste_dao: storage.paste_dao.clone(),
             sync_runtime_info_dao: storage.sync_runtime_info_dao.clone(),

@@ -2446,8 +2446,8 @@ fn legacy_transport_flag_tracks_connect_state_and_live_v4_pin_upgrade() {
         .iter()
         .find(|d| d.app_instance_id == "legacy-offline")
         .unwrap();
-    assert!(online.is_legacy_transport);
-    assert!(!offline.is_legacy_transport);
+    assert!(online.lan.as_ref().unwrap().is_legacy_transport);
+    assert!(!offline.lan.as_ref().unwrap().is_legacy_transport);
 
     // Saving a v4 TLS pin without changing connect_state must reactively clear the flag.
     {
@@ -2462,13 +2462,16 @@ fn legacy_transport_flag_tracks_connect_state_and_live_v4_pin_upgrade() {
         s.online_devices
             .iter()
             .find(|d| d.app_instance_id == "legacy-online")
-            .is_some_and(|d| !d.is_legacy_transport)
+            .is_some_and(|d| !d.lan.as_ref().unwrap().is_legacy_transport)
     });
     assert!(
         !upgraded
             .online_devices
             .iter()
             .find(|d| d.app_instance_id == "legacy-online")
+            .unwrap()
+            .lan
+            .as_ref()
             .unwrap()
             .is_legacy_transport
     );

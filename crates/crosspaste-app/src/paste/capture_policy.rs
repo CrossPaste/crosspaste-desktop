@@ -26,6 +26,7 @@ pub use crosspaste_platform::pasteboard::markers::{
 };
 
 use super::PasteSourceContext;
+use crate::sync::TargetSelection;
 
 pub const CROSSPASTE_ORIGIN_ID: &str = "crosspaste_origin";
 pub const RUSTDESK_ID: &str = "rustdesk";
@@ -112,28 +113,24 @@ pub enum ClipboardSyncPolicy {
 }
 
 impl ClipboardSyncPolicy {
-    pub fn to_paste_source_context(
-        self,
-        source: Option<String>,
-        non_apple_sync_targets: impl FnOnce() -> HashSet<String>,
-    ) -> PasteSourceContext {
+    pub fn to_paste_source_context(self, source: Option<String>) -> PasteSourceContext {
         match self {
             Self::SyncAll => PasteSourceContext {
                 source,
                 remote: false,
-                target_app_instance_ids: None,
+                target_selection: TargetSelection::AllEligible,
                 drag_and_drop: false,
             },
             Self::SkipApplePlatforms => PasteSourceContext {
                 source,
                 remote: false,
-                target_app_instance_ids: Some(non_apple_sync_targets()),
+                target_selection: TargetSelection::exclude_apple_platforms(),
                 drag_and_drop: false,
             },
             Self::LocalOnly => PasteSourceContext {
                 source,
                 remote: true,
-                target_app_instance_ids: Some(HashSet::new()),
+                target_selection: TargetSelection::None,
                 drag_and_drop: false,
             },
         }
@@ -279,7 +276,6 @@ impl ClipboardCapturePolicy {
         FallbackFut,
         ReadDword,
         DwordFut,
-        NonAppleTargets,
         OnConflictMatched,
     >(
         &self,
@@ -288,7 +284,6 @@ impl ClipboardCapturePolicy {
         resolve_explicit_source: ResolveExplicit,
         resolve_fallback_source: ResolveFallback,
         read_dword: ReadDword,
-        non_apple_sync_targets: NonAppleTargets,
         mut on_conflict_matched: OnConflictMatched,
     ) -> ClipboardCaptureDecision
     where
@@ -299,7 +294,6 @@ impl ClipboardCapturePolicy {
         FallbackFut: Future<Output = Option<ActiveApp>>,
         ReadDword: FnOnce(&'static str) -> DwordFut,
         DwordFut: Future<Output = Option<u32>>,
-        NonAppleTargets: FnOnce() -> HashSet<String>,
         OnConflictMatched: FnMut(&str),
     {
         // 1. Lock-free conflict rules (self-origin first, then stricter external-sync rules).
@@ -380,7 +374,7 @@ impl ClipboardCapturePolicy {
         }
 
         ClipboardCaptureDecision::Capture {
-            source_context: sync_policy.to_paste_source_context(source, non_apple_sync_targets),
+            source_context: sync_policy.to_paste_source_context(source),
             active_app,
             matched_rule_id,
         }
@@ -461,7 +455,6 @@ mod tests {
                         dword_reads.fetch_add(1, Ordering::Relaxed);
                         Some(1)
                     },
-                    HashSet::new,
                     |_| {},
                 )
                 .await;
@@ -501,7 +494,6 @@ mod tests {
                     dword_reads.fetch_add(1, Ordering::Relaxed);
                     Some(1)
                 },
-                || HashSet::from(["win-peer".to_owned()]),
                 |_| {},
             )
             .await;
@@ -512,7 +504,7 @@ mod tests {
                 source_context: PasteSourceContext {
                     source: Some(RUSTDESK_SOURCE.to_owned()),
                     remote: true,
-                    target_app_instance_ids: Some(HashSet::new()),
+                    target_selection: TargetSelection::None,
                     drag_and_drop: false,
                 },
                 active_app: None,
@@ -536,7 +528,6 @@ mod tests {
                 || async { None },
                 || async { Some(app("Ghostty")) },
                 |_| async { Some(1) },
-                HashSet::new,
                 |_| {},
             )
             .await;
@@ -550,7 +541,6 @@ mod tests {
                 || async { None },
                 || async { Some(app("Notepad")) },
                 |_| async { Some(1) },
-                HashSet::new,
                 |_| {},
             )
             .await;
@@ -570,7 +560,6 @@ mod tests {
                 || async { None },
                 || async { Some(app("Notes")) },
                 |_| async { Some(1) },
-                || HashSet::from(["win".to_owned(), "linux".to_owned()]),
                 |rule_id| {
                     if rule_id == APPLE_UNIVERSAL_CLIPBOARD_ID {
                         universal_notifications += 1;
@@ -585,10 +574,7 @@ mod tests {
                 source_context: PasteSourceContext {
                     source: Some("Notes".to_owned()),
                     remote: false,
-                    target_app_instance_ids: Some(HashSet::from([
-                        "win".to_owned(),
-                        "linux".to_owned(),
-                    ])),
+                    target_selection: TargetSelection::exclude_apple_platforms(),
                     drag_and_drop: false,
                 },
                 active_app: Some(app("Notes")),
@@ -605,7 +591,6 @@ mod tests {
                 || async { None },
                 || async { Some(app("Xcode")) },
                 |_| async { Some(1) },
-                || HashSet::from(["win".to_owned(), "linux".to_owned()]),
                 |rule_id| {
                     if rule_id == APPLE_UNIVERSAL_CLIPBOARD_ID {
                         universal_notifications += 1;
@@ -620,10 +605,7 @@ mod tests {
                 source_context: PasteSourceContext {
                     source: Some("Xcode".to_owned()),
                     remote: false,
-                    target_app_instance_ids: Some(HashSet::from([
-                        "win".to_owned(),
-                        "linux".to_owned(),
-                    ])),
+                    target_selection: TargetSelection::exclude_apple_platforms(),
                     drag_and_drop: false,
                 },
                 active_app: Some(app("Xcode")),
@@ -647,7 +629,6 @@ mod tests {
                 || async { None },
                 || async { Some(app("Notes")) },
                 |_| async { Some(1) },
-                HashSet::new,
                 |rule_id| {
                     if rule_id == APPLE_UNIVERSAL_CLIPBOARD_ID {
                         notifications += 1;
@@ -668,7 +649,6 @@ mod tests {
                 || async { None },
                 || async { Some(app("Safari")) },
                 |_| async { Some(1) },
-                HashSet::new,
                 |rule_id| {
                     if rule_id == APPLE_UNIVERSAL_CLIPBOARD_ID {
                         notifications += 1;
@@ -702,7 +682,6 @@ mod tests {
                     Some(app("Ghostty"))
                 },
                 |_| async { Some(1) },
-                HashSet::new,
                 |_| {},
             )
             .await;
@@ -712,7 +691,7 @@ mod tests {
                 source_context: PasteSourceContext {
                     source: Some("Calculator".to_owned()),
                     remote: false,
-                    target_app_instance_ids: None,
+                    target_selection: TargetSelection::AllEligible,
                     drag_and_drop: false,
                 },
                 active_app: Some(app("Calculator")),
@@ -733,7 +712,6 @@ mod tests {
                     dword_reads.fetch_add(1, Ordering::Relaxed);
                     Some(0)
                 },
-                HashSet::new,
                 |_| {},
             )
             .await;
@@ -751,7 +729,6 @@ mod tests {
                     dword_reads.fetch_add(1, Ordering::Relaxed);
                     Some(0)
                 },
-                HashSet::new,
                 |_| {},
             )
             .await;
@@ -771,7 +748,6 @@ mod tests {
                 || async { None },
                 || async { Some(app("Notepad")) },
                 |_| async { Some(1) },
-                HashSet::new,
                 |_| {},
             )
             .await;
@@ -800,7 +776,6 @@ mod tests {
                 || async { None },
                 || async { Some(app("Terminal")) },
                 |_| async { Some(1) },
-                || HashSet::from(["win".to_owned()]),
                 |rule_id| {
                     if rule_id == "deskflow" {
                         custom_notified += 1;
@@ -815,7 +790,7 @@ mod tests {
                 source_context: PasteSourceContext {
                     source: Some("Deskflow".to_owned()),
                     remote: true,
-                    target_app_instance_ids: Some(HashSet::new()),
+                    target_selection: TargetSelection::None,
                     drag_and_drop: false,
                 },
                 active_app: None,

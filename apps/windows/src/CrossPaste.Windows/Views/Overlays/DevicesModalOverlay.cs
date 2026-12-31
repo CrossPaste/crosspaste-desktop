@@ -813,7 +813,7 @@ internal sealed partial class DevicesModalOverlay : Grid
     // EditNoteDialog (`EditNoteDialog.kt`)
     // =========================================================================
 
-    private Border BuildEditNoteCard(PairedDeviceViewModel device)
+    private Border BuildEditNoteCard(DeviceUiModel device)
     {
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(_fontUri);
         var note = device.DisplayName;
@@ -917,7 +917,7 @@ internal sealed partial class DevicesModalOverlay : Grid
     // RemoveDeviceDialog (`RemoveDeviceDialog.kt`)
     // =========================================================================
 
-    private Border BuildRemoveDeviceCard(PairedDeviceViewModel device)
+    private Border BuildRemoveDeviceCard(DeviceUiModel device)
     {
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(_fontUri);
 
@@ -993,7 +993,7 @@ internal sealed partial class DevicesModalOverlay : Grid
     {
         private readonly LocaleStore _localeStore;
         private readonly DevicesStore _devicesStore;
-        private PairedDeviceViewModel _device;
+        private DeviceUiModel _device;
         private ThemePalette _palette;
         private string? _fontUri;
 
@@ -1032,7 +1032,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         public PairingV3DialogController(
             LocaleStore localeStore,
             DevicesStore devicesStore,
-            PairedDeviceViewModel device,
+            DeviceUiModel device,
             ThemePalette palette,
             string? fontUri)
         {
@@ -1352,7 +1352,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         private bool CanAutoSubmit => CanSubmit && !_isLoading;
         private bool InputLocked => _isLoading || !HasSession || _uiError is not null || _recovery != PairingV3Recovery.None;
 
-        public void UpdateFromSnapshot(DevicesSnapshot snapshot, PairedDeviceViewModel updatedDevice)
+        public void UpdateFromSnapshot(DevicesSnapshot snapshot, DeviceUiModel updatedDevice)
         {
             if (_disposed)
             {

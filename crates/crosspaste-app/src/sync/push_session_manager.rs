@@ -28,6 +28,7 @@ use crate::sync::file_receive_destination::{FileReceiveDestination, discard_file
 use crate::sync::files_index::{CHUNK_SIZE, FilesIndex, validate_file_transfer_metadata};
 use crate::sync::paste_sync_queue::PasteSyncQueue;
 use crate::sync::progress::{PasteSyncProgressManager, ProgressGuard};
+use crate::sync::remote_paste_ingest::{RemoteIngestDecision, RemoteOrigin, RemotePasteIngest};
 
 const MAX_ACTIVE: usize = 16;
 const SESSION_TTL: Duration = Duration::from_secs(90);
@@ -40,6 +41,7 @@ pub struct PushSessionManager {
     destination: FileReceiveDestination,
     pasteboard: Option<Arc<dyn RemotePasteSink>>,
     sync_queue: Option<Arc<PasteSyncQueue>>,
+    remote_ingest: Option<Arc<RemotePasteIngest>>,
     accepting: RwLock<bool>,
     slots: Arc<Semaphore>,
     sessions: Mutex<HashMap<i64, Arc<PushSession>>>,
@@ -49,6 +51,7 @@ pub struct PushSessionManager {
 
 struct PushSession {
     paste: PasteData,
+    origin: RemoteOrigin,
     receipt: Option<i64>,
     relay_seen: BTreeSet<String>,
     token: String,
@@ -90,6 +93,7 @@ impl PushSessionManager {
             destination: FileReceiveDestination::new(config),
             pasteboard: None,
             sync_queue: None,
+            remote_ingest: None,
             accepting: RwLock::new(true),
             slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
             sessions: Mutex::default(),
@@ -113,6 +117,11 @@ impl PushSessionManager {
         self
     }
 
+    pub fn with_remote_ingest(mut self, remote_ingest: Arc<RemotePasteIngest>) -> Self {
+        self.remote_ingest = Some(remote_ingest);
+        self
+    }
+
     pub fn with_config_manager(
         mut self,
         config_manager: Arc<crate::config::ConfigManager>,
@@ -133,7 +142,17 @@ impl PushSessionManager {
 
     pub fn prepare_with_seen(
         &self,
+        paste: PasteData,
+        relay_seen: BTreeSet<String>,
+    ) -> Result<PushPrepareResponse, Code> {
+        let origin = RemoteOrigin::lan(paste.app_instance_id.clone(), None);
+        self.prepare_with_origin(paste, origin, relay_seen)
+    }
+
+    pub fn prepare_with_origin(
+        &self,
         mut paste: PasteData,
+        origin: RemoteOrigin,
         relay_seen: BTreeSet<String>,
     ) -> Result<PushPrepareResponse, Code> {
         let accepting = self.accepting.read().unwrap_or_else(|e| e.into_inner());
@@ -206,6 +225,7 @@ impl PushSessionManager {
             paste.id,
             Arc::new(PushSession {
                 paste,
+                origin,
                 receipt,
                 relay_seen,
                 token,
@@ -394,6 +414,27 @@ impl PushSessionManager {
             SessionState::Active => {}
         }
         let id = session.paste.id;
+        if let Some(ingest) = &self.remote_ingest
+            && matches!(
+                ingest.check_before_file_finalize(id, &session.origin),
+                RemoteIngestDecision::Suppress(_)
+            )
+        {
+            lock(&session.progress).state = SessionState::Discarding;
+            lock(&self.sessions).remove(&id);
+            if let Some(guard) = &session.progress_guard {
+                guard.clear();
+            }
+            if !self.discard(id, &session.directories) {
+                lock(&self.interrupted).push((id, session.directories.clone()));
+            }
+            if let Some(remote_id) = session.receipt {
+                let mut suppressed = session.paste.clone();
+                suppressed.id = remote_id;
+                let _ = self.dao.receive_live_paste(&suppressed, false);
+            }
+            return Ok(());
+        }
         session
             .files
             .sync_files(&session.directories)
@@ -416,15 +457,23 @@ impl PushSessionManager {
         if let Some(guard) = &session.progress_guard {
             guard.clear();
         }
-        if let Some(pasteboard) = &self.pasteboard {
-            pasteboard.enqueue_remote_paste(session.paste.clone());
-        }
-        if let Some(sync_queue) = &self.sync_queue {
-            sync_queue.enqueue_relay(
-                session.paste.id,
-                session.paste.app_instance_id.clone(),
+        if let Some(ingest) = &self.remote_ingest {
+            ingest.on_pushed_file_landed(
+                &session.paste,
+                session.origin.clone(),
                 session.relay_seen.clone(),
             );
+        } else {
+            if let Some(pasteboard) = &self.pasteboard {
+                pasteboard.enqueue_remote_paste(session.paste.clone());
+            }
+            if let Some(sync_queue) = &self.sync_queue {
+                sync_queue.enqueue_relay_origin(
+                    session.paste.id,
+                    session.origin.clone(),
+                    session.relay_seen.clone(),
+                );
+            }
         }
         Ok(())
     }

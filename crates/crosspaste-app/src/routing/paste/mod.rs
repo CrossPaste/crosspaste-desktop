@@ -16,10 +16,15 @@ use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{fail_response, fail_response_with, receive_json, success_response};
 use crate::routing::auth::{PairedChannelContext, PairedRoutingState, enforce_receive_channel};
 use crate::sync::paste_pull_service::PastePullService;
-use crate::sync::paste_receive::{bind_peer_identity, non_file_limit_bytes, store_live};
+use crate::sync::paste_receive::non_file_limit_bytes;
 use crate::sync::paste_sync_service::{PasteSyncService, RELAY_SEEN_HEADER};
 use crate::sync::push_session_manager::PushSessionManager;
+use crate::sync::remote_paste_ingest::{
+    RemoteFilePushPrepare, RemoteOrigin, RemotePasteIngest, bind_authenticated_remote_identity,
+    sanitize_relay_seen,
+};
 use crate::sync::sync_manager::SyncManager;
+use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 
 pub struct PasteRouting {
     pub(super) app_instance_id: String,
@@ -32,6 +37,7 @@ pub struct PasteRouting {
     secure_store: Option<Arc<crate::secure::SecureStore>>,
     paste_sync: Option<Arc<PasteSyncService>>,
     pub(super) file_pull: Option<Arc<PastePullService>>,
+    remote_ingest: Option<Arc<RemotePasteIngest>>,
 }
 
 impl PasteRouting {
@@ -53,6 +59,7 @@ impl PasteRouting {
             secure_store: None,
             paste_sync: None,
             file_pull: None,
+            remote_ingest: None,
         }
     }
 
@@ -96,6 +103,11 @@ impl PasteRouting {
 
     pub fn with_file_pull(mut self, file_pull: Arc<PastePullService>) -> Self {
         self.file_pull = Some(file_pull);
+        self
+    }
+
+    pub fn with_remote_ingest(mut self, remote_ingest: Arc<RemotePasteIngest>) -> Self {
+        self.remote_ingest = Some(remote_ingest);
         self
     }
 }
@@ -161,47 +173,67 @@ async fn sync_paste(
     let Some(mut paste) = receive_json::<PasteData>(&headers, &body) else {
         return fail_response(StandardErrorCode::UNKNOWN_ERROR);
     };
-    bind_peer_identity(&mut paste, &peer);
-    let seen_header = headers
-        .get(RELAY_SEEN_HEADER)
-        .and_then(|value| value.to_str().ok());
-    if push_mode {
-        let seen = seen_header
+    let origin = RemoteOrigin::from_peer_and_sync_manager(&peer, Some(&routing.sync_manager));
+    let seen = sanitize_relay_seen(
+        headers
+            .get(RELAY_SEEN_HEADER)
+            .and_then(|value| value.to_str().ok())
             .into_iter()
-            .flat_map(|value| value.split(','))
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .take(256)
-            .map(str::to_owned)
-            .collect();
-        return super::push::prepare(routing.push_sessions.clone(), paste, seen).await;
+            .flat_map(|value| value.split(',')),
+    );
+    if push_mode {
+        if let Some(ingest) = &routing.remote_ingest {
+            return match ingest
+                .prepare_file_push(paste, origin, seen, routing.push_sessions.clone())
+                .await
+            {
+                Ok(RemoteFilePushPrepare::Prepared(response)) => {
+                    crate::net::response::success_json(response)
+                }
+                Ok(RemoteFilePushPrepare::Suppressed(_)) => {
+                    fail_response(StandardErrorCode::PUSH_SESSION_REJECTED)
+                }
+                Err(code) => fail_response(code),
+            };
+        }
+        bind_authenticated_remote_identity(&mut paste, &origin);
+        return super::push::prepare_with_origin(
+            routing.push_sessions.clone(),
+            paste,
+            origin,
+            seen,
+        )
+        .await;
     }
     let result = if paste.is_file_type()
         && let Some(file_pull) = &routing.file_pull
     {
-        let seen = seen_header
-            .into_iter()
-            .flat_map(|value| value.split(','))
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .take(256)
-            .map(str::to_owned)
-            .collect();
-        file_pull.receive_live_file_with_seen(paste, seen).await
+        file_pull
+            .receive_live_file_with_origin(paste, origin, seen)
+            .await
+    } else if let Some(ingest) = &routing.remote_ingest {
+        ingest
+            .ingest_live_non_file(paste, origin, seen)
+            .await
+            .map(drop)
     } else if let Some(sync) = &routing.paste_sync {
-        sync.receive_live(
-            paste,
-            seen_header.into_iter().flat_map(|value| value.split(',')),
-        )
-        .await
+        sync.receive_live_with_origin(paste, origin, seen).await
     } else {
-        store_live(
+        let peers = Arc::new(SqlSyncRuntimeInfoDao::new(
+            routing.paste_dao.database().clone(),
+        ));
+        let mut ingest = RemotePasteIngest::minimal(
             routing.paste_dao.clone(),
-            paste,
+            peers,
             routing.live_max_non_file_bytes(),
-        )
-        .await
-        .map(drop)
+        );
+        if let Some(manager) = &routing.config_manager {
+            ingest = ingest.with_config_manager(manager.clone());
+        }
+        ingest
+            .ingest_live_non_file(paste, origin, seen)
+            .await
+            .map(drop)
     };
     match result {
         Ok(_) => success_response(),

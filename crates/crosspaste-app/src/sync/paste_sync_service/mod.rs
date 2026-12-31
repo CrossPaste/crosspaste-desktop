@@ -5,14 +5,14 @@
 //! `relay` execute the async HTTP, WebSocket, DNS, and SQLite work.
 
 mod delivery;
-mod policy;
+pub(in crate::sync) mod policy;
 mod relay;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crosspaste_core::exception::StandardErrorCode as Code;
@@ -22,6 +22,7 @@ use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+#[cfg(test)]
 use crate::concurrency::lock;
 use crate::config::PasteSyncConfig;
 #[cfg(test)]
@@ -29,18 +30,16 @@ use crate::net::HostAndPort;
 use crate::net::paste_client::PasteClient;
 use crate::net::ws::{WsLivePasteHandler, WsReceiveFuture, WsSessionManager};
 use crate::ports::{LocalPasteSyncSink, OpenGraphSink, RemotePasteSink};
-use crate::striped_mutex::StripedMutex;
 
-use self::policy::{
-    RecentReceipts, ReverseChannelCache, compute_receipt, evaluate_duplicate_receive_peer,
-    sanitize_relay_seen,
-};
+use self::policy::ReverseChannelCache;
 use super::file_push_service::FilePushService;
-use super::paste_receive::{non_file_limit_bytes, store_live_sanitized};
+use super::paste_receive::non_file_limit_bytes;
 use super::paste_sync_queue::PasteSyncQueue;
 pub use super::paste_sync_queue::SyncJob;
+use super::remote_paste_ingest::{RemoteOrigin, RemotePasteIngest, sanitize_relay_seen};
 use super::source_icon_pull::SourceIconPull;
 use super::sync_manager::SyncManager;
+use super::target_planner::TargetSelection;
 
 pub use crate::protocol::RELAY_SEEN_HEADER;
 const MAX_RELAY_IDS: usize = 256;
@@ -65,14 +64,14 @@ pub struct PasteSyncService {
     /// endpoint reuse the live WebSocket immediately instead of blocking for `http_send_timeout`.
     reverse_channel_endpoints: Mutex<ReverseChannelCache>,
     sync_queue: Arc<PasteSyncQueue>,
-    receive_locks: Arc<StripedMutex>,
-    recent: Arc<Mutex<RecentReceipts>>,
     sync_manager: Option<Arc<SyncManager>>,
     icon_pull: Option<Arc<SourceIconPull>>,
     file_push: Option<Arc<FilePushService>>,
     open_graph: Option<Arc<dyn OpenGraphSink>>,
     config_manager: Option<Arc<crate::config::ConfigManager>>,
     pasteboard: Option<Arc<dyn RemotePasteSink>>,
+    remote_ingest: Option<Arc<RemotePasteIngest>>,
+    default_remote_ingest: OnceLock<Arc<RemotePasteIngest>>,
 }
 
 impl PasteSyncService {
@@ -114,14 +113,14 @@ impl PasteSyncService {
             http_send_timeout: HTTP_SEND_TIMEOUT,
             reverse_channel_endpoints: Mutex::default(),
             sync_queue,
-            receive_locks: Arc::default(),
-            recent: Arc::default(),
             sync_manager: None,
             icon_pull: None,
             file_push: None,
             open_graph: None,
             config_manager: None,
             pasteboard: None,
+            remote_ingest: None,
+            default_remote_ingest: OnceLock::new(),
         }
     }
 
@@ -176,15 +175,45 @@ impl PasteSyncService {
         self
     }
 
-    fn live_paste_sync_config(&self) -> PasteSyncConfig {
+    pub fn with_remote_ingest(mut self, remote_ingest: Arc<RemotePasteIngest>) -> Self {
+        self.remote_ingest = Some(remote_ingest);
+        self
+    }
+
+    fn remote_ingest(&self) -> &Arc<RemotePasteIngest> {
+        if let Some(ingest) = &self.remote_ingest {
+            return ingest;
+        }
+        self.default_remote_ingest.get_or_init(|| {
+            let mut cfg = crate::config::AppConfig::default();
+            cfg.sync.enable_clipboard_relay = self.enable_relay;
+            let mut ingest = RemotePasteIngest::new(self.dao.clone(), self.peers.clone(), &cfg)
+                .with_max_non_file_bytes(self.max_non_file_bytes)
+                .with_sync_queue(self.sync_queue.clone());
+            if let Some(manager) = &self.config_manager {
+                ingest = ingest.with_config_manager(manager.clone());
+            }
+            if let Some(manager) = &self.sync_manager {
+                ingest = ingest.with_sync_manager(manager.clone());
+            }
+            if let Some(icon_pull) = &self.icon_pull {
+                ingest = ingest.with_icon_pull(icon_pull.clone());
+            }
+            if let Some(open_graph) = &self.open_graph {
+                ingest = ingest.with_open_graph_dyn(open_graph.clone());
+            }
+            if let Some(pasteboard) = &self.pasteboard {
+                ingest = ingest.with_pasteboard_dyn(pasteboard.clone());
+            }
+            Arc::new(ingest)
+        })
+    }
+
+    pub(crate) fn live_paste_sync_config(&self) -> PasteSyncConfig {
         self.config_manager.as_ref().map_or_else(
             || self.config.clone(),
             |m| m.current().sync.paste_sync_policy(),
         )
-    }
-
-    pub(crate) fn allows_paste(&self, paste: &PasteData) -> bool {
-        self.live_paste_sync_config().allows_paste(paste)
     }
 
     fn live_encrypt(&self) -> bool {
@@ -215,13 +244,9 @@ impl PasteSyncService {
     }
 
     /// Queues a newly released local paste for automatic delivery to eligible connected peers.
-    pub fn enqueue_local_sync(
-        &self,
-        paste_id: i64,
-        target_app_instance_ids: Option<HashSet<String>>,
-    ) {
+    pub fn enqueue_local_sync(&self, paste_id: i64, target_selection: TargetSelection) {
         self.sync_queue
-            .enqueue_local_sync(paste_id, target_app_instance_ids);
+            .enqueue_local_sync(paste_id, target_selection);
     }
 
     /// Queues a landed remote paste (including file/image pastes after chunk receive or pull
@@ -230,8 +255,10 @@ impl PasteSyncService {
         if !self.live_enable_relay() {
             return;
         }
+        let origin =
+            RemoteOrigin::from_peer_and_sync_manager(&source, self.sync_manager.as_deref());
         self.sync_queue
-            .send_relay_unchecked(local_paste_id, source, seen);
+            .send_relay_origin_unchecked(local_paste_id, origin, seen);
     }
 
     pub fn live_max_non_file_bytes(&self) -> i64 {
@@ -244,77 +271,27 @@ impl PasteSyncService {
 
     pub async fn receive_live<'a>(
         &self,
-        mut paste: PasteData,
+        paste: PasteData,
         seen: impl Iterator<Item = &'a str>,
     ) -> Result<(), Code> {
-        let max_non_file_bytes = self.live_max_non_file_bytes();
-        crate::sync::paste_receive::strip_unsyncable_file_companions(&mut paste);
-        crosspaste_core::paste::native_formats::sanitize_native_formats_in_paste_with_non_file_limit(
-            &mut paste,
-            max_non_file_bytes,
+        let origin = RemoteOrigin::from_peer_and_sync_manager(
+            &paste.app_instance_id,
+            self.sync_manager.as_deref(),
         );
-        let source = paste.app_instance_id.clone();
-        let icon_source = paste.source.clone();
-        let has_url_item = paste
-            .appear_items()
-            .any(|item| matches!(item, crosspaste_core::paste::PasteItem::Url(_)));
-        let seen = sanitize_relay_seen(seen, MAX_RELAY_IDS);
-        let dao = self.dao.clone();
-        let peers = self.peers.clone();
-        let enable_relay = self.live_enable_relay();
-        let sync_queue = self.sync_queue.clone();
-        let recent = self.recent.clone();
-        let locks = self.receive_locks.clone();
-        let pasteboard = self.pasteboard.clone();
-        let sync_manager = self.sync_manager.clone();
-        let icon_pull = self.icon_pull.clone();
-        let open_graph = self.open_graph.clone();
-        // A dropped HTTP or WebSocket request can leave a blocking SQLite write
-        // running. Keep the lock, receipt bookkeeping and relay handoff together.
-        tokio::spawn(async move {
-            let _guard = locks.lock(&source).await;
-            let receipt = compute_receipt(&paste);
-            if receipt
-                .as_ref()
-                .is_some_and(|receipt| lock(&recent).contains(receipt))
-            {
-                let info =
-                    tokio::task::spawn_blocking(move || peers.get_sync_runtime_info(&source))
-                        .await
-                        .map_err(|_| Code::SYNC_PASTE_ERROR)?
-                        .map_err(|_| Code::SYNC_PASTE_ERROR)?;
-                return evaluate_duplicate_receive_peer(info.as_ref());
-            }
-            let clipboard_paste = pasteboard.as_ref().map(|_| paste.clone());
-            let local_id = store_live_sanitized(dao, paste, max_non_file_bytes).await?;
-            if let Some(receipt) = receipt {
-                lock(&recent).insert(receipt);
-            }
-            if let Some(local_paste_id) = local_id {
-                if has_url_item && let Some(open_graph) = open_graph {
-                    open_graph.enqueue_open_graph(local_paste_id);
-                }
-                if let Some(icon_source) = icon_source
-                    && let Some(icon_pull) = icon_pull
-                    && let Some(manager) = sync_manager
-                    && let Some(handler) = manager.get_sync_handler(&source)
-                {
-                    icon_pull.schedule_live(&source, icon_source, handler);
-                }
-                if let Some(pasteboard) = pasteboard
-                    && let Some(mut stored) = clipboard_paste
-                {
-                    stored.id = local_paste_id;
-                    pasteboard.enqueue_remote_paste(stored);
-                }
-                if enable_relay {
-                    sync_queue.send_relay_unchecked(local_paste_id, source, seen);
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| Code::SYNC_PASTE_ERROR)?
+        self.receive_live_with_origin(paste, origin, sanitize_relay_seen(seen))
+            .await
+    }
+
+    pub async fn receive_live_with_origin(
+        &self,
+        paste: PasteData,
+        origin: RemoteOrigin,
+        seen: BTreeSet<String>,
+    ) -> Result<(), Code> {
+        self.remote_ingest()
+            .ingest_live_non_file(paste, origin, seen)
+            .await
+            .map(drop)
     }
 
     pub async fn run_sync_jobs(self: Arc<Self>, mut incoming: mpsc::UnboundedReceiver<SyncJob>) {
@@ -352,8 +329,8 @@ impl PasteSyncService {
 }
 
 impl LocalPasteSyncSink for PasteSyncService {
-    fn enqueue_local_sync(&self, paste_id: i64, target_app_instance_ids: Option<HashSet<String>>) {
-        self.enqueue_local_sync(paste_id, target_app_instance_ids);
+    fn enqueue_local_sync(&self, paste_id: i64, target_selection: TargetSelection) {
+        self.enqueue_local_sync(paste_id, target_selection);
     }
 }
 
@@ -361,13 +338,14 @@ impl WsLivePasteHandler for PasteSyncService {
     fn receive_live_paste<'a>(
         &'a self,
         peer: String,
-        mut paste: PasteData,
+        paste: PasteData,
         relay_seen: Vec<String>,
     ) -> WsReceiveFuture<'a> {
         Box::pin(async move {
-            crate::sync::paste_receive::bind_peer_identity(&mut paste, &peer);
-            self.receive_live(paste, relay_seen.iter().map(String::as_str))
-                .await
+            let origin =
+                RemoteOrigin::from_peer_and_sync_manager(&peer, self.sync_manager.as_deref());
+            let seen = sanitize_relay_seen(relay_seen.iter().map(String::as_str));
+            self.receive_live_with_origin(paste, origin, seen).await
         })
     }
 }

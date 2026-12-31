@@ -6,8 +6,8 @@ import SwiftUI
 public enum DevicesDialog: Equatable {
     case currentDevice
     case addDevice
-    case editNote(PairedDeviceViewModel)
-    case removeDevice(PairedDeviceViewModel)
+    case editNote(DeviceUiModel)
+    case removeDevice(DeviceUiModel)
 }
 
 /// Thin Swift adapter over `crosspaste_ui_core::devices` pairing token card logic.
@@ -257,7 +257,7 @@ public final class DevicesStore: ObservableObject {
         }
     }
 
-    public func pairedDevice(for appInstanceId: String) -> PairedDeviceViewModel? {
+    public func pairedDevice(for appInstanceId: String) -> DeviceUiModel? {
         if let online = snapshot.onlineDevices.first(where: { $0.appInstanceId == appInstanceId }) {
             return online
         }
