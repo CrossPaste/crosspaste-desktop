@@ -273,6 +273,29 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         panel != nil || hostingView != nil
     }
 
+    internal var activePanelForPerf: CrossPastePanel? {
+        panel
+    }
+
+    internal var suppressAutoHideForPerf: Bool = false
+
+    internal func findVirtualizedCardScrollView() -> VirtualizedCardScrollView? {
+        guard let root = panel?.contentView else { return nil }
+        return Self.findDescendant(ofType: VirtualizedCardScrollView.self, in: root)
+    }
+
+    private static func findDescendant<T: NSView>(ofType type: T.Type, in view: NSView) -> T? {
+        if let matched = view as? T {
+            return matched
+        }
+        for subview in view.subviews {
+            if let found = findDescendant(ofType: type, in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
     public var typeFilterMenuAppearanceName: NSAppearance.Name? {
         typeFilterMenuPresenter.presentedPanelAppearanceName
     }
@@ -694,7 +717,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidResignKey(_ notification: Notification) {
-        guard let panel else { return }
+        guard let panel, !suppressAutoHideForPerf else { return }
         // Don't dismiss the panel when its own sheet (detail preview) or modal bubble editor is active.
         if panel.attachedSheet != nil || bubbleController.isVisible {
             return
@@ -1270,7 +1293,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         removeOutsideClickMonitor()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let panel = self.panel, panel.isVisible, panel.attachedSheet == nil else { return }
+                guard let self, !self.suppressAutoHideForPerf, let panel = self.panel, panel.isVisible, panel.attachedSheet == nil else { return }
                 let clickLocation = NSEvent.mouseLocation
                 let insidePanel = panel.frame.contains(clickLocation)
                 let insideBubble = self.bubbleController.isVisible && self.bubbleController.panelFrame.contains(clickLocation)
