@@ -68,7 +68,7 @@ Dispatch `.github/workflows/publish-release.yml`:
 
 ### 4. Publish GitHub Release (Beta Pre-release or Production)
 
-After `stage-release.yml` finishes with `upload_to_oss: true`, dispatch `.github/workflows/github-release.yml` to mirror the exact verified OSS `release/` binaries and `checksum.txt` onto GitHub Releases without rebuilding:
+After `stage-release.yml` finishes with `upload_to_oss: true`, dispatch `.github/workflows/github-release.yml` to mirror the verified user-installable OSS `release/` binaries and a matching `checksum.txt` onto GitHub Releases without rebuilding (unsigned Microsoft Store `*-store*.msix` / `*-store.msixbundle` submission packages remain on OSS for `windows-msstore-publish.yml` and are excluded from public GitHub Releases):
 
 - **Beta / Pre-release (`channel: native-preview`, default)**:
   - Pass `full_version` (e.g. `3.0.0.1`), `channel: native-preview`, optional `tag` (e.g. `v3.0.0-beta.1`; defaults to `<full_version>-preview`, and refuses bare `<full_version>` so preview builds never squat a production tag), and keep `draft: true` to review before publishing (or set `draft: false` to publish immediately as a Pre-release with `--latest=false`).
@@ -140,13 +140,16 @@ python3 tools/release/assemble_release.py verify-release-downloads \
   --release-dir /tmp/crosspaste-staged/release \
   --manifest /tmp/crosspaste-staged/site-staging/meta/manifest.json \
   --full-version 3.0.0.1 \
-  --channel native-preview
+  --channel native-preview \
+  --exclude-store-packages \
+  --github-assets-dir /tmp/crosspaste-github-assets
 
 python3 tools/release/assemble_release.py render-release-notes \
   --changelog CHANGELOG.md \
   --version 3.0.0 --full-version 3.0.0.1 \
   --channel native-preview --prerelease \
-  --manifest /tmp/crosspaste-staged/site-staging/meta/manifest.json
+  --manifest /tmp/crosspaste-staged/site-staging/meta/manifest.json \
+  --exclude-store-packages
 ```
 
 ## Release Secrets & Production Cutover Checklist

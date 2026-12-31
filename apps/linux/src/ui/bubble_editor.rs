@@ -69,6 +69,7 @@ pub struct BubbleEditorAnchor {
 }
 
 struct EditorHandles {
+    text_view: EditorTextView,
     save: Rc<dyn Fn()>,
     cleanup: Box<dyn FnOnce()>,
 }
@@ -78,6 +79,7 @@ pub struct BubbleEditorWindow {
     pub dialog_id: u64,
     pub paste_id: i64,
     pub window: gtk4::Window,
+    text_view: glib::WeakRef<EditorTextView>,
     display_server: DisplayServer,
     scale_factor: i32,
     layer_usable_height: Option<i32>,
@@ -203,6 +205,7 @@ impl BubbleEditorWindow {
 
         let paste_id = session.paste_id;
         let EditorHandles {
+            text_view,
             save: save_trigger,
             cleanup: editor_cleanup,
         } = match session.kind {
@@ -229,6 +232,9 @@ impl BubbleEditorWindow {
 
         overlay.add_overlay(&content_host);
         window.set_child(Some(&overlay));
+        // Set the window focus widget only after `content_host` and `overlay` are attached to
+        // `window` (`grab_focus()` before attachment is a GTK4 no-op because `root()` is `None`).
+        GtkWindowExt::set_focus(&window, Some(&text_view));
 
         // Window-level keyboard shortcuts: Esc closes, Ctrl+S saves.
         {
@@ -256,6 +262,7 @@ impl BubbleEditorWindow {
             dialog_id,
             paste_id,
             window: window.clone(),
+            text_view: text_view.downgrade(),
             display_server,
             scale_factor: scale_factor.max(1),
             layer_usable_height,
@@ -293,6 +300,11 @@ impl BubbleEditorWindow {
                     ignore.set(false);
                     if let Some(src) = h.focus_grace_source.borrow_mut().take() {
                         src.remove();
+                    }
+                    if let Some(tv) = h.text_view.upgrade()
+                        && !tv.has_focus()
+                    {
+                        tv.grab_focus();
                     }
                     return;
                 }
@@ -333,11 +345,12 @@ impl BubbleEditorWindow {
             *handle.focus_grace_source.borrow_mut() = Some(src);
         }
 
-        // Apply X11 floating position on map and after 30 ms for reparenting WMs.
+        // Ensure editor caret/IME focus and X11 floating position are applied once mapped.
         {
             let h_weak = Rc::downgrade(&handle);
             window.connect_map(move |_| {
                 if let Some(h) = h_weak.upgrade() {
+                    h.focus_editor();
                     h.apply_x11_bounds(initial_bounds);
                 }
             });
@@ -359,8 +372,16 @@ impl BubbleEditorWindow {
         }
 
         window.present();
+        handle.focus_editor();
         handle.apply_x11_bounds(initial_bounds);
         handle
+    }
+
+    /// Moves keyboard & IME focus into the embedded [`EditorTextView`].
+    fn focus_editor(&self) {
+        if let Some(tv) = self.text_view.upgrade() {
+            tv.grab_focus();
+        }
     }
 
     /// Updates theme palette when the user switches Light/Dark mode while the bubble is open.
@@ -441,6 +462,7 @@ impl BubbleEditorWindow {
             display.beep();
         }
         self.window.present();
+        self.focus_editor();
         if self.display_server == DisplayServer::X11 {
             x11_window::raise_x11_window(BUBBLE_WINDOW_TITLE, std::process::id(), true);
         }
@@ -902,8 +924,8 @@ fn build_text_editor_content(
         })
     };
 
-    text_view.grab_focus();
     EditorHandles {
+        text_view,
         save: do_save,
         cleanup,
     }
@@ -1392,8 +1414,8 @@ fn build_html_editor_content(
         })
     };
 
-    text_view.grab_focus();
     EditorHandles {
+        text_view,
         save: do_save,
         cleanup,
     }
@@ -1810,5 +1832,108 @@ impl EditorTextView {
         for id in self.imp().view_sync_ids.borrow_mut().drain(..) {
             self.disconnect(id);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use crosspaste_ui_core::{RichTextParagraph, RichTextRun, theme_palette};
+
+    use super::*;
+
+    fn test_callbacks() -> BubbleEditorCallbacks {
+        BubbleEditorCallbacks {
+            on_save_text: Rc::new(|_, _, _, _| {}),
+            on_save_rich_text: Rc::new(|_, _, _, _| {}),
+            on_closed: Rc::new(|_| {}),
+            on_focus_lost_to_external: Rc::new(|_| {}),
+            translate: Rc::new(|key| key.to_owned()),
+        }
+    }
+
+    /// Invoked from the single GTK4 Xvfb test thread in `ui::search::tests::xvfb_gtk4_menus_css_and_submenus`.
+    pub(crate) fn assert_xvfb_bubble_editor_initial_focus() {
+        let app = gtk4::Application::builder()
+            .application_id("com.crosspaste.linux.test.bubble.focus")
+            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk4::gio::Cancellable::NONE)
+            .expect("register test gtk4::Application");
+        let parent = gtk4::ApplicationWindow::builder().application(&app).build();
+        let anchor = BubbleEditorAnchor {
+            search_bounds: WindowBounds {
+                x: 0,
+                y: 748,
+                width: 1920,
+                height: 332,
+            },
+            scale_factor: 1,
+            item_center_x: Some(960),
+            usable_top: Some(0),
+        };
+
+        let text_session = PasteEditSession {
+            paste_id: 1,
+            kind: PasteKind::Text,
+            original_content_hash: "hash-text".into(),
+            text: Some("hello world".into()),
+            rich_document: None,
+            html_background_argb: None,
+        };
+        let text_bubble = BubbleEditorWindow::open(
+            &parent,
+            1,
+            text_session,
+            theme_palette(false),
+            DisplayServer::X11,
+            anchor,
+            test_callbacks(),
+        );
+        let text_tv = text_bubble
+            .text_view
+            .upgrade()
+            .expect("plain-text EditorTextView should stay alive");
+        assert_eq!(
+            GtkWindowExt::focus(&text_bubble.window).as_ref(),
+            Some(text_tv.upcast_ref::<gtk4::Widget>()),
+            "plain-text BubbleEditorWindow should focus EditorTextView on open"
+        );
+        text_bubble.close();
+
+        let html_session = PasteEditSession {
+            paste_id: 2,
+            kind: PasteKind::Html,
+            original_content_hash: "hash-html".into(),
+            text: Some("hello rich".into()),
+            rich_document: Some(RichTextDocument {
+                paragraphs: vec![RichTextParagraph {
+                    runs: vec![RichTextRun {
+                        text: "hello rich".into(),
+                        style: RichTextStyle::default(),
+                    }],
+                }],
+            }),
+            html_background_argb: None,
+        };
+        let html_bubble = BubbleEditorWindow::open(
+            &parent,
+            2,
+            html_session,
+            theme_palette(true),
+            DisplayServer::X11,
+            anchor,
+            test_callbacks(),
+        );
+        let html_tv = html_bubble
+            .text_view
+            .upgrade()
+            .expect("HTML EditorTextView should stay alive");
+        assert_eq!(
+            GtkWindowExt::focus(&html_bubble.window).as_ref(),
+            Some(html_tv.upcast_ref::<gtk4::Widget>()),
+            "HTML BubbleEditorWindow should focus EditorTextView on open"
+        );
+        html_bubble.close();
+        parent.close();
     }
 }
