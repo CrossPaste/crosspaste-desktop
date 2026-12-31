@@ -556,6 +556,10 @@ def evaluate_runtime_regression(
         base_s = base_scenarios.get(scenario_key)
         if not base_s:
             continue
+        if base_s.get("valid") is False:
+            base_errs = base_s.get("validation_errors") or ["invalid baseline scenario"]
+            failures.append(f"baseline scenario '{scenario_key}' is invalid: {'; '.join(base_errs)}")
+            continue
         cur_s = cur_scenarios.get(scenario_key)
         if not cur_s:
             failures.append(f"scenario '{scenario_key}' missing from current report")
@@ -588,7 +592,7 @@ def evaluate_runtime_regression(
             min_fps_ratio,
         )
 
-    if base_scenarios and not checks and not failures:
+    if not checks and not failures:
         failures.append("no comparable metrics found between baseline and current report")
 
     return {

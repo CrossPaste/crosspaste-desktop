@@ -442,6 +442,15 @@ class SeedHistoryAndRuntimeBenchTests(unittest.TestCase):
         self.assertFalse(reg["passed"])
         self.assertTrue(any("missing in current report" in f for f in reg["failures"]))
 
+        # Invalid baseline (valid=False) and empty baseline must both be rejected.
+        invalid_base_reg = rb.evaluate_runtime_regression(base, incomplete_current)
+        self.assertFalse(invalid_base_reg["passed"])
+        self.assertTrue(any("baseline scenario 'large' is invalid" in f for f in invalid_base_reg["failures"]))
+
+        empty_base_reg = rb.evaluate_runtime_regression(base, {"scenarios": {}})
+        self.assertFalse(empty_base_reg["passed"])
+        self.assertTrue(any("no comparable metrics" in f for f in empty_base_reg["failures"]))
+
     def test_linux_proc_parsers_and_perf_event_parser(self) -> None:
         rollup = """55c8-7ffd ---p 00000000 00:00 0 [rollup]
 Rss:               84200 kB

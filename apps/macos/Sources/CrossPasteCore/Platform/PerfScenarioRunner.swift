@@ -156,7 +156,11 @@ final class PerfScenarioRunner: NSObject {
     private weak var scrollView: VirtualizedCardScrollView?
 
     private var displayLink: CADisplayLink?
+    private var scrollWaitToken: UInt64 = 0
+    private var scrollWatchdogTask: Task<Void, Never>?
     private var oneShotDisplayLink: CADisplayLink?
+    private var oneShotWaitToken: UInt64 = 0
+    private var oneShotWatchdogTask: Task<Void, Never>?
     private var oneShotCompletion: (() -> Void)?
     private var scrollStartNs: UInt64 = 0
     private var lastFrameNs: UInt64 = 0
@@ -304,6 +308,12 @@ final class PerfScenarioRunner: NSObject {
             return
         }
         targetView.layoutSubtreeIfNeeded()
+        oneShotWatchdogTask?.cancel()
+        oneShotWatchdogTask = nil
+        oneShotDisplayLink?.invalidate()
+        oneShotDisplayLink = nil
+        oneShotWaitToken &+= 1
+        let token = oneShotWaitToken
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             self.oneShotCompletion = {
                 continuation.resume()
@@ -311,24 +321,32 @@ final class PerfScenarioRunner: NSObject {
             let link = targetView.displayLink(target: self, selector: #selector(handleOneShotDisplayTick(_:)))
             link.add(to: .main, forMode: .common)
             self.oneShotDisplayLink = link
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                self?.finishOneShotDisplayWait()
+            self.oneShotWatchdogTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self?.finishOneShotDisplayWait(token: token)
             }
         }
     }
 
     @objc
     private func handleOneShotDisplayTick(_ sender: CADisplayLink) {
-        finishOneShotDisplayWait()
+        guard sender === oneShotDisplayLink else { return }
+        finishOneShotDisplayWait(token: oneShotWaitToken)
     }
 
-    private func finishOneShotDisplayWait() {
+    private func finishOneShotDisplayWait(token: UInt64) {
+        guard token == oneShotWaitToken, let completion = oneShotCompletion else { return }
+        oneShotCompletion = nil
+        oneShotWatchdogTask?.cancel()
+        oneShotWatchdogTask = nil
         oneShotDisplayLink?.invalidate()
         oneShotDisplayLink = nil
-        let completion = oneShotCompletion
-        oneShotCompletion = nil
-        completion?()
+        completion()
     }
 
     private func runScrollBenchmark(
@@ -346,6 +364,10 @@ final class PerfScenarioRunner: NSObject {
         self.lastFrameNs = nowNs
         self.lastGrowthNs = nowNs
 
+        scrollWatchdogTask?.cancel()
+        scrollWatchdogTask = nil
+        scrollWaitToken &+= 1
+        let scrollToken = scrollWaitToken
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             self.scrollCompletion = {
                 continuation.resume()
@@ -354,9 +376,14 @@ final class PerfScenarioRunner: NSObject {
             link.add(to: .main, forMode: .common)
             self.displayLink = link
             let watchdogMs = UInt64(self.config.maxScrollMs + 2_000)
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: watchdogMs * 1_000_000)
-                self?.finishScrollBenchmark()
+            self.scrollWatchdogTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: watchdogMs * 1_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self?.finishScrollBenchmark(token: scrollToken)
             }
         }
 
@@ -393,6 +420,7 @@ final class PerfScenarioRunner: NSObject {
 
     @objc
     private func handleScrollTick(_ sender: CADisplayLink) {
+        guard sender === displayLink else { return }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let dtMs = Double(nowNs &- lastFrameNs) / 1_000_000.0
         lastFrameNs = nowNs
@@ -450,13 +478,18 @@ final class PerfScenarioRunner: NSObject {
         }
     }
 
-    private func finishScrollBenchmark() {
+    private func finishScrollBenchmark(token: UInt64? = nil) {
+        if let token, token != scrollWaitToken {
+            return
+        }
+        guard let completion = scrollCompletion else { return }
+        scrollCompletion = nil
+        scrollWatchdogTask?.cancel()
+        scrollWatchdogTask = nil
         displayLink?.invalidate()
         displayLink = nil
         scrollView = nil
-        let completion = scrollCompletion
-        scrollCompletion = nil
-        completion?()
+        completion()
     }
 
     private func elapsedMillis(since startNs: UInt64) -> Double {
