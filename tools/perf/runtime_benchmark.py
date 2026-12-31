@@ -42,7 +42,11 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from seed_history import DEFAULT_APP_INSTANCE_ID, seed_user_data_dir  # noqa: E402
+from seed_history import (  # noqa: E402
+    DEFAULT_APP_INSTANCE_ID,
+    assert_safe_benchmark_dir,
+    seed_user_data_dir,
+)
 
 PERF_JSON_PREFIX = "CROSSPASTE_PERF_JSON:"
 MIB = 1024 * 1024
@@ -118,10 +122,45 @@ elif sys.platform == "win32":
             ("PrivateUsage", ctypes.c_size_t),
         ]
 
+    class _ProcessMemoryCountersEx2(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_uint32),
+            ("PageFaultCount", ctypes.c_uint32),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+            ("PrivateWorkingSetSize", ctypes.c_size_t),
+            ("SharedCommitUsage", ctypes.c_uint64),
+        ]
+
     _KERNEL32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
     _PSAPI = ctypes.windll.psapi  # type: ignore[attr-defined]
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     _PROCESS_VM_READ = 0x0010
+
+
+def build_windows_memory_sample(
+    *,
+    working_set_bytes: int,
+    peak_working_set_bytes: int,
+    private_commit_bytes: int,
+    private_working_set_bytes: int | None,
+) -> dict[str, int | None]:
+    """Map Win32 memory counters without conflating commit charge (`PrivateUsage`) with private RSS."""
+    return {
+        "rss_bytes": int(working_set_bytes),
+        "private_footprint_bytes": (
+            int(private_working_set_bytes) if private_working_set_bytes is not None else None
+        ),
+        "private_commit_bytes": int(private_commit_bytes),
+        "peak_rss_bytes": int(peak_working_set_bytes),
+    }
 
 
 def parse_linux_smaps_rollup(text: str) -> dict[str, int] | None:
@@ -214,16 +253,25 @@ def sample_process_memory(pid: int) -> dict[str, int] | None:
         if not handle:
             return None
         try:
-            counters = _ProcessMemoryCountersEx()
-            counters.cb = ctypes.sizeof(counters)
-            ok = _PSAPI.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
-            if not ok:
-                return None
-            return {
-                "rss_bytes": int(counters.WorkingSetSize),
-                "private_footprint_bytes": int(counters.PrivateUsage),
-                "peak_rss_bytes": int(counters.PeakWorkingSetSize),
-            }
+            counters_ex2 = _ProcessMemoryCountersEx2()
+            counters_ex2.cb = ctypes.sizeof(counters_ex2)
+            if _PSAPI.GetProcessMemoryInfo(handle, ctypes.byref(counters_ex2), counters_ex2.cb):
+                return build_windows_memory_sample(
+                    working_set_bytes=counters_ex2.WorkingSetSize,
+                    peak_working_set_bytes=counters_ex2.PeakWorkingSetSize,
+                    private_commit_bytes=counters_ex2.PrivateUsage,
+                    private_working_set_bytes=counters_ex2.PrivateWorkingSetSize,
+                )
+            counters_ex = _ProcessMemoryCountersEx()
+            counters_ex.cb = ctypes.sizeof(counters_ex)
+            if _PSAPI.GetProcessMemoryInfo(handle, ctypes.byref(counters_ex), counters_ex.cb):
+                return build_windows_memory_sample(
+                    working_set_bytes=counters_ex.WorkingSetSize,
+                    peak_working_set_bytes=counters_ex.PeakWorkingSetSize,
+                    private_commit_bytes=counters_ex.PrivateUsage,
+                    private_working_set_bytes=None,
+                )
+            return None
         finally:
             _KERNEL32.CloseHandle(handle)
 
@@ -330,6 +378,11 @@ def summarize_memory_phase(samples: list[dict[str, Any]]) -> dict[str, Any]:
         for s in samples
         if s.get("private_footprint_bytes") is not None
     ]
+    commit_vals = [
+        s["private_commit_bytes"] / MIB
+        for s in samples
+        if s.get("private_commit_bytes") is not None
+    ]
     pss_vals = [s["pss_bytes"] / MIB for s in samples if s.get("pss_bytes") is not None]
     # Use tail samples (last 5 samples or all if shorter) for steady-state median.
     tail_rss = rss_vals[-5:] if len(rss_vals) >= 5 else rss_vals
@@ -343,6 +396,10 @@ def summarize_memory_phase(samples: list[dict[str, Any]]) -> dict[str, Any]:
         "private_mib_end": round(priv_vals[-1], 2) if priv_vals else None,
         "private_mib_peak": round(max(priv_vals), 2) if priv_vals else None,
     }
+    if commit_vals:
+        tail_commit = commit_vals[-5:] if len(commit_vals) >= 5 else commit_vals
+        summary["private_commit_mib_median"] = round(statistics.median(tail_commit), 2)
+        summary["private_commit_mib_peak"] = round(max(commit_vals), 2)
     if pss_vals:
         tail_pss = pss_vals[-5:] if len(pss_vals) >= 5 else pss_vals
         summary["pss_mib_median"] = round(statistics.median(tail_pss), 2)
@@ -364,6 +421,58 @@ def aggregate_numeric_samples(values: list[float]) -> dict[str, float] | None:
     }
 
 
+def validate_session_completeness(
+    session: dict[str, Any],
+    *,
+    enable_perf_scenario: bool,
+    skip_open: bool,
+    scroll_cards: int,
+    query: str,
+    idle_ms: int,
+    premature_exit_code: int | None = None,
+) -> list[str]:
+    """Validate that all requested benchmark phases completed cleanly with real measurements."""
+    errors: list[str] = []
+    if premature_exit_code is not None:
+        errors.append(f"application exited prematurely with code {premature_exit_code}")
+
+    scenario_errors = session.get("scenario_errors") or []
+    for err in scenario_errors:
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        errors.append(f"in-app scenario_error: {msg}")
+
+    startup = session.get("startup") or {}
+    if startup.get("service_ready_ms") is None:
+        errors.append("missing cold startup service_ready_ms")
+
+    if enable_perf_scenario:
+        if startup.get("tray_host_ready_ms") is None:
+            errors.append("missing host_ready perf event")
+        if not session.get("scenario_completed"):
+            errors.append("perf scenario timed out before emitting scenario_complete")
+        if not skip_open:
+            if session.get("search_open") is None:
+                errors.append("missing search_opened event")
+            if scroll_cards > 0:
+                scroll = session.get("scroll")
+                if scroll is None:
+                    errors.append("missing scroll_complete event for requested scroll_cards > 0")
+                else:
+                    if (scroll.get("frames") or 0) <= 0:
+                        errors.append("scroll_complete recorded 0 frames")
+                    if (scroll.get("cards_traversed") or 0) <= 0 or (scroll.get("distance_px") or 0) <= 0:
+                        errors.append("scroll_complete recorded no horizontal scroll progress")
+            if query and session.get("search_filter") is None:
+                errors.append(f"missing search_filter_complete event for query '{query}'")
+            if session.get("search_close") is None:
+                errors.append("missing search_closed event")
+    else:
+        if idle_ms > 0 and not ((session.get("memory_phases") or {}).get("idle") or {}).get("sample_count"):
+            errors.append("no idle memory samples collected in external-only mode")
+
+    return errors
+
+
 def evaluate_runtime_regression(
     current: dict[str, Any],
     baseline: dict[str, Any],
@@ -372,12 +481,26 @@ def evaluate_runtime_regression(
     max_memory_pct: float = 15.0,
     min_fps_ratio: float = 0.85,
 ) -> dict[str, Any]:
-    """Compare two runtime_benchmark JSON reports and report regressions."""
+    """Compare two runtime_benchmark JSON reports and fail on regressions or missing metrics."""
     failures: list[str] = []
     checks: list[dict[str, Any]] = []
 
     def _compare_upper(label: str, cur_v: float | None, base_v: float | None, max_pct: float) -> None:
-        if cur_v is None or base_v is None or base_v <= 0:
+        if base_v is None or base_v <= 0:
+            return
+        if cur_v is None:
+            msg = f"{label}: missing in current report (baseline {base_v:.2f})"
+            checks.append(
+                {
+                    "metric": label,
+                    "baseline": round(base_v, 2),
+                    "current": None,
+                    "delta_pct": None,
+                    "limit": f"+{max_pct:.1f}%",
+                    "status": "FAIL",
+                }
+            )
+            failures.append(msg)
             return
         delta_pct = ((cur_v - base_v) / base_v) * 100.0
         status = "FAIL" if delta_pct > max_pct else "PASS"
@@ -394,7 +517,21 @@ def evaluate_runtime_regression(
             failures.append(f"{label}: {base_v:.2f} -> {cur_v:.2f} ({delta_pct:+.1f}% > +{max_pct:.1f}%)")
 
     def _compare_lower(label: str, cur_v: float | None, base_v: float | None, min_ratio: float) -> None:
-        if cur_v is None or base_v is None or base_v <= 0:
+        if base_v is None or base_v <= 0:
+            return
+        if cur_v is None:
+            msg = f"{label}: missing in current report (baseline {base_v:.2f})"
+            checks.append(
+                {
+                    "metric": label,
+                    "baseline": round(base_v, 2),
+                    "current": None,
+                    "delta_pct": None,
+                    "limit": f">={min_ratio * 100:.0f}%",
+                    "status": "FAIL",
+                }
+            )
+            failures.append(msg)
             return
         ratio = cur_v / base_v
         delta_pct = (ratio - 1.0) * 100.0
@@ -413,11 +550,19 @@ def evaluate_runtime_regression(
                 f"{label}: {base_v:.2f} -> {cur_v:.2f} ({delta_pct:+.1f}%, below {min_ratio * 100:.0f}% floor)"
             )
 
+    base_scenarios = baseline.get("scenarios") or {}
+    cur_scenarios = current.get("scenarios") or {}
     for scenario_key in ("empty", "large"):
-        cur_s = (current.get("scenarios") or {}).get(scenario_key)
-        base_s = (baseline.get("scenarios") or {}).get(scenario_key)
-        if not cur_s or not base_s:
+        base_s = base_scenarios.get(scenario_key)
+        if not base_s:
             continue
+        cur_s = cur_scenarios.get(scenario_key)
+        if not cur_s:
+            failures.append(f"scenario '{scenario_key}' missing from current report")
+            continue
+        if cur_s.get("valid") is False:
+            val_errs = cur_s.get("validation_errors") or ["incomplete scenario"]
+            failures.append(f"scenario '{scenario_key}' invalid: {'; '.join(val_errs)}")
         _compare_upper(
             f"{scenario_key}.cold_startup.service_ready_ms",
             (cur_s.get("cold_startup") or {}).get("service_ready_ms", {}).get("median"),
@@ -442,6 +587,9 @@ def evaluate_runtime_regression(
             (base_s.get("scroll") or {}).get("avg_fps"),
             min_fps_ratio,
         )
+
+    if base_scenarios and not checks and not failures:
+        failures.append("no comparable metrics found between baseline and current report")
 
     return {
         "passed": len(failures) == 0,
@@ -667,11 +815,13 @@ def run_single_session(
 
     events: dict[str, dict[str, Any]] = {}
     event_order: list[dict[str, Any]] = []
+    scenario_errors: list[dict[str, Any]] = []
     phase_lock = threading.Lock()
     current_phase = ["startup"]
     stderr_tail: list[str] = []
     scenario_done = threading.Event()
     host_ready_wall_ms: list[float | None] = [None]
+    premature_exit_code: int | None = None
 
     t0 = time.perf_counter()
     popen_kwargs: dict[str, Any] = {
@@ -710,6 +860,8 @@ def run_single_session(
                         current_phase[0] = "search_filter" if query else "post_close"
                     elif ev_name == "search_closed":
                         current_phase[0] = "post_close"
+                    elif ev_name == "scenario_error":
+                        scenario_errors.append(parsed)
                     elif ev_name == "scenario_complete":
                         scenario_done.set()
             else:
@@ -798,7 +950,12 @@ def run_single_session(
             total_budget_s = (idle_ms + max_scroll_ms + settle_ms) / 1000.0 + 25.0
             scenario_deadline = time.perf_counter() + total_budget_s
             while not scenario_done.is_set() and time.perf_counter() < scenario_deadline:
-                if proc.poll() is not None:
+                polled = proc.poll()
+                if polled is not None:
+                    # Wait briefly for stderr reader to flush final lines before deciding premature exit.
+                    reader_thread.join(timeout=1.0)
+                    if not scenario_done.is_set():
+                        premature_exit_code = polled
                     break
                 mem = sample_process_memory(target_pid)
                 if mem:
@@ -812,7 +969,9 @@ def run_single_session(
             # External-only fallback mode (works on legacy binaries without CROSSPASTE_PERF_SCENARIO)
             idle_end = time.perf_counter() + (idle_ms / 1000.0)
             while time.perf_counter() < idle_end:
-                if proc.poll() is not None:
+                polled = proc.poll()
+                if polled is not None:
+                    premature_exit_code = polled
                     break
                 mem = sample_process_memory(target_pid)
                 if mem:
@@ -828,14 +987,14 @@ def run_single_session(
             _terminate_process(proc, target_pid=target_pid, timeout=3.0)
 
     tray_ready_ms = host_ready_wall_ms[0] if host_ready_wall_ms[0] is not None else log_host_ready_ms
-    peak_rss_mib = (
-        round(max(s["rss_bytes"] for s in all_samples) / MIB, 2) if all_samples else None
-    )
-    peak_priv_mib = (
-        round(max(s["private_footprint_bytes"] for s in all_samples) / MIB, 2)
-        if all_samples
-        else None
-    )
+    rss_samples = [s["rss_bytes"] for s in all_samples if s.get("rss_bytes") is not None]
+    priv_samples = [
+        s["private_footprint_bytes"]
+        for s in all_samples
+        if s.get("private_footprint_bytes") is not None
+    ]
+    peak_rss_mib = round(max(rss_samples) / MIB, 2) if rss_samples else None
+    peak_priv_mib = round(max(priv_samples) / MIB, 2) if priv_samples else None
     lifetime_max_vals = [
         s["lifetime_max_footprint_bytes"]
         for s in all_samples
@@ -843,7 +1002,7 @@ def run_single_session(
     ]
     lifetime_max_mib = round(max(lifetime_max_vals) / MIB, 2) if lifetime_max_vals else None
 
-    return {
+    result: dict[str, Any] = {
         "pid": target_pid,
         "exit_code": exit_code,
         "startup": {
@@ -858,7 +1017,8 @@ def run_single_session(
         "scroll": events.get("scroll_complete"),
         "search_filter": events.get("search_filter_complete"),
         "search_close": events.get("search_closed"),
-        "scenario_completed": scenario_done.is_set(),
+        "scenario_errors": scenario_errors,
+        "scenario_completed": scenario_done.is_set() and not scenario_errors and premature_exit_code is None,
         "memory_phases": {
             phase: summarize_memory_phase(samples)
             for phase, samples in samples_by_phase.items()
@@ -872,6 +1032,18 @@ def run_single_session(
         },
         "events": event_order,
     }
+    validation_errors = validate_session_completeness(
+        result,
+        enable_perf_scenario=enable_perf_scenario,
+        skip_open=skip_open,
+        scroll_cards=scroll_cards,
+        query=query,
+        idle_ms=idle_ms,
+        premature_exit_code=premature_exit_code,
+    )
+    result["valid"] = len(validation_errors) == 0
+    result["validation_errors"] = validation_errors
+    return result
 
 
 def run_benchmark_scenario(
@@ -893,9 +1065,11 @@ def run_benchmark_scenario(
     use_dbus_run_session: bool,
     enable_perf_scenario: bool,
     app_instance_id: str,
+    enable_pasteboard_listening: bool = False,
 ) -> dict[str, Any]:
     scenario_dir = work_dir / f"data-{name}"
     if scenario_dir.exists():
+        assert_safe_benchmark_dir(scenario_dir)
         shutil.rmtree(scenario_dir)
 
     seed_info = seed_user_data_dir(
@@ -903,10 +1077,12 @@ def run_benchmark_scenario(
         count=item_count,
         image_ratio=image_ratio,
         app_instance_id=app_instance_id,
+        enable_pasteboard_listening=enable_pasteboard_listening,
     )
 
     # 1) Cold startup iterations (quick launch -> ready -> clean shutdown)
     startup_trials: list[dict[str, Any]] = []
+    startup_validation_errors: list[str] = []
     for run_idx in range(max(1, startup_runs)):
         trial = run_single_session(
             app_binary,
@@ -924,6 +1100,8 @@ def run_benchmark_scenario(
             enable_perf_scenario=enable_perf_scenario,
         )
         startup_trials.append(trial["startup"])
+        for err in trial.get("validation_errors") or []:
+            startup_validation_errors.append(f"startup trial #{run_idx + 1}: {err}")
         print(
             f"  [{name}] cold startup #{run_idx + 1}/{startup_runs}: "
             f"service_ready={trial['startup']['service_ready_ms']}ms  "
@@ -966,6 +1144,7 @@ def run_benchmark_scenario(
         enable_perf_scenario=enable_perf_scenario,
     )
 
+    combined_errors = [*startup_validation_errors, *session["validation_errors"]]
     return {
         "seed": seed_info,
         "cold_startup": cold_startup_summary,
@@ -975,7 +1154,10 @@ def run_benchmark_scenario(
         "search_close": session["search_close"],
         "memory_phases": session["memory_phases"],
         "memory_overall": session["memory_overall"],
+        "scenario_errors": session["scenario_errors"],
         "scenario_completed": session["scenario_completed"],
+        "valid": len(combined_errors) == 0,
+        "validation_errors": combined_errors,
     }
 
 
@@ -1184,6 +1366,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Do not set CROSSPASTE_PERF_SCENARIO (for measuring legacy binaries externally).",
     )
     parser.add_argument(
+        "--enable-pasteboard-listening",
+        action="store_true",
+        help="Enable live OS clipboard monitoring during synthetic runs (disabled by default).",
+    )
+    parser.add_argument(
         "--app-instance-id",
         type=str,
         default=DEFAULT_APP_INSTANCE_ID,
@@ -1264,6 +1451,7 @@ def main(argv: list[str] | None = None) -> int:
                 use_dbus_run_session=args.dbus_run_session,
                 enable_perf_scenario=not args.external_only,
                 app_instance_id=args.app_instance_id,
+                enable_pasteboard_listening=args.enable_pasteboard_listening,
             )
 
         if args.scenario in ("all", "large"):
@@ -1285,6 +1473,7 @@ def main(argv: list[str] | None = None) -> int:
                 use_dbus_run_session=args.dbus_run_session,
                 enable_perf_scenario=not args.external_only,
                 app_instance_id=args.app_instance_id,
+                enable_pasteboard_listening=args.enable_pasteboard_listening,
             )
 
         report: dict[str, Any] = {
@@ -1332,12 +1521,26 @@ def main(argv: list[str] | None = None) -> int:
             args.markdown_out.write_text(md, encoding="utf-8")
 
         print(md)
+        invalid_scenarios = [
+            (name, sc.get("validation_errors") or ["incomplete scenario"])
+            for name, sc in scenarios.items()
+            if not sc.get("valid", True)
+        ]
+        if invalid_scenarios:
+            print("Runtime benchmark failed scenario validation:", file=sys.stderr)
+            for name, errs in invalid_scenarios:
+                for msg in errs:
+                    print(f"  - [{name}] {msg}", file=sys.stderr)
+            return 1
         if reg_failed:
             print("Runtime performance regression detected:", file=sys.stderr)
             for msg in report["regression_check"]["failures"]:
                 print(f"  - {msg}", file=sys.stderr)
             return 2
         return 0
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     finally:
         if shared_xvfb is not None:
             shared_xvfb.stop()

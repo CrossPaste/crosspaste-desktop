@@ -23,6 +23,8 @@ from typing import Any
 
 DEFAULT_APP_INSTANCE_ID = "perf-bench-00000000-0000-0000-0000-000000000001"
 SCHEMA_VERSION = 9
+BENCHMARK_SENTINEL_FILE = ".crosspaste-perf-seed.json"
+BENCHMARK_SENTINEL_TOOL = "crosspaste-perf-seed"
 
 # Verbatim schema matching `crates/crosspaste-storage/src/schema.rs` (v8 prefix + v9 mTLS table).
 SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -231,6 +233,7 @@ def build_benchmark_config(
     enable_search_animation: bool = False,
     enable_discovery: bool = False,
     enable_debug_mode: bool = False,
+    enable_pasteboard_listening: bool = False,
 ) -> dict[str, Any]:
     return {
         "schemaVersion": 2,
@@ -249,7 +252,7 @@ def build_benchmark_config(
             "font": "",
         },
         "pasteboard": {
-            "listening": True,
+            "listening": enable_pasteboard_listening,
             "primaryTypeOnly": True,
             "skipPreLaunchContent": True,
         },
@@ -264,15 +267,57 @@ def build_benchmark_config(
         "storage": {
             "useDefaultPath": True,
             "customPath": "",
-            "maxDataSizeMib": 1024,
-            "maxHistoryCount": 0,
+            "expirationCleanup": {
+                "enabled": False,
+            },
+            "thresholdCleanup": {
+                "enabled": False,
+            },
         },
-        "window": {
+        "desktop": {
             "searchWindowHeight": 332,
             "enableSearchWindowAnimation": enable_search_animation,
             "showPastePanelButton": False,
+            "pastePanelButtonSize": "normal",
         },
     }
+
+
+def is_verified_benchmark_dir(target_dir: Path) -> bool:
+    """Return True if `target_dir` carries a valid benchmark sentinel created by `seed_history.py`."""
+    if not target_dir.exists() or target_dir.is_symlink() or not target_dir.is_dir():
+        return False
+    sentinel_path = target_dir / BENCHMARK_SENTINEL_FILE
+    if not sentinel_path.is_file() or sentinel_path.is_symlink():
+        return False
+    try:
+        payload = json.loads(sentinel_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("tool") == BENCHMARK_SENTINEL_TOOL
+        and payload.get("schema_version") == 1
+    )
+
+
+def assert_safe_benchmark_dir(target_dir: Path) -> None:
+    """Refuse to overwrite or delete any non-empty directory that is not a verified benchmark dir."""
+    if target_dir.is_symlink():
+        raise ValueError(f"refusing to seed symlink target directory: {target_dir}")
+    if not target_dir.exists():
+        return
+    if not target_dir.is_dir():
+        raise ValueError(f"target path exists and is not a directory: {target_dir}")
+    has_entries = any(target_dir.iterdir())
+    if not has_entries:
+        return
+    if is_verified_benchmark_dir(target_dir):
+        return
+    raise ValueError(
+        f"refusing to overwrite non-empty directory '{target_dir}' without benchmark sentinel "
+        f"'{BENCHMARK_SENTINEL_FILE}'; pass a new/empty directory to avoid deleting real user data"
+    )
 
 
 def seed_user_data_dir(
@@ -285,15 +330,30 @@ def seed_user_data_dir(
     app_instance_id: str = DEFAULT_APP_INSTANCE_ID,
     enable_search_animation: bool = False,
     enable_debug_mode: bool = False,
+    enable_pasteboard_listening: bool = False,
 ) -> dict[str, Any]:
     """Create a complete isolated CrossPaste user-data directory populated with `count` items."""
     target_dir = Path(target_dir)
+    assert_safe_benchmark_dir(target_dir)
     data_dir = target_dir / "data"
     images_root = target_dir / "images"
     logs_dir = target_dir / "logs"
     data_dir.mkdir(parents=True, exist_ok=True)
     images_root.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
+
+    (target_dir / BENCHMARK_SENTINEL_FILE).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "tool": BENCHMARK_SENTINEL_TOOL,
+                "app_instance_id": app_instance_id,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     (target_dir / ".metadata").write_text(
         json.dumps({"appInstanceId": app_instance_id}, indent=2) + "\n",
@@ -304,6 +364,7 @@ def seed_user_data_dir(
             build_benchmark_config(
                 enable_search_animation=enable_search_animation,
                 enable_debug_mode=enable_debug_mode,
+                enable_pasteboard_listening=enable_pasteboard_listening,
             ),
             indent=2,
         )
@@ -527,20 +588,30 @@ def main(argv: list[str] | None = None) -> int:
         help="Deterministic appInstanceId written to .metadata.",
     )
     parser.add_argument(
+        "--enable-pasteboard-listening",
+        action="store_true",
+        help="Enable live OS clipboard monitoring in the seeded config (disabled by default for deterministic benchmarks).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON summary.",
     )
     args = parser.parse_args(argv)
 
-    summary = seed_user_data_dir(
-        args.output_dir,
-        count=max(0, args.count),
-        image_ratio=max(0.0, min(1.0, args.image_ratio)),
-        image_width=max(32, args.image_width),
-        image_height=max(32, args.image_height),
-        app_instance_id=args.app_instance_id,
-    )
+    try:
+        summary = seed_user_data_dir(
+            args.output_dir,
+            count=max(0, args.count),
+            image_ratio=max(0.0, min(1.0, args.image_ratio)),
+            image_width=max(32, args.image_width),
+            image_height=max(32, args.image_height),
+            app_instance_id=args.app_instance_id,
+            enable_pasteboard_listening=args.enable_pasteboard_listening,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(summary, indent=2))
     else:

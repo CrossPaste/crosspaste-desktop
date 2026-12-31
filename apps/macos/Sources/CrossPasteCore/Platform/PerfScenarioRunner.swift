@@ -156,6 +156,8 @@ final class PerfScenarioRunner: NSObject {
     private weak var scrollView: VirtualizedCardScrollView?
 
     private var displayLink: CADisplayLink?
+    private var oneShotDisplayLink: CADisplayLink?
+    private var oneShotCompletion: (() -> Void)?
     private var scrollStartNs: UInt64 = 0
     private var lastFrameNs: UInt64 = 0
     private var frameTimesMs: [Double] = []
@@ -293,12 +295,40 @@ final class PerfScenarioRunner: NSObject {
     }
 
     private func waitNextDisplayTick(in panelController: FloatingPanelController) async {
-        // Yield two main-actor layout turns so NSHostingView commits cards into the NSScrollView.
+        // Yield once for SwiftUI state propagation, flush AppKit layout synchronously, and then
+        // await an actual display-synced CADisplayLink callback (with a safety timeout).
         await Task.yield()
-        try? await Task.sleep(nanoseconds: 16_000_000)
-        if let contentView = panelController.activePanelForPerf?.contentView {
-            contentView.layoutSubtreeIfNeeded()
+        guard let targetView = panelController.findVirtualizedCardScrollView()
+            ?? panelController.activePanelForPerf?.contentView
+        else {
+            return
         }
+        targetView.layoutSubtreeIfNeeded()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            self.oneShotCompletion = {
+                continuation.resume()
+            }
+            let link = targetView.displayLink(target: self, selector: #selector(handleOneShotDisplayTick(_:)))
+            link.add(to: .main, forMode: .common)
+            self.oneShotDisplayLink = link
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                self?.finishOneShotDisplayWait()
+            }
+        }
+    }
+
+    @objc
+    private func handleOneShotDisplayTick(_ sender: CADisplayLink) {
+        finishOneShotDisplayWait()
+    }
+
+    private func finishOneShotDisplayWait() {
+        oneShotDisplayLink?.invalidate()
+        oneShotDisplayLink = nil
+        let completion = oneShotCompletion
+        oneShotCompletion = nil
+        completion?()
     }
 
     private func runScrollBenchmark(

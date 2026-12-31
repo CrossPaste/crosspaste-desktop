@@ -367,6 +367,35 @@ def estimate_crate_sizes(
     }
 
 
+def _compile_mangled_rust_path_regex(pattern: str) -> re.Pattern[str] | None:
+    """Compile a regex matching a `::`-delimited Rust path in both legacy (`_ZN`) and v0 (`_R`) mangled symbols."""
+    if "::" not in pattern:
+        return None
+    segments = [seg for seg in pattern.split("::") if seg]
+    if not segments:
+        return None
+    # In legacy Itanium/Rust mangling (`__ZN13icu_segmenter4lstm...E`) and Rust v0 mangling
+    # (`_RNvNtCs..._13icu_segmenter4lstm...`), each path segment appears length-prefixed as
+    # `<len><ident>` (optionally separated by a Rust v0 disambiguator `s<base62>_`).
+    encoded_parts = [f"{len(seg)}{re.escape(seg)}" for seg in segments]
+    joined = r"(?:s[0-9A-Za-z]+_)?".join(encoded_parts)
+    if pattern.endswith("::"):
+        joined += r"(?:s[0-9A-Za-z]+_)?\d+[A-Za-z_]"
+    return re.compile(rf"(?<!\d){joined}")
+
+
+def symbol_matches_pattern(sym_name: str, pattern: str) -> bool:
+    """Match `pattern` against raw, demangled, or Itanium/Rust-v0 mangled symbol names."""
+    if not pattern:
+        return False
+    if pattern.lower() in sym_name.lower():
+        return True
+    mangled_re = _compile_mangled_rust_path_regex(pattern)
+    if mangled_re is not None and mangled_re.search(sym_name) is not None:
+        return True
+    return False
+
+
 def scan_symbol_violations(
     nm_stdout: str,
     forbidden_crates: list[str],
@@ -377,7 +406,10 @@ def scan_symbol_violations(
     found_crates: set[str] = set()
     found_patterns: set[str] = set()
     crate_set = set(forbidden_crates)
-    lower_patterns = [(p, p.lower()) for p in forbidden_patterns]
+    compiled_patterns = [
+        (p, p.lower(), _compile_mangled_rust_path_regex(p))
+        for p in forbidden_patterns
+    ]
 
     for line in nm_stdout.splitlines():
         parts = line.split()
@@ -388,10 +420,12 @@ def scan_symbol_violations(
             cat = classify_symbol(sym_name)
             if cat in crate_set:
                 found_crates.add(cat)
-        if lower_patterns:
+        if compiled_patterns:
             sym_lower = sym_name.lower()
-            for orig, pat in lower_patterns:
-                if pat in sym_lower:
+            for orig, pat_lower, mangled_re in compiled_patterns:
+                if pat_lower in sym_lower or (
+                    mangled_re is not None and mangled_re.search(sym_name) is not None
+                ):
                     found_patterns.add(orig)
 
     violations: list[str] = []
