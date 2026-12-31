@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CrossPasteCore
 import CrossPasteFFI
 import Foundation
@@ -9,6 +10,38 @@ final class AppLifecycleAndPasteActionTests: XCTestCase {
         XCTAssertFalse(LaunchOptions.parse(arguments: ["CrossPaste"]).startMinimized)
         XCTAssertTrue(LaunchOptions.parse(arguments: ["CrossPaste", "--minimize"]).startMinimized)
         XCTAssertTrue(LaunchOptions.parse(arguments: ["CrossPaste", "--other", "--minimize"]).startMinimized)
+    }
+
+    func testLaunchOptionsDetectsLoginItemAppleEvent() {
+        XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(appleEvent: nil))
+
+        let openEvent = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEOpenApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(appleEvent: openEvent))
+
+        openEvent.setParam(
+            NSAppleEventDescriptor(enumCode: OSType(keyAELaunchedAsLogInItem)),
+            forKeyword: AEKeyword(keyAEPropData)
+        )
+        XCTAssertTrue(LaunchOptions.isLaunchedAsLoginItem(appleEvent: openEvent))
+
+        let otherPropEvent = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEOpenApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        otherPropEvent.setParam(
+            NSAppleEventDescriptor(enumCode: OSType(keyAELaunchedAsServiceItem)),
+            forKeyword: AEKeyword(keyAEPropData)
+        )
+        XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(appleEvent: otherPropEvent))
     }
 
     @MainActor
