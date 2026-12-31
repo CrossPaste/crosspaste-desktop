@@ -637,13 +637,13 @@ impl QrTokenService {
                     },
                 };
 
-                let now_mono = tokio::time::Instant::now();
-                let deadline = now_mono + lifetime;
                 let published = {
                     let mut inner = lock(&service.inner);
                     if !inner.active || inner.generation != generation {
                         None
                     } else {
+                        let now_mono = tokio::time::Instant::now();
+                        let deadline = now_mono + lifetime;
                         // Only normal timer rotations transition the previous unconsumed slot
                         // into the short grace slot, and only if rotation completed before the
                         // slot already aged past `expires_at_mono + grace` (so an expired slot
@@ -686,15 +686,18 @@ impl QrTokenService {
                             grace_until_mono: None,
                             qr_uri,
                         });
-                        Some(QrTokenState {
-                            active: true,
-                            payload: Some(payload),
-                            expires_at,
-                        })
+                        Some((
+                            deadline,
+                            QrTokenState {
+                                active: true,
+                                payload: Some(payload),
+                                expires_at,
+                            },
+                        ))
                     }
                 };
 
-                let Some(next_state) = published else {
+                let Some((deadline, next_state)) = published else {
                     break;
                 };
                 service.state_tx.send_replace(next_state);
