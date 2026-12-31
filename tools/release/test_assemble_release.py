@@ -823,6 +823,9 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         self.assertIn("concurrency:", gh_rel_text)
         self.assertIn("plan-github-release", gh_rel_text)
         self.assertIn("verify-release-downloads", gh_rel_text)
+        self.assertIn("--exclude-store-packages", gh_rel_text)
+        self.assertIn("--github-assets-dir github-release-assets", gh_rel_text)
+        self.assertIn('ASSET_PATHS+=("github-release-assets/${fname}")', gh_rel_text)
         self.assertIn("render-release-notes", gh_rel_text)
         self.assertIn("staging-complete", gh_rel_text)
         self.assertIn("git ls-remote --tags origin", gh_rel_text)
@@ -1100,6 +1103,157 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
                 0,
             )
 
+    def test_verify_release_downloads_excludes_store_msix_for_github_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            base_url = "https://oss.crosspaste.com/3.0.0.1"
+            mac = _make_macos_bundle(tmp / "mac", version="3.0.0", revision=1, base_url=base_url)
+            win = _make_windows_bundle(
+                tmp / "win",
+                version="3.0.0",
+                revision=1,
+                base_url=base_url,
+                include_arm64_zip=True,
+                include_msixbundle=True,
+            )
+            lin = _make_linux_bundle(tmp / "lin", version="3.0.0", revision=1)
+            out = tmp / "staged"
+
+            self.assertEqual(
+                ar.main(
+                    [
+                        "stage",
+                        "--version",
+                        "3.0.0",
+                        "--revision",
+                        "1",
+                        "--channel",
+                        "production",
+                        "--macos-dir",
+                        str(mac),
+                        "--windows-dir",
+                        str(win),
+                        "--linux-dir",
+                        str(lin),
+                        "--require-all-platforms",
+                        "--output-dir",
+                        str(out),
+                    ]
+                ),
+                0,
+            )
+
+            manifest_path = out / "site-staging" / "meta" / "manifest.json"
+            release_dir = out / "release"
+            gh_assets = tmp / "github-release-assets"
+            files_out = tmp / "verified-files.txt"
+
+            # --exclude-store-packages without --github-assets-dir must fail closed.
+            self.assertNotEqual(
+                ar.main(
+                    [
+                        "verify-release-downloads",
+                        "--release-dir",
+                        str(release_dir),
+                        "--manifest",
+                        str(manifest_path),
+                        "--full-version",
+                        "3.0.0.1",
+                        "--channel",
+                        "production",
+                        "--exclude-store-packages",
+                    ]
+                ),
+                0,
+            )
+
+            # Overlapping --github-assets-dir and --release-dir must fail closed.
+            self.assertNotEqual(
+                ar.main(
+                    [
+                        "verify-release-downloads",
+                        "--release-dir",
+                        str(release_dir),
+                        "--manifest",
+                        str(manifest_path),
+                        "--full-version",
+                        "3.0.0.1",
+                        "--channel",
+                        "production",
+                        "--exclude-store-packages",
+                        "--github-assets-dir",
+                        str(release_dir),
+                    ]
+                ),
+                0,
+            )
+
+            # Clean GitHub Release staging excludes unsigned Store packages while preserving OSS.
+            self.assertEqual(
+                ar.main(
+                    [
+                        "verify-release-downloads",
+                        "--release-dir",
+                        str(release_dir),
+                        "--manifest",
+                        str(manifest_path),
+                        "--full-version",
+                        "3.0.0.1",
+                        "--channel",
+                        "production",
+                        "--bucket",
+                        "crosspaste-desktop",
+                        "--require-all-platforms",
+                        "--exclude-store-packages",
+                        "--github-assets-dir",
+                        str(gh_assets),
+                        "--files-out",
+                        str(files_out),
+                    ]
+                ),
+                0,
+            )
+
+            listed = files_out.read_text(encoding="utf-8").splitlines()
+            self.assertIn("checksum.txt", listed)
+            self.assertIn("CrossPaste-3.0.0-windows-x64-setup.exe", listed)
+            self.assertIn("crosspaste-3.0.0-1-windows-amd64.zip", listed)
+            self.assertIn("crosspaste-3.0.0-1-windows-arm64.zip", listed)
+            for store_pkg in (
+                "crosspaste-3.0.0-store.x64.msix",
+                "crosspaste-3.0.0-store.arm64.msix",
+                "crosspaste-3.0.0-store.msixbundle",
+            ):
+                self.assertNotIn(store_pkg, listed)
+                self.assertFalse((gh_assets / store_pkg).exists())
+                # Original OSS release dir keeps Store packages intact for publish-msstore.sh.
+                self.assertTrue((release_dir / store_pkg).is_file())
+
+            gh_checksums = ar.verify_checksum_file(gh_assets / "checksum.txt", gh_assets)
+            self.assertEqual(set(gh_checksums.keys()), set(listed) - {"checksum.txt"})
+
+            # Tampering with an excluded Store package in OSS downloads must still be caught.
+            (release_dir / "crosspaste-3.0.0-store.msixbundle").write_bytes(b"tampered-store")
+            self.assertNotEqual(
+                ar.main(
+                    [
+                        "verify-release-downloads",
+                        "--release-dir",
+                        str(release_dir),
+                        "--manifest",
+                        str(manifest_path),
+                        "--full-version",
+                        "3.0.0.1",
+                        "--channel",
+                        "production",
+                        "--exclude-store-packages",
+                        "--github-assets-dir",
+                        str(tmp / "github-release-assets-2"),
+                    ]
+                ),
+                0,
+            )
+
     def test_render_github_release_notes_extracts_changelog_and_preview_banner(self) -> None:
         ws_version = ar.read_workspace_version(REPO_ROOT / "Cargo.toml")
         full_version = f"{ws_version}.1"
@@ -1157,6 +1311,43 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
             preview_notes = out_md.read_text(encoding="utf-8")
             self.assertIn(f"Pre-release preview (`{full_version}`)", preview_notes)
             self.assertIn("`linux, macos, windows` (2 downloadable artifact(s) + `checksum.txt`)", preview_notes)
+
+            # With --exclude-store-packages, Store-only MSIX packages are omitted from the count
+            # and Windows installation guidance is appended.
+            manifest_with_store = tmp / "manifest-store.json"
+            manifest_with_store.write_text(
+                json.dumps(
+                    {
+                        "platforms": ["linux", "macos", "windows"],
+                        "release": {
+                            "checksum.txt": {"size": 10, "sha256": "0" * 64},
+                            "CrossPaste-3.0.1-windows-x64-setup.exe": {"size": 20, "sha256": "1" * 64},
+                            "crosspaste-3.0.1-store.x64.msix": {"size": 30, "sha256": "2" * 64},
+                            "crosspaste-3.0.1-store.arm64.msix": {"size": 31, "sha256": "3" * 64},
+                            "crosspaste-3.0.1-store.msixbundle": {"size": 60, "sha256": "4" * 64},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            filtered_notes = ar.render_github_release_notes(
+                changelog_path=repo_changelog,
+                version=ws_version,
+                full_version=full_version,
+                channel="production",
+                prerelease=False,
+                manifest_path=manifest_with_store,
+                exclude_store_packages=True,
+            )
+            self.assertIn(
+                "`linux, macos, windows` (1 downloadable artifact(s) + `checksum.txt`)",
+                filtered_notes,
+            )
+            self.assertIn(
+                f"CrossPaste-{ws_version}-windows-{{x64,arm64}}-setup.exe",
+                filtered_notes,
+            )
+            self.assertIn("Microsoft Store", filtered_notes)
 
             # Missing changelog section must fail.
             with self.assertRaises(ValueError):

@@ -28,6 +28,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 import shutil
 import stat
@@ -244,6 +245,30 @@ def verify_checksum_file(checksum_path: Path, artifacts_dir: Path) -> dict[str, 
 def _is_downloadable_artifact(path: Path) -> bool:
     lower = path.name.lower()
     return any(lower.endswith(suffix) for suffix in DOWNLOADABLE_SUFFIXES)
+
+
+def is_store_only_release_artifact(filename: str) -> bool:
+    """Return True for unsigned Microsoft Store submission packages that must stay on OSS only.
+
+    Store-submitted `.msix` / `.msixbundle` packages are re-signed by the Microsoft Store on
+    delivery and cannot be installed directly by end users (Windows rejects them with 0x800B010A).
+    They remain in OSS `release/` for `apps/windows/scripts/publish-msstore.sh` and are excluded
+    from public GitHub Releases.
+    """
+    lower = filename.lower()
+    return lower.endswith((".msix", ".msixbundle")) and "-store." in lower
+
+
+def _link_or_copy_file_checked(src: Path, dst: Path) -> None:
+    if src.is_symlink():
+        raise ValueError(f"Refusing to stage symlink: {src}")
+    if dst.exists():
+        raise ValueError(f"Refusing to overwrite duplicate staged file: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
 
 
 def _copy_file_checked(src: Path, dst: Path) -> None:
@@ -1018,12 +1043,25 @@ def verify_release_downloads(
     expected_channel: str,
     expected_bucket: str | None = None,
     require_all_platforms: bool = False,
+    exclude_store_packages: bool = False,
+    github_assets_dir: Path | None = None,
 ) -> list[str]:
-    """Verify OSS-downloaded flat release artifacts against staged manifest.json and checksum.txt."""
+    """Verify OSS-downloaded flat release artifacts against staged manifest.json and checksum.txt.
+
+    When `exclude_store_packages` is set, all OSS artifacts (including Microsoft Store `.msix` /
+    `.msixbundle` submission packages) are still verified against `manifest.json` and OSS
+    `checksum.txt`, while `github_assets_dir` is populated with only user-installable public
+    artifacts plus a matching `checksum.txt` for GitHub Releases.
+    """
     if not release_dir.is_dir():
         raise NotADirectoryError(f"Release downloads directory not found: {release_dir}")
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Staged manifest.json not found: {manifest_path}")
+    if exclude_store_packages and github_assets_dir is None:
+        raise ValueError(
+            "--exclude-store-packages requires --github-assets-dir so a matching checksum.txt "
+            "is emitted without mutating OSS downloads."
+        )
 
     parse_full_version(expected_full_version)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1094,6 +1132,41 @@ def verify_release_downloads(
             "checksum.txt entries do not match the downloaded release artifact set."
         )
 
+    selected_non_checksum = sorted(
+        name
+        for name in non_checksum_files
+        if not (exclude_store_packages and is_store_only_release_artifact(name))
+    )
+    if not selected_non_checksum:
+        raise ValueError("Release contains no public downloadable artifacts after filtering.")
+
+    if github_assets_dir is not None:
+        if github_assets_dir.is_symlink():
+            raise ValueError(
+                f"Refusing to overwrite symlink --github-assets-dir: {github_assets_dir}"
+            )
+        resolved_release = release_dir.resolve()
+        resolved_github = github_assets_dir.resolve()
+        if (
+            resolved_github == resolved_release
+            or resolved_release in resolved_github.parents
+            or resolved_github in resolved_release.parents
+        ):
+            raise ValueError(
+                f"--github-assets-dir ({github_assets_dir}) must not overlap --release-dir ({release_dir})."
+            )
+        if github_assets_dir.exists():
+            shutil.rmtree(github_assets_dir)
+        github_assets_dir.mkdir(parents=True)
+        for name in selected_non_checksum:
+            _link_or_copy_file_checked(release_dir / name, github_assets_dir / name)
+        checksum_lines = [
+            f"{verified_checksums[name]}  {name}\n" for name in selected_non_checksum
+        ]
+        (github_assets_dir / "checksum.txt").write_text("".join(checksum_lines), encoding="utf-8")
+        verify_checksum_file(github_assets_dir / "checksum.txt", github_assets_dir)
+        return sorted([*selected_non_checksum, "checksum.txt"])
+
     return sorted(actual_release.keys())
 
 
@@ -1135,12 +1208,16 @@ def render_github_release_notes(
     channel: str,
     prerelease: bool,
     manifest_path: Path | None = None,
+    exclude_store_packages: bool = False,
 ) -> str:
     """Render GitHub Release notes from CHANGELOG.md plus preview/verification metadata."""
     if not changelog_path.is_file():
         raise FileNotFoundError(f"Changelog file not found: {changelog_path}")
+    clean_version = validate_version(version)
     parse_full_version(full_version)
-    _date, body = extract_changelog_section(changelog_path.read_text(encoding="utf-8"), version)
+    _date, body = extract_changelog_section(
+        changelog_path.read_text(encoding="utf-8"), clean_version
+    )
 
     sections: list[str] = []
     if prerelease or channel == "native-preview":
@@ -1166,12 +1243,23 @@ def render_github_release_notes(
         if not manifest_path.is_file():
             raise FileNotFoundError(f"Staged manifest.json not found: {manifest_path}")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        platforms = ", ".join(manifest.get("platforms") or [])
+        platform_list = manifest.get("platforms") or []
+        platforms = ", ".join(platform_list)
         release_files = manifest.get("release") or {}
-        artifact_count = sum(1 for name in release_files if name != "checksum.txt")
+        artifact_count = sum(
+            1
+            for name in release_files
+            if name != "checksum.txt"
+            and not (exclude_store_packages and is_store_only_release_artifact(name))
+        )
         if platforms:
             verification_lines.append(
                 f"- Platforms included: `{platforms}` ({artifact_count} downloadable artifact(s) + `checksum.txt`)."
+            )
+        if exclude_store_packages and "windows" in platform_list:
+            verification_lines.append(
+                f"- Windows installation: use the signed `CrossPaste-{clean_version}-windows-{{x64,arm64}}-setup.exe` "
+                "installer or portable `.zip` from this release, or install the MSIX package from the Microsoft Store."
             )
     sections.append("\n".join(verification_lines))
 
@@ -1231,6 +1319,8 @@ def cmd_verify_release_downloads(args: argparse.Namespace) -> int:
         expected_channel=args.channel,
         expected_bucket=args.bucket,
         require_all_platforms=args.require_all_platforms,
+        exclude_store_packages=args.exclude_store_packages,
+        github_assets_dir=Path(args.github_assets_dir) if args.github_assets_dir else None,
     )
     if args.files_out:
         Path(args.files_out).write_text("".join(f"{name}\n" for name in files), encoding="utf-8")
@@ -1249,6 +1339,7 @@ def cmd_render_release_notes(args: argparse.Namespace) -> int:
         channel=args.channel,
         prerelease=args.prerelease,
         manifest_path=Path(args.manifest) if args.manifest else None,
+        exclude_store_packages=args.exclude_store_packages,
     )
     if args.output:
         Path(args.output).write_text(rendered, encoding="utf-8")
@@ -1355,6 +1446,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver_dl.add_argument("--channel", required=True, choices=CHANNELS)
     p_ver_dl.add_argument("--bucket", help="Expected OSS bucket recorded in manifest.json.")
     p_ver_dl.add_argument("--require-all-platforms", action="store_true")
+    p_ver_dl.add_argument(
+        "--exclude-store-packages",
+        action="store_true",
+        help="Exclude unsigned Microsoft Store submission packages (*-store*.msix / *-store.msixbundle) from public GitHub Release assets.",
+    )
+    p_ver_dl.add_argument(
+        "--github-assets-dir",
+        help="Optional clean output directory populated with filtered GitHub Release assets and a matching checksum.txt.",
+    )
     p_ver_dl.add_argument("--files-out", help="Optional output file listing verified filenames (one per line).")
     p_ver_dl.set_defaults(func=cmd_verify_release_downloads)
 
@@ -1368,6 +1468,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_notes.add_argument("--channel", required=True, choices=CHANNELS)
     p_notes.add_argument("--prerelease", action="store_true")
     p_notes.add_argument("--manifest", help="Optional staged meta/manifest.json for platform/artifact summary.")
+    p_notes.add_argument(
+        "--exclude-store-packages",
+        action="store_true",
+        help="Match GitHub Release asset filtering by excluding Store-only MSIX packages from the artifact count.",
+    )
     p_notes.add_argument("--output", help="Optional output markdown path (prints to stdout if omitted).")
     p_notes.set_defaults(func=cmd_render_release_notes)
 
