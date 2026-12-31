@@ -197,6 +197,9 @@ pub(crate) fn read_native_flavors(
             )
         } != NO_ERR
         {
+            if wants_canonical && let Some(ref cid) = canonical {
+                collector.mark_overflow(cid);
+            }
             continue;
         }
         if (flags & K_PASTEBOARD_FLAVOR_SYSTEM_TRANSLATED) != 0 {
@@ -227,6 +230,9 @@ pub(crate) fn read_native_flavors(
             )
         };
         if status != NO_ERR || data_ref.is_null() {
+            if accept_canonical && let Some(ref cid) = canonical {
+                collector.mark_overflow(cid);
+            }
             continue;
         }
         // SAFETY: `PasteboardCopyItemFlavorData` transfers ownership ("Copy" rule).

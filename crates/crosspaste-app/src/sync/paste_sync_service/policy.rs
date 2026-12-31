@@ -256,8 +256,9 @@ pub(super) fn validate_send_local_request<'a>(
         .ok_or(Code::SYNC_PASTE_NOT_FOUND_DATA)?;
     if paste.is_file_type()
         || paste
-            .appear_items()
-            .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
+            .paste_appear_item
+            .as_ref()
+            .is_some_and(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
     {
         return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
     }
@@ -755,5 +756,50 @@ mod tests {
             Some(&other_sub)
         ));
         assert!(should_relay_to_peer(true, false, None, None));
+    }
+
+    #[test]
+    fn validate_send_local_request_allows_mixed_non_file_paste_with_companion_image() {
+        let companion_image = PasteItem::Images(crosspaste_core::paste::create::files(
+            vec![],
+            None,
+            vec!["app/1/preview.png".into()],
+            indexmap::IndexMap::from([(
+                "preview.png".into(),
+                crosspaste_core::paste::FileInfoTree::File {
+                    size: 128,
+                    hash: "img".into(),
+                },
+            )]),
+            None,
+        ));
+        let mixed_html = PasteData {
+            id: 1,
+            paste_type: crosspaste_core::paste::PasteType::HTML.code,
+            paste_appear_item: Some(PasteItem::Html(crosspaste_core::paste::create::html(
+                vec![],
+                "<table></table>".into(),
+                None,
+            ))),
+            paste_collection: crosspaste_core::paste::PasteCollection {
+                paste_items: vec![companion_image.clone()],
+            },
+            ..PasteData::default()
+        };
+        let target = peer("peer-1", Some("10.0.0.2"), 13129, Platform::MACOS);
+
+        assert!(validate_send_local_request(Some(&mixed_html), Some(&target)).is_ok());
+
+        // True file/image primary paste still routes through file push, not non-file send_local.
+        let image_primary = PasteData {
+            id: 2,
+            paste_type: crosspaste_core::paste::PasteType::IMAGE.code,
+            paste_appear_item: Some(companion_image),
+            ..PasteData::default()
+        };
+        assert_eq!(
+            validate_send_local_request(Some(&image_primary), Some(&target)),
+            Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE)
+        );
     }
 }

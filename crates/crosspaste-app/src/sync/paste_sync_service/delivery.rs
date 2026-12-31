@@ -225,6 +225,21 @@ impl PasteSyncService {
         seen: &[String],
     ) -> ClientApiResult<()> {
         let id = &peer.app_instance_id;
+        let outbound: std::borrow::Cow<'_, PasteData> = if !paste.is_file_type()
+            && paste.paste_collection.paste_items.iter().any(|item| {
+                matches!(
+                    item,
+                    crosspaste_core::paste::PasteItem::Files(_)
+                        | crosspaste_core::paste::PasteItem::Images(_)
+                )
+            }) {
+            let mut sanitized = paste.clone();
+            crate::sync::paste_receive::strip_unsyncable_file_companions(&mut sanitized);
+            std::borrow::Cow::Owned(sanitized)
+        } else {
+            std::borrow::Cow::Borrowed(paste)
+        };
+        let paste = outbound.as_ref();
         match select_delivery_route(
             paste.remote,
             paste.is_file_type(),

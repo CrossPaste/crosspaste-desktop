@@ -1224,7 +1224,7 @@ fn read_external_clipboard(
     let probe_prop = intern_atom(&conn, "CROSSPASTE_TARGETS")?;
     let timestamp_prop = intern_atom(&conn, "CROSSPASTE_TIMESTAMP")?;
     let data_prop = intern_atom(&conn, "CROSSPASTE_CLIPBOARD")?;
-    let window = create_reader_window(&conn, root)?;
+    let mut window = create_reader_window(&conn, root)?;
 
     let contents = match await_targets_on_conn(
         &conn,
@@ -1254,7 +1254,8 @@ fn read_external_clipboard(
                 |target_name, max_bytes| {
                     convert_and_read_target(
                         &conn,
-                        window,
+                        root,
+                        &mut window,
                         clipboard,
                         target_name,
                         data_prop,
@@ -1266,7 +1267,7 @@ fn read_external_clipboard(
 
             read_result.filter(|_| {
                 let owner_after = current_selection_owner(&conn, clipboard).unwrap_or(0);
-                let timestamp_after = if timestamp_before.is_some() {
+                let timestamp_after = if timestamp_before.is_some() && window != x11rb::NONE {
                     read_selection_timestamp(
                         &conn,
                         window,
@@ -1295,8 +1296,10 @@ fn read_external_clipboard(
         _ => None,
     };
 
-    let _ = conn.destroy_window(window);
-    let _ = conn.flush();
+    if window != x11rb::NONE {
+        let _ = conn.destroy_window(window);
+        let _ = conn.flush();
+    }
     contents
 }
 
@@ -1455,21 +1458,41 @@ fn read_atom_names(conn: &RustConnection, window: Window, property: Atom) -> Vec
     names
 }
 
+fn recreate_reader_window(conn: &RustConnection, root: Window, window: &mut Window) {
+    if *window != x11rb::NONE {
+        let _ = conn.destroy_window(*window);
+    }
+    *window = create_reader_window(conn, root).unwrap_or(x11rb::NONE);
+    let _ = conn.flush();
+}
+
+/// ICCCM §2.7.2: the `INCR` property carries a 32-bit lower-bound byte size hint. If it already
+/// exceeds `max_bytes`, the reader can abort before deleting the property (never starting the
+/// owner's chunk stream).
+fn incr_size_hint_exceeds_limit(hint_bytes: Option<u32>, max_bytes: usize) -> bool {
+    hint_bytes.is_some_and(|hint| (hint as usize) > max_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn convert_and_read_target(
     conn: &RustConnection,
-    window: Window,
+    root: Window,
+    window: &mut Window,
     clipboard: Atom,
     target_name: &str,
     property: Atom,
     incr_atom: Atom,
     max_bytes: usize,
 ) -> MimeReadResult {
+    if *window == x11rb::NONE {
+        return MimeReadResult::Unavailable;
+    }
     let Some(target) = intern_atom(conn, target_name) else {
         return MimeReadResult::Unavailable;
     };
-    let _ = conn.delete_property(window, property);
+    let _ = conn.delete_property(*window, property);
     if conn
-        .convert_selection(window, clipboard, target, property, x11rb::CURRENT_TIME)
+        .convert_selection(*window, clipboard, target, property, x11rb::CURRENT_TIME)
         .is_err()
         || conn.flush().is_err()
     {
@@ -1478,7 +1501,7 @@ fn convert_and_read_target(
 
     let Some(ev) = wait_for_selection_notify(
         conn,
-        window,
+        *window,
         clipboard,
         target,
         property,
@@ -1490,27 +1513,44 @@ fn convert_and_read_target(
         return MimeReadResult::Unavailable;
     }
 
-    let Ok(cookie) = conn.get_property(false, window, ev.property, AtomEnum::ANY, 0, 0) else {
+    // Read 1 long (4 bytes) so `INCR` replies immediately expose their 32-bit lower-bound size
+    // hint without consuming the property (`delete = false`).
+    let Ok(cookie) = conn.get_property(false, *window, ev.property, AtomEnum::ANY, 0, 1) else {
         return MimeReadResult::Unavailable;
     };
     let Ok(first) = cookie.reply() else {
         return MimeReadResult::Unavailable;
     };
     if first.type_ == incr_atom {
-        return read_incr_property(conn, window, ev.property, max_bytes);
+        let hint_bytes = first.value32().and_then(|mut it| it.next());
+        if incr_size_hint_exceeds_limit(hint_bytes, max_bytes) {
+            warn!(
+                target = target_name,
+                hint_bytes = hint_bytes.unwrap_or_default(),
+                max_bytes,
+                "X11 INCR clipboard lower-bound size hint exceeded read limit; aborting before streaming"
+            );
+            // Do NOT delete the INCR property (deleting it tells the owner to start streaming
+            // chunks under ICCCM §2.7.2). Destroy and recreate the reader window instead so the
+            // owner abandons the transfer cleanly.
+            recreate_reader_window(conn, root, window);
+            return MimeReadResult::Oversized;
+        }
+        return read_incr_property(conn, root, window, ev.property, max_bytes);
     }
-    if (first.bytes_after as usize) > max_bytes {
+    let total_len = first.value.len().saturating_add(first.bytes_after as usize);
+    if total_len > max_bytes {
         warn!(
             target = target_name,
-            len = first.bytes_after,
+            len = total_len,
             max_bytes,
             "X11 clipboard payload exceeded read limit; skipping"
         );
-        let _ = conn.delete_property(window, ev.property);
+        let _ = conn.delete_property(*window, ev.property);
         return MimeReadResult::Oversized;
     }
 
-    read_full_property(conn, window, ev.property, max_bytes)
+    read_full_property(conn, *window, ev.property, max_bytes)
 }
 
 fn read_full_property(
@@ -1582,28 +1622,38 @@ fn read_full_property(
 
 fn read_incr_property(
     conn: &RustConnection,
-    window: Window,
+    root: Window,
+    window: &mut Window,
     property: Atom,
     max_bytes: usize,
 ) -> MimeReadResult {
     // Deleting the INCR property signals the owner to send the first chunk.
-    if conn.delete_property(window, property).is_err() || conn.flush().is_err() {
+    if conn.delete_property(*window, property).is_err() || conn.flush().is_err() {
+        recreate_reader_window(conn, root, window);
         return MimeReadResult::Unavailable;
     }
 
     let mut out = Vec::new();
     loop {
         let deadline = Instant::now() + INCR_CHUNK_TIMEOUT;
-        let arrived = wait_for_property_new_value(conn, window, property, deadline);
+        let arrived = wait_for_property_new_value(conn, *window, property, deadline);
         if !arrived {
-            let _ = conn.delete_property(window, property);
+            // Never delete `property` on INCR abort (ICCCM §2.7.2 treats deletion as ACK for the
+            // next chunk); replace the reader window so stale chunks cannot corrupt later targets.
+            recreate_reader_window(conn, root, window);
             return MimeReadResult::Unavailable;
         }
         let remaining = max_bytes.saturating_sub(out.len());
-        let chunk = match read_full_property_allow_empty(conn, window, property, remaining) {
+        let chunk = match read_full_property_allow_empty(conn, *window, property, remaining) {
             MimeReadResult::Data(chunk) => chunk,
-            MimeReadResult::Oversized => return MimeReadResult::Oversized,
-            MimeReadResult::Unavailable => return MimeReadResult::Unavailable,
+            MimeReadResult::Oversized => {
+                recreate_reader_window(conn, root, window);
+                return MimeReadResult::Oversized;
+            }
+            MimeReadResult::Unavailable => {
+                recreate_reader_window(conn, root, window);
+                return MimeReadResult::Unavailable;
+            }
         };
         if chunk.is_empty() {
             return if out.is_empty() {
@@ -1613,6 +1663,7 @@ fn read_incr_property(
             };
         }
         if out.len().saturating_add(chunk.len()) > max_bytes {
+            recreate_reader_window(conn, root, window);
             return MimeReadResult::Oversized;
         }
         out.extend_from_slice(&chunk);
@@ -1641,8 +1692,6 @@ fn read_full_property_allow_empty(
             len = probe.bytes_after,
             max_bytes, "X11 INCR clipboard payload exceeded read limit; aborting read"
         );
-        let _ = conn.delete_property(window, property);
-        let _ = conn.flush();
         return MimeReadResult::Oversized;
     }
 
@@ -1656,8 +1705,6 @@ fn read_full_property_allow_empty(
                 len = out.len(),
                 max_bytes, "X11 INCR clipboard payload exceeded read limit; aborting read"
             );
-            let _ = conn.delete_property(window, property);
-            let _ = conn.flush();
             return MimeReadResult::Oversized;
         }
         let request_longs = u32::try_from(remaining.div_ceil(4))
@@ -1684,8 +1731,6 @@ fn read_full_property_allow_empty(
                 len = out.len().saturating_add(reply.value.len()),
                 max_bytes, "X11 INCR clipboard payload exceeded read limit; aborting read"
             );
-            let _ = conn.delete_property(window, property);
-            let _ = conn.flush();
             return MimeReadResult::Oversized;
         }
         let chunk_len = reply.value.len();
@@ -1967,6 +2012,18 @@ mod tests {
             clipboard,
             utf8_target,
             data_prop
+        ));
+    }
+
+    #[test]
+    fn incr_size_hint_exceeds_limit_handles_boundaries() {
+        assert!(!incr_size_hint_exceeds_limit(None, 4096));
+        assert!(!incr_size_hint_exceeds_limit(Some(0), 4096));
+        assert!(!incr_size_hint_exceeds_limit(Some(4096), 4096));
+        assert!(incr_size_hint_exceeds_limit(Some(4097), 4096));
+        assert!(incr_size_hint_exceeds_limit(
+            Some(u32::MAX),
+            64 * 1024 * 1024
         ));
     }
 }

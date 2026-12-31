@@ -53,6 +53,7 @@ public interface ICrossPasteHost : IDisposable
     ILocaleSubscriptionHandle SubscribeLocale(LocaleListener listener);
 
     SettingsSnapshot CurrentSettings();
+    SettingsSnapshot RefreshLaunchAtLogin();
     SettingsSnapshot UpdateSettings(SettingsPatch patch);
     ISettingsSubscriptionHandle SubscribeSettings(SettingsListener listener);
     NetworkInterfacesSnapshot CurrentNetworkInterfaces();
@@ -220,6 +221,8 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.SubscribeLocale(listener);
 
     public SettingsSnapshot CurrentSettings() => _inner.CurrentSettings();
+
+    public SettingsSnapshot RefreshLaunchAtLogin() => _inner.RefreshLaunchAtLogin();
 
     public SettingsSnapshot UpdateSettings(SettingsPatch patch) => _inner.UpdateSettings(patch);
 

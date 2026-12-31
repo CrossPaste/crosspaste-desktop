@@ -571,26 +571,35 @@ impl PairingProtocolV3Service {
         let completed = self
             .session_store
             .complete_trust(session_id, async |_| {
-                let persist_result = match session.peer_tls_spki_sha256 {
-                    Some(peer_spki) => self
-                        .secure_store
+                let secure_store = self.secure_store.clone();
+                let peer_id = session.peer_app_instance_id.clone();
+                let peer_key = session.peer_crypt_public_key.clone();
+                let peer_spki = session.peer_tls_spki_sha256;
+                let persist_result = tokio::task::spawn_blocking(move || match peer_spki {
+                    Some(spki) => secure_store
                         .save_crypt_public_key_with_tls_pin(
-                            &session.peer_app_instance_id,
-                            &session.peer_crypt_public_key,
-                            &peer_spki,
+                            &peer_id,
+                            &peer_key,
+                            &spki,
                             MAX_TRANSPORT_VERSION,
                         )
                         .map(drop),
-                    None => self.secure_store.save_crypt_public_key(
-                        &session.peer_app_instance_id,
-                        &session.peer_crypt_public_key,
-                    ),
-                };
+                    None => secure_store.save_crypt_public_key(&peer_id, &peer_key),
+                })
+                .await;
                 match persist_result {
-                    Ok(()) => true,
-                    Err(e) => {
+                    Ok(Ok(())) => true,
+                    Ok(Err(e)) => {
                         tracing::error!(
                             "pairing v3 key persistence failed session={}: {e}",
+                            short_id(session_id)
+                        );
+                        persistence_failed = true;
+                        false
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "pairing v3 key persistence worker failed session={}: {e}",
                             short_id(session_id)
                         );
                         persistence_failed = true;

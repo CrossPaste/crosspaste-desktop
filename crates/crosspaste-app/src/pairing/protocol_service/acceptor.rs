@@ -813,27 +813,40 @@ impl PairingProtocolV3Service {
                     }
                     Lookup::Conflict => false,
                     Lookup::Miss => {
-                        let persist_result = match session.peer_tls_spki_sha256 {
-                            Some(peer_spki) => self
-                                .secure_store
+                        let secure_store = self.secure_store.clone();
+                        let peer_id = peer.to_owned();
+                        let peer_key = session.peer_crypt_public_key.clone();
+                        let peer_spki = session.peer_tls_spki_sha256;
+                        let persist_result = tokio::task::spawn_blocking(move || match peer_spki {
+                            Some(spki) => secure_store
                                 .save_crypt_public_key_with_tls_pin(
-                                    peer,
-                                    &session.peer_crypt_public_key,
-                                    &peer_spki,
+                                    &peer_id,
+                                    &peer_key,
+                                    &spki,
                                     MAX_TRANSPORT_VERSION,
                                 )
                                 .map(drop),
-                            None => self
-                                .secure_store
-                                .save_crypt_public_key(peer, &session.peer_crypt_public_key),
-                        };
-                        if let Err(e) = persist_result {
-                            tracing::error!(
-                                "pairing v3 key persistence failed session={}: {e}",
-                                short_id(session_id)
-                            );
-                            persistence_failed = true;
-                            return false;
+                            None => secure_store.save_crypt_public_key(&peer_id, &peer_key),
+                        })
+                        .await;
+                        match persist_result {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                tracing::error!(
+                                    "pairing v3 key persistence failed session={}: {e}",
+                                    short_id(session_id)
+                                );
+                                persistence_failed = true;
+                                return false;
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    "pairing v3 key persistence worker failed session={}: {e}",
+                                    short_id(session_id)
+                                );
+                                persistence_failed = true;
+                                return false;
+                            }
                         }
                         match self.receipt_cache.record_or_lookup(
                             session_id,

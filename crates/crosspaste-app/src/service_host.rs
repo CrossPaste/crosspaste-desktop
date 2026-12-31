@@ -26,12 +26,33 @@ use tokio::runtime::{Handle, Runtime};
 use crate::app_lock::AppLock;
 pub use crate::app_module::LaunchMode;
 use crate::app_module::{AppModule, SyncStartupState};
-use crate::app_startup::sync_launch_at_login_on_startup;
+use crate::app_startup::sync_launch_at_login_on_startup_with_state;
 use crate::bootstrap::{self, BootstrapError, SingleInstanceBootstrap};
 
 /// Maximum time [`ServiceHost::shutdown`] waits for background runtime threads after
 /// [`AppModule::shutdown`] has already stopped every managed service.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time [`ServiceHost::shutdown_and_migrate`] waits after Tokio runtime shutdown for any
+/// detached blocking worker to drop its last `Arc<Database>` before aborting migration.
+const DATABASE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const DATABASE_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+fn wait_for_database_drop(
+    weak_db: &std::sync::Weak<crosspaste_storage::Database>,
+    timeout: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if weak_db.strong_count() == 0 {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return weak_db.strong_count() == 0;
+        }
+        std::thread::sleep(DATABASE_DRAIN_POLL_INTERVAL.min(deadline - now));
+    }
+}
 
 /// Lower and upper bounds for the background Tokio worker pool.
 ///
@@ -341,7 +362,22 @@ impl ServiceHost {
         // Sync launch-at-login before starting services and publishing `cli-endpoint.json`,
         // reading the latest committed config under the shared launch-at-login sync lock.
         if options.apply_launch_at_login {
-            sync_launch_at_login_on_startup(app.config_manager(), first_launch);
+            sync_launch_at_login_on_startup_with_state(
+                app.config_manager(),
+                app.state_manager(),
+                first_launch,
+            );
+        } else if first_launch
+            && cfg!(target_os = "macos")
+            && !cfg!(debug_assertions)
+            && !auto_start_sync_disabled_by_env()
+            && app.config_manager().current().general.enable_auto_start_up
+        {
+            // Headless first launch created `app.lock` without running GUI login-item registration;
+            // remember to attempt initial registration on the first interactive GUI launch.
+            let _ = app.state_manager().update(|st| {
+                st.platform.macos.pending_login_item_registration = true;
+            });
         }
 
         app.cli_server()
@@ -480,6 +516,7 @@ impl ServiceHost {
         }
         let current_storage_root = app.effective_storage_root().to_path_buf();
         let config_manager = app.config_manager().clone();
+        let weak_db = std::sync::Arc::downgrade(app.database());
 
         tracing::info!(
             origin = %current_storage_root.display(),
@@ -495,20 +532,34 @@ impl ServiceHost {
             runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
 
-        // Run migration while `app.lock` is still held and SQLite is completely closed.
-        let migration_result = crate::storage_migration::migrate_storage(
-            &current_storage_root,
-            &target_path,
-            &config_manager,
-        );
-        match &migration_result {
-            Ok(()) => {
-                tracing::info!(target = %target_path.display(), "Storage migration completed")
+        let migration_result = if !wait_for_database_drop(&weak_db, DATABASE_DRAIN_TIMEOUT) {
+            let active_refs = weak_db.strong_count();
+            tracing::error!(
+                active_refs,
+                target = %target_path.display(),
+                "Database still has active references after runtime shutdown; aborting storage migration to protect data integrity"
+            );
+            Err(
+                "Database is still in use by background tasks; aborted storage migration. Please try again."
+                    .into(),
+            )
+        } else {
+            // Run migration while `app.lock` is still held and SQLite is completely closed.
+            let result = crate::storage_migration::migrate_storage(
+                &current_storage_root,
+                &target_path,
+                &config_manager,
+            );
+            match &result {
+                Ok(()) => {
+                    tracing::info!(target = %target_path.display(), "Storage migration completed")
+                }
+                Err(err) => {
+                    tracing::error!(target = %target_path.display(), error = %err, "Storage migration failed")
+                }
             }
-            Err(err) => {
-                tracing::error!(target = %target_path.display(), error = %err, "Storage migration failed")
-            }
-        }
+            result
+        };
 
         if self.owns_file_logger {
             self.owns_file_logger = false;
@@ -988,5 +1039,42 @@ mod tests {
                 "expected falsy value: {falsy:?}"
             );
         }
+    }
+
+    #[test]
+    fn shutdown_and_migrate_aborts_if_database_arc_is_still_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let single = single_instance_for(dir.path(), test_config(0));
+
+        let mut host = ServiceHost::start_with_options(
+            LaunchMode::Gui,
+            single,
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+                pasteboard: None,
+                allow_storage_migration: true,
+                init_logging: false,
+            },
+        )
+        .unwrap();
+
+        // Simulate an un-drained background task still holding an `Arc<Database>` across shutdown.
+        let leaked_db = host.app().unwrap().database().clone();
+        let err = host.shutdown_and_migrate(target.clone()).unwrap_err();
+        assert!(
+            err.contains("Database is still in use"),
+            "expected drain-abort error, got: {err}"
+        );
+        assert!(
+            dir.path().join(DB_NAME).exists(),
+            "origin database must stay intact when migration aborts"
+        );
+        assert!(
+            !target.join(DB_NAME).exists(),
+            "target directory must not receive partial copy when migration aborts"
+        );
+        drop(leaked_db);
     }
 }

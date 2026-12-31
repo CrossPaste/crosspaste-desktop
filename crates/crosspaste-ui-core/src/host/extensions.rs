@@ -201,6 +201,10 @@ impl AppHost {
 
     /// Rescans the plugins directory and rechecks executable dependencies.
     pub fn reload_plugins(&self) -> Result<PluginListSnapshot, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let plugins = self
             .plugins
             .lock()
@@ -218,6 +222,10 @@ impl AppHost {
         enabled: bool,
         approval: Option<PluginEnableApproval>,
     ) -> Result<PluginListSnapshot, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let plugins = self
             .plugins
             .lock()
@@ -248,6 +256,10 @@ impl AppHost {
         paste_id: i64,
         action_id: Option<String>,
     ) -> Result<PluginRunResult, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let plugins = self
             .plugins
             .lock()

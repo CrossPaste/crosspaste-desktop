@@ -438,9 +438,9 @@ fn apply_read_pragmas(conn: &Connection) -> Result<()> {
 
 /// The pragmas Kotlin sets through sqlite-jdbc's connection properties.
 fn apply_pragmas(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "busy_timeout", 10_000)?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.pragma_update(None, "busy_timeout", 10_000)?;
     // Cap SQLite's page cache at 1 MiB (down from the 2 MiB default) so background cleanup scans
     // do not retain multi-megabyte idle heap buffers in the desktop resident footprint.
     conn.pragma_update(None, "cache_size", -1024)?;

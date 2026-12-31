@@ -18,6 +18,10 @@ use super::AppHost;
 impl AppHost {
     /// Returns distinct non-deleted source app names recorded on this device.
     pub fn distinct_paste_sources(&self) -> Result<Vec<String>, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.distinct_sources()?)
     }
 
@@ -87,6 +91,10 @@ impl AppHost {
 
     /// Executes a one-shot bounded history or search query using `(created_at_ms, id)` pagination.
     pub fn query_history_page(&self, query: HistoryQuery) -> Result<HistorySnapshot, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let history = self.history_service()?;
         history.query_page(query)
     }
@@ -107,6 +115,19 @@ impl AppHost {
     /// not re-capture its own write). When `update_create_time` is `true`, the item's timestamp
     /// is bumped to the top of history.
     pub fn copy_paste(
+        &self,
+        paste_id: i64,
+        mode: PasteWriteMode,
+        update_create_time: bool,
+    ) -> Result<PasteWriteOutcome, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.copy_paste_locked(paste_id, mode, update_create_time)
+    }
+
+    fn copy_paste_locked(
         &self,
         paste_id: i64,
         mode: PasteWriteMode,
@@ -138,6 +159,10 @@ impl AppHost {
         &self,
         kind: ShortcutPasteKind,
     ) -> Result<Option<PasteWriteOutcome>, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (paste_service, runtime) = self.paste_service_and_runtime()?;
         let target = match kind {
             ShortcutPasteKind::PlainText => PasteShortcutTarget::PlainText,
@@ -169,6 +194,10 @@ impl AppHost {
     /// Loads full on-demand details for a single clipboard item, including full text, HTML/RTF
     /// source, resolved file paths, image pixel dimensions, and linked tag IDs.
     pub fn get_paste_detail(&self, paste_id: i64) -> Result<PasteDetailViewModel, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let paste_service = self.paste_service()?;
         let detail = paste_service.get_paste_detail(paste_id)?;
         Ok(PasteDetailViewModel::from_paste_data(
@@ -181,6 +210,10 @@ impl AppHost {
     /// Marks the paste deleted (matching Kotlin `DesktopPasteMenuService.deletePasteData`),
     /// removing it from history and triggering live subscription updates.
     pub fn delete_paste(&self, paste_id: i64) -> Result<(), UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.delete_paste(paste_id)?)
     }
 
@@ -188,11 +221,19 @@ impl AppHost {
     /// stored appear item (matching Kotlin `UpdatePasteItemHelper.updateName`), retrying up to
     /// 3 times if concurrent metadata writes (such as OpenGraph titles) raced with the edit.
     pub fn update_paste_title(&self, paste_id: i64, title: String) -> Result<(), UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.update_paste_title(paste_id, &title)?)
     }
 
     /// Loads a `LOADED` text or HTML paste into a [`PasteEditSession`] for the Bubble Editor.
     pub fn load_paste_for_edit(&self, paste_id: i64) -> Result<PasteEditSession, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let paste_service = self.paste_service()?;
         editor::load_paste_for_edit(&paste_service, paste_id)
     }
@@ -204,6 +245,10 @@ impl AppHost {
         text: String,
         original_content_hash: String,
     ) -> Result<PasteEditOutcome, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let paste_service = self.paste_service()?;
         editor::update_paste_text_content(&paste_service, paste_id, text, &original_content_hash)
     }
@@ -216,6 +261,10 @@ impl AppHost {
         document: RichTextDocument,
         original_content_hash: String,
     ) -> Result<PasteEditOutcome, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let paste_service = self.paste_service()?;
         editor::update_paste_rich_text_content(
             &paste_service,
@@ -233,6 +282,10 @@ impl AppHost {
         new_color_argb: i32,
         original_color_argb: i32,
     ) -> Result<PasteEditOutcome, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let paste_service = self.paste_service()?;
         editor::update_paste_color(
             &paste_service,
@@ -245,6 +298,10 @@ impl AppHost {
     /// Materializes a `LOADED` RTF paste into `<storage>/temp/<paste_id>.rtf` (matching Kotlin
     /// `DesktopUISupport.openRtf`) and returns the file path for opening in the OS default app.
     pub fn prepare_rtf_temp_file(&self, paste_id: i64) -> Result<String, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.prepare_rtf_temp_file(paste_id)?)
     }
 
@@ -286,7 +343,11 @@ impl AppHost {
         paste_id: i64,
         undo_delay_ms: i64,
     ) -> Result<PasteWriteOutcome, UiError> {
-        let outcome = self.copy_paste(paste_id, PasteWriteMode::Default, false)?;
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let outcome = self.copy_paste_locked(paste_id, PasteWriteMode::Default, false)?;
         let delay = undo_delay_ms.max(1_000);
         let (paste_service, runtime) = self.paste_service_and_runtime()?;
         paste_service.schedule_cut(paste_id, delay, &runtime)?;
@@ -299,11 +360,19 @@ impl AppHost {
     /// Returns [`UiError::PasteNotFound`] if the undo window has already expired and cleanup
     /// claimed execution, so the UI never reports a false cancellation after files are deleted.
     pub fn cancel_cut(&self, paste_id: i64) -> Result<(), UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.cancel_cut(paste_id)?)
     }
 
     /// Returns all tags ordered by `sortOrder ASC`.
     pub fn list_tags(&self) -> Result<Vec<PasteTagViewModel>, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self
             .paste_service()?
             .list_tags()?
@@ -314,6 +383,10 @@ impl AppHost {
 
     /// Creates a new tag placed at the end of the sort order.
     pub fn create_tag(&self, name: String, color: i64) -> Result<PasteTagViewModel, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(PasteTagViewModel::from(
             self.paste_service()?.create_tag(&name, color)?,
         ))
@@ -321,32 +394,56 @@ impl AppHost {
 
     /// Renames an existing tag. Rejects blank names rather than silently deleting the tag.
     pub fn rename_tag(&self, tag_id: i64, name: String) -> Result<(), UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.rename_tag(tag_id, &name)?)
     }
 
     /// Updates a tag's ARGB color swatch.
     pub fn update_tag_color(&self, tag_id: i64, color: i64) -> Result<(), UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.update_tag_color(tag_id, color)?)
     }
 
     /// Deletes a tag and unlinks it from all pastes.
     pub fn delete_tag(&self, tag_id: i64) -> Result<(), UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.delete_tag(tag_id)?)
     }
 
     /// Updates tag sort order (`1..=N` in the given order).
     pub fn reorder_tags(&self, ordered_ids: Vec<i64>) -> Result<(), UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.reorder_tags(&ordered_ids)?)
     }
 
     /// Returns the tag IDs linked to a single paste.
     pub fn get_paste_tags(&self, paste_id: i64) -> Result<Vec<i64>, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.get_paste_tags(paste_id)?)
     }
 
     /// Toggles the link between `paste_id` and `tag_id` inside a single write transaction,
     /// rejecting deleted/non-existent pastes or tags so orphaned links cannot be inserted.
     pub fn toggle_paste_tag(&self, paste_id: i64, tag_id: i64) -> Result<Vec<i64>, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(self.paste_service()?.toggle_paste_tag(paste_id, tag_id)?)
     }
 

@@ -360,6 +360,15 @@ impl SecureStore {
         Ok(())
     }
 
+    /// Pre-loads both the trusted peer key-ID set and peer transport security caches so async
+    /// HTTP/TLS/WebSocket request paths never cold-hit SQLite on Tokio worker threads.
+    pub fn warm_caches(&self) -> Result<(), crosspaste_storage::Error> {
+        let mut cache = lock(&self.cache);
+        cache.ensure_crypt_keys_loaded(&self.secure_io)?;
+        cache.ensure_transport_loaded(&self.secure_io)?;
+        Ok(())
+    }
+
     /// The processor that encrypts for and decrypts from a trusted peer, built once per key.
     pub fn get_message_processor(
         &self,
@@ -368,6 +377,12 @@ impl SecureStore {
         let mut cache = lock(&self.cache);
         if let Some(processor) = cache.processors.get(app_instance_id) {
             return Ok(processor.clone());
+        }
+        cache
+            .ensure_crypt_keys_loaded(&self.secure_io)
+            .map_err(MessageProcessorError::Storage)?;
+        if !cache.crypt_key_peers.contains(app_instance_id) {
+            return Err(MessageProcessorError::NotFound);
         }
         let serialized = self
             .secure_io
@@ -653,5 +668,32 @@ mod tests {
         store.delete_crypt_public_key("peer-a").unwrap();
         assert!(!store.exist_crypt_public_key("peer-a").unwrap());
         assert!(store.exist_crypt_public_key("peer-b").unwrap());
+    }
+
+    #[test]
+    fn get_message_processor_rejects_unknown_peer_from_cache_without_touching_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            crosspaste_storage::Database::open_with_read_pool_size(&dir.path().join("test.db"), 1)
+                .unwrap(),
+        );
+        let dao = Arc::new(SqlSecureDao::new(db.clone()));
+        let store = SecureStore::new(Arc::new(SecureKeyPair::generate()), dao);
+        let peer_a = SecureKeyPair::generate();
+        store
+            .save_crypt_public_key("peer-a", &peer_a.crypt_public_key_bytes())
+            .unwrap();
+        store.warm_caches().unwrap();
+
+        // Exhaust the single read-only pool slot: any SQLite read would deadlock this thread.
+        let _pinned_reader = db.read_connection().unwrap();
+        assert!(matches!(
+            store.get_message_processor("unknown-spoofed-peer"),
+            Err(MessageProcessorError::NotFound)
+        ));
+        assert!(matches!(
+            store.exist_crypt_public_key("unknown-spoofed-peer"),
+            Ok(false)
+        ));
     }
 }

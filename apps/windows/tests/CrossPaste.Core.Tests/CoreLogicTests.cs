@@ -439,6 +439,8 @@ internal sealed class FakeHost : ICrossPasteHost
         return new FakeLocaleSubscriptionHandle();
     }
 
+    public SettingsSnapshot RefreshLaunchAtLogin() => CurrentSettings();
+
     public SettingsSnapshot CurrentSettings()
     {
         if (StoredSettings is not null)

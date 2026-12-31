@@ -1928,3 +1928,84 @@ fn import_rejects_paste_data_line_exceeding_max_line_bytes() {
         "bounded line reader must stop reading without consuming the whole stream"
     );
 }
+
+#[test]
+fn import_sanitizes_disallowed_and_companion_native_formats() {
+    use crosspaste_core::paste::native_formats::{
+        MAX_NATIVE_FORMATS_TOTAL_BYTES, NativeFormatEntry, decode_native_formats,
+        encode_native_formats, format_ids,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("native-formats-sanitize.data");
+
+    let mut primary = PasteItem::Html(create::html(vec![], "<p>slide</p>".into(), None));
+    primary.set_native_formats(serde_json::json!([
+        {
+            "id": format_ids::OFFICE_GVML,
+            "data": STANDARD.encode([1u8, 2, 3, 4]),
+        },
+        {
+            "id": "evil.unallowlisted.format",
+            "data": STANDARD.encode([9u8; 16]),
+        }
+    ]));
+
+    let valid_encoded = encode_native_formats(
+        &[NativeFormatEntry {
+            id: format_ids::OFFICE_ART_TEXT.to_owned(),
+            data: vec![5, 6, 7],
+        }],
+        MAX_NATIVE_FORMATS_TOTAL_BYTES,
+    )
+    .unwrap();
+    let mut companion = PasteItem::Text(create::text(vec![], "slide".into(), None));
+    companion.set_native_formats(valid_encoded);
+
+    let paste = PasteData {
+        id: 1,
+        app_instance_id: "peer-import".into(),
+        paste_type: PasteType::HTML.code,
+        paste_appear_item: Some(primary),
+        paste_collection: PasteCollection {
+            paste_items: vec![companion],
+        },
+        size: 17,
+        hash: "import-hash".into(),
+        paste_state: paste_state::LOADED,
+        ..PasteData::default()
+    };
+
+    let encoded_line = STANDARD.encode(paste.to_stored_json().as_bytes());
+    {
+        let file = fs::File::create(&archive_path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        zip.start_file("paste.data", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(format!("{encoded_line}\n").as_bytes())
+            .unwrap();
+        zip.finish().unwrap();
+    }
+
+    let dst = Fixture::new();
+    assert_eq!(
+        import_pastes(&dst.dao, &archive_path, &mut |_| {}),
+        PasteImportOutcome::Completed {
+            success_count: 1,
+            total_count: 1,
+        }
+    );
+    let imported = dst.dao.get_paste_data_list(10).unwrap();
+    assert_eq!(imported.len(), 1);
+    assert_eq!(
+        decode_native_formats(imported[0].paste_appear_item.as_ref().unwrap().extra_info()),
+        vec![NativeFormatEntry {
+            id: format_ids::OFFICE_GVML.to_owned(),
+            data: vec![1, 2, 3, 4],
+        }]
+    );
+    assert!(
+        decode_native_formats(imported[0].paste_collection.paste_items[0].extra_info()).is_empty(),
+        "companion nativeFormats must be stripped on import"
+    );
+}

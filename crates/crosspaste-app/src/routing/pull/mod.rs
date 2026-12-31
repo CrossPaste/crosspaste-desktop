@@ -332,13 +332,19 @@ impl PullRouting {
         };
         // Kotlin applies the sender's sync policy after selecting the recent window.
         // Local-only MCP items (`source == "MCP"`) are never shared with peers.
-        let mut allowed = pastes.iter().filter(|paste| {
-            paste.source.as_deref() != Some("MCP")
-                && self.live_paste_sync_config().allows_paste(paste)
-        });
+        let mut allowed = pastes
+            .into_iter()
+            .filter(|paste| {
+                paste.source.as_deref() != Some("MCP")
+                    && self.live_paste_sync_config().allows_paste(paste)
+            })
+            .map(|mut paste| {
+                crate::sync::paste_receive::strip_unsyncable_file_companions(&mut paste);
+                paste
+            });
         if matches!(window, PullWindow::Latest) {
             return match allowed.next() {
-                Some(paste) => success_json(paste),
+                Some(paste) => success_json(&paste),
                 None => fail_response(StandardErrorCode::SYNC_PASTE_NOT_FOUND_DATA),
             };
         }
@@ -354,13 +360,13 @@ impl PullRouting {
 
 /// Keep the newest prefix that fits in the UTF-8 JSON budget. Kotlin always retains the
 /// first eligible item so a batch has the same single-item capacity as `/pull/paste`.
-fn encode_batch<'a>(
-    pastes: impl Iterator<Item = &'a PasteData>,
+fn encode_batch<P: std::borrow::Borrow<PasteData>>(
+    pastes: impl Iterator<Item = P>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let mut body = vec![b'['];
     for paste in pastes {
-        let item = serde_json::to_vec(paste)?;
+        let item = serde_json::to_vec(paste.borrow())?;
         if body.len() > 1 {
             // Count the comma and closing bracket before adding the next item.
             if body.len() + item.len() + 2 > max_bytes {

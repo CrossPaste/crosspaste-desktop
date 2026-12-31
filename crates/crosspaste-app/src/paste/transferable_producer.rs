@@ -47,6 +47,9 @@ impl TransferableProducer {
     }
 
     fn attach_native_flavors(item: &PasteItem, builder: &mut PasteboardWriteBuilder) {
+        if matches!(item, PasteItem::Files(_)) {
+            return;
+        }
         let entries = decode_native_formats(item.extra_info());
         if !entries.is_empty() {
             builder.set_native_flavors(
@@ -625,5 +628,48 @@ mod tests {
             written.contents.representations,
             vec![Representation::Text("rgb(0, 255, 0)".into())]
         );
+    }
+
+    #[test]
+    fn files_item_never_attaches_native_formats_on_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("doc.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let producer = TransferableProducer::new(type_plugins(FilePluginDependencies {
+            app_instance_id: "app".into(),
+            max_backup_file_size: 32,
+            user_data_path_provider: storage,
+            image_writer: Arc::new(ImageRecorder::default()),
+        }));
+
+        let encoded = crosspaste_core::paste::native_formats::encode_native_formats(
+            &[crosspaste_core::paste::native_formats::NativeFormatEntry {
+                id: crosspaste_core::paste::native_formats::format_ids::OFFICE_GVML.to_owned(),
+                data: vec![1, 2, 3],
+            }],
+            crosspaste_core::paste::native_formats::MAX_NATIVE_FORMATS_TOTAL_BYTES,
+        )
+        .unwrap();
+        let mut files_item = PasteItem::Files(create::files(
+            vec![],
+            Some(dir.path().to_string_lossy().into_owned()),
+            vec!["doc.txt".into()],
+            indexmap::IndexMap::from([(
+                "doc.txt".into(),
+                crosspaste_core::paste::FileInfoTree::File {
+                    size: 5,
+                    hash: "h".into(),
+                },
+            )]),
+            None,
+        ));
+        files_item.set_native_formats(encoded);
+        let paste = paste_data(Some(files_item), vec![]);
+
+        let written = producer
+            .produce_paste(&paste, true, PasteWriteScope::PrimaryCategory)
+            .unwrap();
+        assert!(written.contents.native_flavors().is_empty());
     }
 }
