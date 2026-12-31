@@ -21,7 +21,7 @@ struct SyncStateVisual {
 }
 
 impl SyncStateVisual {
-    fn resolve(device: &PairedDeviceViewModel, connecting: bool, palette: &ThemePalette) -> Self {
+    fn resolve(device: &DeviceUiModel, connecting: bool, palette: &ThemePalette) -> Self {
         if connecting {
             return Self {
                 icon_argb: palette.scheme.primary,
@@ -34,60 +34,52 @@ impl SyncStateVisual {
             };
         }
 
-        match device.connect_state {
-            DeviceConnectState::Connected => {
-                if device.allow_send && device.allow_receive {
-                    Self {
-                        icon_argb: palette.success.color,
-                        tag: SyncStateTagStyle {
-                            label_key: "sync_status_synced",
-                            tag_css: "cp-sync-tag-synced",
-                            action_circle_css: "cp-circle-primary",
-                            icon: CrossPasteIcon::SyncAlt,
-                        },
-                    }
-                } else if device.allow_send {
-                    Self {
-                        icon_argb: palette.info.color,
-                        tag: SyncStateTagStyle {
-                            label_key: "sync_status_outgoing_only",
-                            tag_css: "cp-sync-tag-info",
-                            action_circle_css: "cp-circle-primary",
-                            icon: CrossPasteIcon::ArrowForward,
-                        },
-                    }
-                } else if device.allow_receive {
-                    Self {
-                        icon_argb: palette.info.color,
-                        tag: SyncStateTagStyle {
-                            label_key: "sync_status_incoming_only",
-                            tag_css: "cp-sync-tag-info",
-                            action_circle_css: "cp-circle-primary",
-                            icon: CrossPasteIcon::ArrowBack,
-                        },
-                    }
-                } else {
-                    Self {
-                        icon_argb: palette.neutral.color,
-                        tag: SyncStateTagStyle {
-                            label_key: "sync_status_paused",
-                            tag_css: "cp-sync-tag-paused",
-                            action_circle_css: "cp-circle-primary",
-                            icon: CrossPasteIcon::Pause,
-                        },
-                    }
+        if device.online {
+            return if device.allow_send && device.allow_receive {
+                Self {
+                    icon_argb: palette.success.color,
+                    tag: SyncStateTagStyle {
+                        label_key: "sync_status_synced",
+                        tag_css: "cp-sync-tag-synced",
+                        action_circle_css: "cp-circle-primary",
+                        icon: CrossPasteIcon::SyncAlt,
+                    },
                 }
-            }
-            DeviceConnectState::Disconnected => Self {
-                icon_argb: palette.scheme.error,
-                tag: SyncStateTagStyle {
-                    label_key: "sync_status_disconnected",
-                    tag_css: "cp-sync-tag-disconnected",
-                    action_circle_css: "cp-circle-error",
-                    icon: CrossPasteIcon::LinkOff,
-                },
-            },
-            DeviceConnectState::Unmatched => Self {
+            } else if device.allow_send {
+                Self {
+                    icon_argb: palette.info.color,
+                    tag: SyncStateTagStyle {
+                        label_key: "sync_status_outgoing_only",
+                        tag_css: "cp-sync-tag-info",
+                        action_circle_css: "cp-circle-primary",
+                        icon: CrossPasteIcon::ArrowForward,
+                    },
+                }
+            } else if device.allow_receive {
+                Self {
+                    icon_argb: palette.info.color,
+                    tag: SyncStateTagStyle {
+                        label_key: "sync_status_incoming_only",
+                        tag_css: "cp-sync-tag-info",
+                        action_circle_css: "cp-circle-primary",
+                        icon: CrossPasteIcon::ArrowBack,
+                    },
+                }
+            } else {
+                Self {
+                    icon_argb: palette.neutral.color,
+                    tag: SyncStateTagStyle {
+                        label_key: "sync_status_paused",
+                        tag_css: "cp-sync-tag-paused",
+                        action_circle_css: "cp-circle-primary",
+                        icon: CrossPasteIcon::Pause,
+                    },
+                }
+            };
+        }
+
+        match device.lan_connect_state() {
+            Some(DeviceConnectState::Unmatched) => Self {
                 icon_argb: palette.warning.color,
                 tag: SyncStateTagStyle {
                     label_key: "sync_status_unmatched",
@@ -96,7 +88,7 @@ impl SyncStateVisual {
                     icon: CrossPasteIcon::Warning,
                 },
             },
-            DeviceConnectState::Unverified => Self {
+            Some(DeviceConnectState::Unverified) => Self {
                 icon_argb: palette.info.color,
                 tag: SyncStateTagStyle {
                     label_key: "sync_status_unverified",
@@ -105,7 +97,7 @@ impl SyncStateVisual {
                     icon: CrossPasteIcon::Shield,
                 },
             },
-            DeviceConnectState::Incompatible => Self {
+            Some(DeviceConnectState::Incompatible) => Self {
                 icon_argb: palette.scheme.error,
                 tag: SyncStateTagStyle {
                     label_key: "sync_status_incompatible",
@@ -114,13 +106,22 @@ impl SyncStateVisual {
                     icon: CrossPasteIcon::Close,
                 },
             },
-            DeviceConnectState::Connecting => Self {
+            Some(DeviceConnectState::Connecting) => Self {
                 icon_argb: palette.scheme.primary,
                 tag: SyncStateTagStyle {
                     label_key: "sync_status_connecting",
                     tag_css: "cp-sync-tag-connecting",
                     action_circle_css: "cp-circle-connecting",
                     icon: CrossPasteIcon::Autorenew,
+                },
+            },
+            Some(DeviceConnectState::Connected | DeviceConnectState::Disconnected) | None => Self {
+                icon_argb: palette.scheme.error,
+                tag: SyncStateTagStyle {
+                    label_key: "sync_status_disconnected",
+                    tag_css: "cp-sync-tag-disconnected",
+                    action_circle_css: "cp-circle-error",
+                    icon: CrossPasteIcon::LinkOff,
                 },
             },
         }
@@ -379,7 +380,7 @@ pub(super) fn build_local_device_row_card(
 
 pub(super) fn build_paired_device_row_card(
     ctrl: &Rc<MainWindowController>,
-    dev: &PairedDeviceViewModel,
+    dev: &DeviceUiModel,
     is_clickable: bool,
     on_click: Option<Box<dyn Fn()>>,
 ) -> gtk4::Widget {
@@ -397,7 +398,7 @@ pub(super) fn build_paired_device_row_card(
         None,
         &format_platform_os(&dev.platform_display_name, &dev.platform_version),
     );
-    if dev.is_legacy_transport {
+    if dev.lan.as_ref().is_some_and(|lan| lan.is_legacy_transport) {
         let hint_text = ctrl.translate("legacy_transport_upgrade_hint");
         let hint_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         hint_row.add_css_class("cp-device-legacy-hint");
@@ -482,11 +483,12 @@ fn build_sync_state_tag(
 
 fn build_device_action_button(
     ctrl: &Rc<MainWindowController>,
-    dev: &PairedDeviceViewModel,
+    dev: &DeviceUiModel,
     connecting: bool,
     tag_style: SyncStateTagStyle,
 ) -> Option<gtk4::Button> {
-    match dev.connect_state {
+    let lan = dev.lan.as_ref()?;
+    match lan.connect_state {
         DeviceConnectState::Connecting | DeviceConnectState::Disconnected => {
             let c = ctrl.clone();
             let id = dev.app_instance_id.clone();
@@ -510,7 +512,7 @@ fn build_device_action_button(
             ))
         }
         DeviceConnectState::Incompatible
-            if dev.version_relation == DeviceVersionRelation::LowerThan =>
+            if lan.version_relation == DeviceVersionRelation::LowerThan =>
         {
             let open_ext = ctrl.callbacks.on_open_external.clone();
             Some(circle_icon_action_button(
@@ -527,7 +529,7 @@ fn build_device_action_button(
 
 fn build_paired_device_menu_popover(
     ctrl: &Rc<MainWindowController>,
-    dev: &PairedDeviceViewModel,
+    dev: &DeviceUiModel,
     parent: &gtk4::Widget,
 ) -> gtk4::Popover {
     let popover = gtk4::Popover::new();
@@ -611,7 +613,7 @@ fn build_paired_device_menu_popover(
 
 fn build_paired_device_overflow_button(
     ctrl: &Rc<MainWindowController>,
-    dev: &PairedDeviceViewModel,
+    dev: &DeviceUiModel,
 ) -> gtk4::Box {
     let host = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     host.set_valign(gtk4::Align::Center);
@@ -973,7 +975,7 @@ pub(super) fn build_incompatible_section(
 
 pub(super) fn build_sync_control_section(
     ctrl: &Rc<MainWindowController>,
-    dev: &PairedDeviceViewModel,
+    dev: &DeviceUiModel,
 ) -> gtk4::Box {
     let section = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     section.append(&device_section_header(
@@ -985,7 +987,7 @@ pub(super) fn build_sync_control_section(
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
     card.add_css_class("cp-sync-control-card");
 
-    {
+    if dev.show_allow_send_control() {
         let c = ctrl.clone();
         let id = dev.app_instance_id.clone();
         card.append(&build_sync_control_row(

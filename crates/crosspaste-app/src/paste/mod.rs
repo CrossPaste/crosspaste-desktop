@@ -28,20 +28,19 @@ pub mod transferable_producer;
 #[cfg(all(test, target_os = "macos"))]
 mod capture_golden_tests;
 
-use std::collections::HashSet;
-
 pub use crosspaste_platform::image::system_image_writer;
 pub use crosspaste_platform::pasteboard::system_pasteboard;
 pub use pasteboard_service::{PasteboardConfig, PasteboardService};
 
+use crate::sync::TargetSelection;
+
 /// Kotlin `PasteSourceContext` for a local capture: the application the content came from and
-/// the peers it should sync to (`None` = all eligible peers; `Some(empty)` = skip syncing, e.g.
-/// Universal Clipboard content when only Apple peers are paired).
+/// the strongly typed [`TargetSelection`] governing outbound sync targets.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PasteSourceContext {
     pub source: Option<String>,
     pub remote: bool,
-    pub target_app_instance_ids: Option<HashSet<String>>,
+    pub target_selection: TargetSelection,
     /// Matches Kotlin `PasteSourceContext.dragAndDrop`: marks dropped file/image items with
     /// `extraInfo.syncToDownload = true` so paired peers save them to the Downloads destination.
     pub drag_and_drop: bool,

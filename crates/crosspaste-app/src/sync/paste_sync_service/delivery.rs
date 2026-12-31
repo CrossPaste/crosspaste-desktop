@@ -17,14 +17,15 @@ use crate::net::client_api::{ClientApiError, ClientApiResult, request_unit};
 use crate::net::paste_client::Target;
 use crate::sync::paste_sync_queue::LocalSync;
 use crate::sync::sync_manager::SyncManager;
+use crate::sync::target_planner::{
+    LanPeerCandidate, ManualSendKind, PlannedLanSync, SyncTargetPlanner, TargetSelection,
+};
 
 use super::policy::{
     CachedWsFailureAction, DeliveryRoute, HttpFailureAction, LocalBatchOutcome,
-    build_local_seen_set, classify_cached_ws_failure, decide_http_send_failure,
-    evaluate_local_batch_results, select_delivery_route, select_ws_fallback_error,
-    validate_send_local_request,
+    classify_cached_ws_failure, decide_http_send_failure, evaluate_local_batch_results,
+    is_non_retriable, select_delivery_route, select_ws_fallback_error,
 };
-pub(super) use super::policy::{is_eligible_local_target, is_non_retriable};
 use super::{MAX_RELAY_IDS, PasteSyncService, RELAY_SEEN_HEADER};
 
 const MAX_SYNC_ATTEMPTS: usize = 3;
@@ -40,14 +41,13 @@ impl PasteSyncService {
             .await
             .map_err(storage_error)?
             .map_err(storage_error)?;
-        let Some(paste) = paste.filter(|paste| !paste.remote) else {
+        let Some(paste) = paste else {
             return Ok(());
         };
-        if !self.live_paste_sync_config().allows_paste(&paste) {
-            return Ok(());
-        }
-        let mut pending =
-            self.eligible_local_targets(manager, &paste, job.target_app_instance_ids.as_ref());
+        let sync_config = self.live_paste_sync_config();
+        let initial_plan =
+            self.plan_local_targets(manager, &paste, &sync_config, &job.target_selection, None);
+        let mut pending = initial_plan.targets;
         if pending.is_empty() {
             return Ok(());
         }
@@ -59,11 +59,7 @@ impl PasteSyncService {
         );
         // Every candidate of this round counts as seen, including ones reached in an earlier
         // attempt, so a receiver never relays back to them (Kotlin `SyncPasteTaskExecutor`).
-        let Some(seen) = build_local_seen_set(
-            &self.local_id,
-            pending.iter().map(|peer| peer.app_instance_id.as_str()),
-            MAX_RELAY_IDS,
-        ) else {
+        let Some(seen) = initial_plan.outgoing_seen else {
             return Ok(());
         };
 
@@ -137,7 +133,16 @@ impl PasteSyncService {
             if !still_present {
                 break;
             }
-            pending = self.eligible_local_targets(manager, &paste, Some(&failed_peer_ids));
+            let retry_config = self.live_paste_sync_config();
+            pending = self
+                .plan_local_targets(
+                    manager,
+                    &paste,
+                    &retry_config,
+                    &job.target_selection,
+                    Some(&failed_peer_ids),
+                )
+                .targets;
             if pending.is_empty() {
                 break;
             }
@@ -145,17 +150,22 @@ impl PasteSyncService {
         Ok(())
     }
 
-    fn eligible_local_targets(
+    fn plan_local_targets(
         &self,
         manager: &SyncManager,
         paste: &PasteData,
-        allowed: Option<&HashSet<String>>,
-    ) -> Vec<SyncRuntimeInfo> {
+        sync_config: &crate::config::PasteSyncConfig,
+        selection: &TargetSelection,
+        retry_target_ids: Option<&HashSet<String>>,
+    ) -> PlannedLanSync {
+        if !SyncTargetPlanner::allows_local_sync(paste, sync_config, selection) {
+            return PlannedLanSync::empty();
+        }
         let is_file = paste.is_file_type();
-        manager
+        let snapshots: Vec<(SyncRuntimeInfo, crate::net::sync_api::VersionRelation)> = manager
             .get_sync_handlers()
             .into_values()
-            .filter_map(|handler| {
+            .map(|handler| {
                 let info = handler.current_sync_runtime_info();
                 if info.platform.is_extension() && is_file {
                     tracing::debug!(
@@ -163,16 +173,25 @@ impl PasteSyncService {
                         "Skipping file-type paste sync to browser extension"
                     );
                 }
-                is_eligible_local_target(
-                    &self.local_id,
-                    &info,
-                    handler.current_version_relation(),
-                    is_file,
-                    allowed,
-                )
-                .then_some(info)
+                (info, handler.current_version_relation())
             })
-            .collect()
+            .collect();
+        let candidates: Vec<LanPeerCandidate<'_>> = snapshots
+            .iter()
+            .map(|(info, version_relation)| LanPeerCandidate {
+                info,
+                version_relation: *version_relation,
+            })
+            .collect();
+        SyncTargetPlanner::plan_local_sync(
+            &self.local_id,
+            paste,
+            sync_config,
+            selection,
+            retry_target_ids,
+            &candidates,
+            MAX_RELAY_IDS,
+        )
     }
 
     pub async fn send_local(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
@@ -197,24 +216,28 @@ impl PasteSyncService {
         .await
         .map_err(storage_error)?
         .map_err(storage_error)?;
-        // Explicit human manual sends override auto-sync content-type and file-size filters;
-        // unauthenticated MCP callers pass `override_auto_sync_filters = false` to enforce live
-        // sync policy. Per-device `allow_send` is always enforced by `self.send`.
-        let (paste, info) =
-            validate_send_local_request(paste.as_ref(), info.as_ref()).map_err(fail)?;
-        if !override_auto_sync_filters && !self.live_paste_sync_config().allows_paste(paste) {
-            return Err(ClientApiError::with_code(
-                Code::SYNC_NOT_ALLOW_SEND_BY_APP,
-                "Sync blocked by configured content type or file size policy",
-            ));
-        }
+        // Explicit human manual sends override auto-sync content-type and file-size filters
+        // (`#5472`); unauthenticated MCP callers pass `override_auto_sync_filters = false` to
+        // enforce live sync policy (`#5505`). Per-device `allow_send` and `CONNECTED` state
+        // remain enforced by `SyncTargetPlanner`.
+        let selection = TargetSelection::explicit_or_none([peer.to_owned()]);
+        let sync_policy = (!override_auto_sync_filters).then(|| self.live_paste_sync_config());
+        let planned = SyncTargetPlanner::plan_manual_send_with_policy(
+            &self.local_id,
+            paste.as_ref(),
+            info.as_ref(),
+            &selection,
+            ManualSendKind::NonFile,
+            sync_policy.as_ref(),
+        )
+        .map_err(fail)?;
         tracing::info!(
             paste_id,
             peer,
-            paste_type = paste.paste_type,
+            paste_type = planned.paste.paste_type,
             "Sending paste to peer"
         );
-        self.send(paste, info, &[self.local_id.clone(), peer.to_owned()])
+        self.send(planned.paste, planned.peer, &planned.outgoing_seen)
             .await
     }
 

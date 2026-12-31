@@ -15,8 +15,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crosspaste_ui_core::{
-    AppHost, DevicesListener, DevicesSnapshot, NearbyDeviceViewModel, PairedDeviceViewModel,
-    UiError,
+    AppHost, DeviceUiModel, DevicesListener, DevicesSnapshot, NearbyDeviceViewModel, UiError,
 };
 
 use crate::mailbox::{CoalescedSubscription, LatestValueMailbox};
@@ -224,7 +223,7 @@ impl DevicesStore {
         self.snapshot.as_mut()
     }
 
-    pub fn paired_device(&self, app_instance_id: &str) -> Option<PairedDeviceViewModel> {
+    pub fn paired_device(&self, app_instance_id: &str) -> Option<DeviceUiModel> {
         let snap = self.snapshot.as_ref()?;
         snap.online_devices
             .iter()

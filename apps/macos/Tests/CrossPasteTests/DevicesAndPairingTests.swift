@@ -34,32 +34,42 @@ final class DevicesAndPairingTests: XCTestCase {
         name: String,
         connectState: DeviceConnectState = .unverified,
         isLegacyTransport: Bool = false
-    ) -> PairedDeviceViewModel {
-        PairedDeviceViewModel(
+    ) -> DeviceUiModel {
+        let lanOnline = connectState == .connected
+        return DeviceUiModel(
             appInstanceId: appInstanceId,
             deviceId: "dev-\(appInstanceId)",
             deviceName: name,
             noteName: nil,
             displayName: name,
-            userName: "tester",
-            appVersion: "3.0.0",
             platformKind: .macos,
             platformDisplayName: "macOS",
             platformVersion: "15.0",
             arch: "aarch64",
-            connectHostAddress: "127.0.0.1",
-            port: 12345,
-            connectState: connectState,
+            channel: .lan,
+            online: lanOnline,
+            lanOnline: lanOnline,
+            cloudOnline: false,
             allowSend: true,
             allowReceive: true,
-            versionRelation: .equalTo,
-            isLegacyTransport: isLegacyTransport
+            lan: DeviceLanInfo(
+                userName: "tester",
+                appVersion: "3.0.0",
+                connectHostAddress: "127.0.0.1",
+                port: 12345,
+                connectState: connectState,
+                allowSend: true,
+                allowReceive: true,
+                versionRelation: .equalTo,
+                isLegacyTransport: isLegacyTransport
+            ),
+            cloud: nil
         )
     }
 
     private func makeTestDevicesSnapshot(
         revision: UInt64,
-        unverifiedDevice: PairedDeviceViewModel?,
+        unverifiedDevice: DeviceUiModel?,
         pairingSessions: [PairingSessionViewModel] = [],
         acceptanceOpenUntil: Int64 = 0,
         acceptanceLocked: Bool = false,

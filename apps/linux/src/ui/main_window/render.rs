@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use crosspaste_ui_core::{DeviceConnectState, NearbyDeviceViewModel, PairedDeviceViewModel};
+use crosspaste_ui_core::{DeviceConnectState, DeviceUiModel, NearbyDeviceViewModel};
 use gtk4::glib;
 use gtk4::prelude::*;
 
@@ -463,7 +463,7 @@ impl MainWindowController {
         }
     }
 
-    pub fn paired_device(&self, app_instance_id: &str) -> Option<PairedDeviceViewModel> {
+    pub fn paired_device(&self, app_instance_id: &str) -> Option<DeviceUiModel> {
         self.stores.devices.borrow().paired_device(app_instance_id)
     }
 
@@ -471,8 +471,8 @@ impl MainWindowController {
         self.stores.devices.borrow().nearby_device(app_instance_id)
     }
 
-    pub fn is_device_connecting_visual(&self, dev: &PairedDeviceViewModel) -> bool {
-        dev.connect_state == DeviceConnectState::Connecting
+    pub fn is_device_connecting_visual(&self, dev: &DeviceUiModel) -> bool {
+        dev.lan_connect_state() == Some(DeviceConnectState::Connecting)
             || self
                 .stores
                 .devices

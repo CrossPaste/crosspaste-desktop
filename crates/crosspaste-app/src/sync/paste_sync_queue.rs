@@ -5,13 +5,14 @@
 //! `PastePullService`, and `PushSessionManager` enqueue sync/relay jobs via constructor injection
 //! without cyclic references or runtime `OnceLock<Weak>` late bindings.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::mpsc;
 
 use crate::ports::LocalPasteSyncSink;
+use crate::sync::{RemoteOrigin, TargetSelection};
 
 pub enum SyncJob {
     Relay(Relay),
@@ -20,13 +21,13 @@ pub enum SyncJob {
 
 pub struct Relay {
     pub(super) local_paste_id: i64,
-    pub(super) source: String,
+    pub(super) origin: RemoteOrigin,
     pub(super) seen: BTreeSet<String>,
 }
 
 pub struct LocalSync {
     pub(super) paste_id: i64,
-    pub(super) target_app_instance_ids: Option<HashSet<String>>,
+    pub(super) target_selection: TargetSelection,
 }
 
 /// Thread-safe handle for enqueueing local auto-sync and remote relay jobs.
@@ -76,19 +77,15 @@ impl PasteSyncQueue {
     }
 
     /// Queues a newly released local paste for automatic delivery to eligible connected peers.
-    pub fn enqueue_local_sync(
-        &self,
-        paste_id: i64,
-        target_app_instance_ids: Option<HashSet<String>>,
-    ) {
-        if !self.auto_sync_enabled.load(Ordering::Relaxed) {
+    pub fn enqueue_local_sync(&self, paste_id: i64, target_selection: TargetSelection) {
+        if !self.auto_sync_enabled.load(Ordering::Relaxed) || !target_selection.can_dispatch() {
             return;
         }
         if self
             .tx
             .send(SyncJob::Local(LocalSync {
                 paste_id,
-                target_app_instance_ids,
+                target_selection,
             }))
             .is_err()
         {
@@ -102,23 +99,34 @@ impl PasteSyncQueue {
     /// Queues a landed remote paste (including file/image pastes after chunk receive or pull
     /// completes) for relay to eligible downstream peers when `enable_clipboard_relay` is enabled.
     pub fn enqueue_relay(&self, local_paste_id: i64, source: String, seen: BTreeSet<String>) {
+        self.enqueue_relay_origin(local_paste_id, RemoteOrigin::lan(source, None), seen);
+    }
+
+    /// Queues a landed remote paste with its authenticated [`RemoteOrigin`] for relay to eligible
+    /// downstream peers when `enable_clipboard_relay` is enabled.
+    pub fn enqueue_relay_origin(
+        &self,
+        local_paste_id: i64,
+        origin: RemoteOrigin,
+        seen: BTreeSet<String>,
+    ) {
         if !self.live_enable_relay() {
             return;
         }
-        self.send_relay_unchecked(local_paste_id, source, seen);
+        self.send_relay_origin_unchecked(local_paste_id, origin, seen);
     }
 
-    pub(super) fn send_relay_unchecked(
+    pub(super) fn send_relay_origin_unchecked(
         &self,
         local_paste_id: i64,
-        source: String,
+        origin: RemoteOrigin,
         seen: BTreeSet<String>,
     ) {
         if self
             .tx
             .send(SyncJob::Relay(Relay {
                 local_paste_id,
-                source,
+                origin,
                 seen,
             }))
             .is_err()
@@ -132,7 +140,7 @@ impl PasteSyncQueue {
 }
 
 impl LocalPasteSyncSink for PasteSyncQueue {
-    fn enqueue_local_sync(&self, paste_id: i64, target_app_instance_ids: Option<HashSet<String>>) {
-        self.enqueue_local_sync(paste_id, target_app_instance_ids);
+    fn enqueue_local_sync(&self, paste_id: i64, target_selection: TargetSelection) {
+        self.enqueue_local_sync(paste_id, target_selection);
     }
 }
