@@ -180,7 +180,7 @@ Window orchestration and OS integrations live in L3, separated cleanly from both
 | `SearchWindowController` | Bottom full-width non-activating search panel, active-screen placement, focus restore | `Controllers/FloatingPanelController.swift` | `Views/Search/MainWindow*.cs` | `ui/search/{mod,bootstrap,lifecycle,events,render,actions}.rs`, `platform/wayland_layer_shell.rs`, `platform/x11_window.rs` |
 | `MainWindowController` | Centered `600×700` Main Window, sidebar routing, Pairing v3 user-vs-system trigger | `Controllers/MainWindowController.swift` | `Views/MainWindow/CrossPasteMainWindow*.cs` | `ui/main_window/{mod,bootstrap,lifecycle,events,render,commands,router}.rs` |
 | `BubbleWindowController` | Card-anchored `480×360` modal editor window & attention flash | `Controllers/BubbleWindowController.swift` | `Views/BubbleEditor/BubbleEditorWindow.cs` | `ui/bubble_editor.rs` |
-| `PastePanelWindowController` | Edge-docked floating button + `300×420` quick paste panel, fullscreen suppression | `Controllers/PastePanelWindowController.swift` | `Controllers/PastePanelWindowController.cs`, `Views/PastePanel/{FloatingPasteButtonWindow,FloatingPastePanelWindow}.cs` | `ui/paste_panel.rs` |
+| `PastePanelWindowController` | Edge-docked floating button + `300×420` quick paste panel, fullscreen suppression | `Controllers/PastePanelWindowController.swift` | `Controllers/PastePanelWindowController.cs`, `Views/PastePanel/{FloatingPasteButtonWindow,FloatingPastePanelWindow}.cs` | `ui/paste_panel/{mod,button,menu,panel,events,rows,geometry}.rs` |
 | `PasteActionController` | Copy/paste/cut execution, permission fallback HUD, auto-paste keystroke injection | `Controllers/PasteActionController.swift` | `CrossPaste.Core/Controllers/PasteActionController.cs` | `controllers/paste_action.rs` |
 | `TrayController` | System tray icon, localized context menu, first-launch guide bubble | `Controllers/AppDelegate.swift` + `MainMenuBuilder.swift` | `Controllers/TrayController.cs` + `Views/Overlays/TrayGuideBubbleWindow.cs` | `ui/tray.rs` |
 | `GlobalHotKeyManager` | Global shortcut registration & dispatch | `Platform/GlobalHotKeyManager.swift` | `Platform/WindowsGlobalHotKeyManager.cs` | `platform/x11_hotkeys.rs`, `platform/wayland_shortcuts.rs`, `platform/kde_shortcuts.rs` |
@@ -206,7 +206,7 @@ apps/macos/Sources/CrossPasteCore/          # Target grouping (SwiftPM auto-disc
                                             # IconColorExtractor, SourceIconCropper
   Theme/                                    # CrossPasteTheme, CrossPasteFont, ColorFormatting, CrossPasteIconView, Icons/
   Views/                                    # L4 SwiftUI views (no AppHost / lifecycle / mailbox subscription calls)
-    Search/                                 # HistoryPanelView, CardDisplayParity, PasteCard/{CardMediaViews,CardPreviewOverlayViews,PasteCard*}, IMESearchField,
+    Search/                                 # HistoryPanelView*, HistoryPanelTagChips, TagChipInteractionNSView, CardDisplayParity, PasteCard/{CardMediaViews,CardPreviewOverlayViews,PasteCard*}, IMESearchField,
                                             # ImageCardPreview, HorizontalStripScrollbar, VirtualizedHorizontalCardStripView, PasteDetailSheetView, ...
     MainWindow/                             # MainWindowView, Devices/, Settings/, StorageViews, ExtensionViews, ChangeLogView, NotificationCenterView, ...
     BubbleEditor/                           # BubbleEditorView, BubbleWindowMetrics, ColorPickerSheetView
@@ -242,7 +242,7 @@ apps/linux/src/
   ui/                                       # L4 GTK4 views only (no AppHost or AppLifecycleController imports)
     search/                                 # mod/bootstrap/lifecycle/events/render/actions, top_bar.rs, card_strip/, paste_card/, horizontal_scrollbar.rs
     main_window/                            # mod/bootstrap/lifecycle/events/render/commands/router, devices_pages/, settings_pages/, transfer_pages.rs, secondary_pages/, widgets/
-    bubble_editor.rs, paste_panel.rs, detail_dialog.rs, color_picker.rs, tray.rs, theme_css/, media_cache.rs
+    bubble_editor.rs, paste_panel/, detail_dialog.rs, color_picker.rs, tray.rs, theme_css/, media_cache.rs
 ```
 
 ---
