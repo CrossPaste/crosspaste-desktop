@@ -15,9 +15,9 @@ serde_json.workspace = true
 # The local date that names a paste's storage directory (Kotlin uses kotlinx-datetime).
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Word segmentation for the paste search index (Kotlin uses ICU4J's word BreakIterator).
-# `auto` pairs the CJK dictionary with the compact LSTM model for Southeast Asian scripts.
+# Uses compiled dictionary data only (omitting the unused `auto`/`lstm` features).
 icu_properties = "2"
-icu_segmenter = { workspace = true, features = ["auto"] }
+icu_segmenter = { workspace = true }
 # HTML text for search and summaries (Kotlin uses ksoup). `html5ever` and `ego-tree` are
 # scraper's own parser and tree, named directly for the parse options and tree edits.
 ego-tree.workspace = true

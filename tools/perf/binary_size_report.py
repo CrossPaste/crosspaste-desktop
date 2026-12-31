@@ -233,20 +233,24 @@ def estimate_crate_sizes(path: Path, top_n: int = 12) -> dict[str, list[tuple[st
 
 
 def benchmark_cli(path: Path, iterations: int) -> dict[str, dict[str, float]]:
+    resolved = Path(os.path.abspath(path))
     results: dict[str, dict[str, float]] = {}
     for label, args in (("--help", ["--help"]), ("version", ["version"])):
         samples: list[float] = []
         for _ in range(iterations):
             t0 = time.perf_counter()
             proc = subprocess.run(
-                [str(path), *args],
+                [str(resolved), *args],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if proc.returncode != 0:
-                return {}
+                raise RuntimeError(
+                    f"CLI benchmark command failed ({resolved} {' '.join(args)}): "
+                    f"exit code {proc.returncode}"
+                )
             samples.append(elapsed_ms)
         samples_sorted = sorted(samples)
         results[label] = {
@@ -347,7 +351,11 @@ def main(argv: list[str] | None = None) -> int:
         if not args.bench_cli.is_file():
             print(f"error: CLI binary not found: {args.bench_cli}", file=sys.stderr)
             return 1
-        report["cli_startup"] = benchmark_cli(args.bench_cli, max(1, args.iterations))
+        try:
+            report["cli_startup"] = benchmark_cli(args.bench_cli, max(1, args.iterations))
+        except (OSError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
     if args.json:
         print(json.dumps(report, indent=2))
