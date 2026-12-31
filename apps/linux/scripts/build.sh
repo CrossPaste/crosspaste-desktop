@@ -195,6 +195,17 @@ case "${UNAME_ARCH}" in
         ;;
 esac
 
+NEED_STANDALONE_CLI="${BUILD_TARBALL}"
+NEED_THIN_CLI=0
+if [[ "${BUILD_DEB}" -eq 1 || "${BUILD_RPM}" -eq 1 || "${BUILD_APPIMAGE}" -eq 1 ]]; then
+    NEED_THIN_CLI=1
+fi
+
+TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+RAW_GUI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste-linux"
+RAW_THIN_CLI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste"
+RAW_STANDALONE_CLI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste-standalone"
+
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
     CARGO_FLAGS=()
     if [[ "${PROFILE}" == "release" ]]; then
@@ -204,16 +215,41 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
     echo "==> Building crosspaste-linux (${PROFILE})..."
     (cd "${REPO_ROOT}" && cargo build -p crosspaste-linux "${CARGO_FLAGS[@]}")
 
-    echo "==> Building thin crosspaste CLI (${PROFILE})..."
-    (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --no-default-features --bin crosspaste "${CARGO_FLAGS[@]}")
+    # The portable `.tar.gz` tarball does not bundle GTK4 and is supported on headless Linux
+    # servers without libgtk-4-1 (see doc/en/CLI.md), so it keeps the standalone `embedded-daemon`
+    # CLI. Build it before the thin CLI so `target/<profile>/crosspaste` ends up holding the thin
+    # binary for `.deb` / `.rpm` / `.AppImage` and subsequent `--skip-build` steps.
+    if [[ "${NEED_STANDALONE_CLI}" -eq 1 ]]; then
+        echo "==> Building standalone crosspaste CLI with embedded-daemon (${PROFILE})..."
+        (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste "${CARGO_FLAGS[@]}")
+        install -m 755 "${RAW_THIN_CLI_BIN}" "${RAW_STANDALONE_CLI_BIN}"
+    fi
+
+    if [[ "${NEED_THIN_CLI}" -eq 1 ]]; then
+        echo "==> Building thin crosspaste CLI (${PROFILE})..."
+        (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --no-default-features --bin crosspaste "${CARGO_FLAGS[@]}")
+    fi
 fi
 
-TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
-RAW_GUI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste-linux"
-RAW_CLI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste"
+if [[ ! -f "${RAW_GUI_BIN}" ]]; then
+    echo "error: expected built binaries at ${RAW_GUI_BIN}" >&2
+    exit 1
+fi
 
-if [[ ! -f "${RAW_GUI_BIN}" || ! -f "${RAW_CLI_BIN}" ]]; then
-    echo "error: expected built binaries at ${RAW_GUI_BIN} and ${RAW_CLI_BIN}" >&2
+RESOLVED_STANDALONE_CLI_BIN=""
+if [[ "${NEED_STANDALONE_CLI}" -eq 1 ]]; then
+    if [[ -f "${RAW_STANDALONE_CLI_BIN}" ]]; then
+        RESOLVED_STANDALONE_CLI_BIN="${RAW_STANDALONE_CLI_BIN}"
+    elif [[ -f "${RAW_THIN_CLI_BIN}" ]]; then
+        RESOLVED_STANDALONE_CLI_BIN="${RAW_THIN_CLI_BIN}"
+    else
+        echo "error: expected built binaries at ${RAW_STANDALONE_CLI_BIN} or ${RAW_THIN_CLI_BIN}" >&2
+        exit 1
+    fi
+fi
+
+if [[ "${NEED_THIN_CLI}" -eq 1 && ! -f "${RAW_THIN_CLI_BIN}" ]]; then
+    echo "error: expected built binaries at ${RAW_THIN_CLI_BIN}" >&2
     exit 1
 fi
 
@@ -235,12 +271,26 @@ trap cleanup_build EXIT
 STAGED_BIN_DIR="${WORK_DIR}/staged-bins"
 mkdir -p "${STAGED_BIN_DIR}"
 GUI_BIN="${STAGED_BIN_DIR}/crosspaste-linux"
-CLI_BIN="${STAGED_BIN_DIR}/crosspaste"
 install -m 755 "${RAW_GUI_BIN}" "${GUI_BIN}"
-install -m 755 "${RAW_CLI_BIN}" "${CLI_BIN}"
+STRIP_TARGETS=("${GUI_BIN}")
+
+STANDALONE_CLI_BIN=""
+if [[ "${NEED_STANDALONE_CLI}" -eq 1 ]]; then
+    STANDALONE_CLI_BIN="${STAGED_BIN_DIR}/crosspaste-standalone"
+    install -m 755 "${RESOLVED_STANDALONE_CLI_BIN}" "${STANDALONE_CLI_BIN}"
+    STRIP_TARGETS+=("${STANDALONE_CLI_BIN}")
+fi
+
+THIN_CLI_BIN=""
+if [[ "${NEED_THIN_CLI}" -eq 1 ]]; then
+    THIN_CLI_BIN="${STAGED_BIN_DIR}/crosspaste"
+    install -m 755 "${RAW_THIN_CLI_BIN}" "${THIN_CLI_BIN}"
+    STRIP_TARGETS+=("${THIN_CLI_BIN}")
+fi
+
 if [[ "${DO_STRIP}" -eq 1 ]]; then
     echo "==> Stripping symbol tables from staged binaries..."
-    strip --strip-all "${GUI_BIN}" "${CLI_BIN}"
+    strip --strip-all "${STRIP_TARGETS[@]}"
 fi
 
 # shellcheck source=apps/linux/scripts/gpg_signing_key.sh
@@ -251,6 +301,7 @@ TARBALL_PATH="${DIST_DIR}/${BUNDLE_NAME}.tar.gz"
 
 stage_portable_bundle() {
     local stage="$1"
+    local cli_src="$2"
     mkdir -p \
         "${stage}/bin" \
         "${stage}/share/applications" \
@@ -259,7 +310,7 @@ stage_portable_bundle() {
         "${stage}/share/icons/hicolor/scalable/actions"
 
     install -m 755 "${GUI_BIN}" "${stage}/bin/crosspaste-linux"
-    install -m 755 "${CLI_BIN}" "${stage}/bin/crosspaste"
+    install -m 755 "${cli_src}" "${stage}/bin/crosspaste"
     install -m 755 "${LINUX_DIR}/data/linux_start.sh" "${stage}/bin/start.sh"
     install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.desktop" \
         "${stage}/share/applications/com.crosspaste.desktop.desktop"
@@ -353,16 +404,12 @@ EOF
     chmod 755 "${stage}/install-user.sh"
 }
 
-if [[ "${BUILD_TARBALL}" -eq 1 || "${BUILD_RPM}" -eq 1 ]]; then
-    STAGE="${WORK_DIR}/${BUNDLE_NAME}"
-    stage_portable_bundle "${STAGE}"
-    if [[ "${BUILD_TARBALL}" -eq 1 ]]; then
-        tar -C "${WORK_DIR}" -czf "${TARBALL_PATH}" "${BUNDLE_NAME}"
-        echo "==> Built portable tarball: ${TARBALL_PATH}"
-    else
-        TARBALL_PATH="${WORK_DIR}/${BUNDLE_NAME}.tar.gz"
-        tar -C "${WORK_DIR}" -czf "${TARBALL_PATH}" "${BUNDLE_NAME}"
-    fi
+if [[ "${BUILD_TARBALL}" -eq 1 ]]; then
+    TARBALL_WORK="${WORK_DIR}/tarball-stage"
+    mkdir -p "${TARBALL_WORK}"
+    stage_portable_bundle "${TARBALL_WORK}/${BUNDLE_NAME}" "${STANDALONE_CLI_BIN}"
+    tar -C "${TARBALL_WORK}" -czf "${TARBALL_PATH}" "${BUNDLE_NAME}"
+    echo "==> Built portable tarball: ${TARBALL_PATH}"
 fi
 
 if [[ "${BUILD_DEB}" -eq 1 ]]; then
@@ -378,7 +425,7 @@ if [[ "${BUILD_DEB}" -eq 1 ]]; then
         "${DEB_ROOT}/usr/share/icons/hicolor/scalable/actions"
 
     install -m 755 "${GUI_BIN}" "${DEB_ROOT}/usr/lib/crosspaste/bin/crosspaste-linux"
-    install -m 755 "${CLI_BIN}" "${DEB_ROOT}/usr/lib/crosspaste/bin/crosspaste"
+    install -m 755 "${THIN_CLI_BIN}" "${DEB_ROOT}/usr/lib/crosspaste/bin/crosspaste"
     install -m 755 "${LINUX_DIR}/data/linux_start.sh" "${DEB_ROOT}/usr/lib/crosspaste/bin/start.sh"
     ln -s ../lib/crosspaste/bin/crosspaste-linux "${DEB_ROOT}/usr/bin/crosspaste-linux"
     ln -s ../lib/crosspaste/bin/crosspaste "${DEB_ROOT}/usr/bin/crosspaste"
@@ -545,8 +592,11 @@ fi
 if [[ "${BUILD_RPM}" -eq 1 ]]; then
     RPM_TOP="${WORK_DIR}/rpmbuild"
     mkdir -p "${RPM_TOP}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
-    ARCHIVE_NAME="$(basename "${TARBALL_PATH}")"
-    cp "${TARBALL_PATH}" "${RPM_TOP}/SOURCES/${ARCHIVE_NAME}"
+    RPM_STAGE_WORK="${WORK_DIR}/rpm-stage"
+    mkdir -p "${RPM_STAGE_WORK}"
+    stage_portable_bundle "${RPM_STAGE_WORK}/${BUNDLE_NAME}" "${THIN_CLI_BIN}"
+    ARCHIVE_NAME="${BUNDLE_NAME}.tar.gz"
+    tar -C "${RPM_STAGE_WORK}" -czf "${RPM_TOP}/SOURCES/${ARCHIVE_NAME}" "${BUNDLE_NAME}"
     RPM_VERSION="${VERSION//-/\~}"
     RPM_EXTRA_DEFINES=()
     RPM_SIGNED=0
@@ -797,7 +847,7 @@ if [[ "${BUILD_APPIMAGE}" -eq 1 ]]; then
         "${APPDIR}/usr/share/licenses/crosspaste"
 
     install -m 755 "${GUI_BIN}" "${APPDIR}/usr/bin/crosspaste-linux"
-    install -m 755 "${CLI_BIN}" "${APPDIR}/usr/bin/crosspaste"
+    install -m 755 "${THIN_CLI_BIN}" "${APPDIR}/usr/bin/crosspaste"
     install -m 755 "${LINUX_DIR}/data/linux_start.sh" "${APPDIR}/usr/bin/start.sh"
     install -m 644 "${LINUX_DIR}/data/com.crosspaste.desktop.desktop" \
         "${APPDIR}/usr/share/applications/com.crosspaste.desktop.desktop"

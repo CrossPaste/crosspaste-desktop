@@ -704,6 +704,83 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         self.assertNotIn("value too great for base", proc_08.stderr)
         self.assertIn("expected built binaries", proc_08.stderr)
 
+    def test_portable_tarball_uses_standalone_cli_while_managed_packages_use_thin_cli(
+        self,
+    ) -> None:
+        build_sh = (SCRIPTS_DIR / "build.sh").read_text(encoding="utf-8")
+        # Portable `.tar.gz` must build and stage the standalone `embedded-daemon` CLI (so
+        # GTK4-less headless servers work), while `.deb`/`.rpm`/`.AppImage` build and stage the
+        # thin `--no-default-features` CLI after it (preserving `target/<profile>/crosspaste` for
+        # `--skip-build` RPM/DEB steps).
+        standalone_idx = build_sh.index(
+            'cargo build -p crosspaste-cli --bin crosspaste "${CARGO_FLAGS[@]}"'
+        )
+        thin_idx = build_sh.index(
+            'cargo build -p crosspaste-cli --no-default-features --bin crosspaste "${CARGO_FLAGS[@]}"'
+        )
+        self.assertLess(standalone_idx, thin_idx)
+        self.assertIn(
+            'stage_portable_bundle "${TARBALL_WORK}/${BUNDLE_NAME}" "${STANDALONE_CLI_BIN}"',
+            build_sh,
+        )
+        self.assertIn(
+            'stage_portable_bundle "${RPM_STAGE_WORK}/${BUNDLE_NAME}" "${THIN_CLI_BIN}"',
+            build_sh,
+        )
+        self.assertIn(
+            'install -m 755 "${THIN_CLI_BIN}" "${DEB_ROOT}/usr/lib/crosspaste/bin/crosspaste"',
+            build_sh,
+        )
+        self.assertIn(
+            'install -m 755 "${THIN_CLI_BIN}" "${APPDIR}/usr/bin/crosspaste"',
+            build_sh,
+        )
+
+        # Functional check: when both `crosspaste-standalone` and thin `crosspaste` exist in
+        # CARGO_TARGET_DIR, `--tarball --skip-build --no-strip` packages `crosspaste-standalone`.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target_dir = tmp_path / "target"
+            rel_dir = target_dir / "release"
+            dist_dir = tmp_path / "dist"
+            rel_dir.mkdir(parents=True)
+            (rel_dir / "crosspaste-linux").write_bytes(b"FAKE_GUI_BIN")
+            (rel_dir / "crosspaste").write_bytes(b"FAKE_THIN_CLI")
+            (rel_dir / "crosspaste-standalone").write_bytes(b"FAKE_STANDALONE_CLI")
+
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(SCRIPTS_DIR / "build.sh"),
+                    "release",
+                    "--tarball",
+                    "--skip-build",
+                    "--no-strip",
+                ],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "CARGO_TARGET_DIR": str(target_dir),
+                    "CROSSPASTE_DIST_DIR": str(dist_dir),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"build.sh --tarball failed:\nstdout={proc.stdout}\nstderr={proc.stderr}",
+            )
+            tarballs = list(dist_dir.glob("crosspaste-*-linux-*.tar.gz"))
+            self.assertEqual(len(tarballs), 1, f"expected 1 tarball, got {tarballs}")
+            with tarfile.open(tarballs[0], "r:gz") as tf:
+                cli_member = next(
+                    m for m in tf.getmembers() if m.name.endswith("/bin/crosspaste")
+                )
+                extracted = tf.extractfile(cli_member)
+                assert extracted is not None
+                self.assertEqual(extracted.read(), b"FAKE_STANDALONE_CLI")
+
 
 if __name__ == "__main__":
     unittest.main()
