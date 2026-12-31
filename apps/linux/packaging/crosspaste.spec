@@ -1,7 +1,7 @@
 # Package the pre-built native Rust GTK4 GUI and CLI binaries from the Linux portable tarball.
 %global debug_package %{nil}
 %global _build_id_links none
-%global _binary_payload w6.gzdio
+%global _binary_payload w19.zstdio
 %global __provides_exclude_from ^/usr/lib/crosspaste/.*$
 
 Name:           crosspaste

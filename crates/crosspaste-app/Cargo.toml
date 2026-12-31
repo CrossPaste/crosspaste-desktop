@@ -35,7 +35,9 @@ indexmap = { workspace = true }
 mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 # Plain HTTP on the LAN (`PasteClient` calls `.no_proxy()`) + HTTPS/proxy for web resources
 # (`DesktopResourcesClient` / OpenGraph URL previews, cross-platform via rustls + OS verifier).
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "socks", "gzip", "deflate", "brotli", "charset"] }
+# Omit `brotli` to avoid embedding the ~175 KiB static Brotli dictionary into every binary;
+# gzip/deflate suffices for OpenGraph HTML and release metadata fetches.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "socks", "gzip", "deflate", "charset"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-pki-types = "1"
 scraper = { workspace = true }

@@ -4,9 +4,10 @@
 //!
 //! Both sides must split text exactly as the Kotlin app did: rows written by Kotlin are
 //! searched with Rust-made terms, and a term only matches a stored word it prefixes. Kotlin
-//! uses ICU4J's root-locale word `BreakIterator`, which segments Chinese, Japanese, and the
-//! South-East Asian scripts with dictionaries; ICU4X's dictionary segmenter uses the same
-//! rules and dictionaries (checked against `kotlin_golden.json` `searchTerms`).
+//! uses ICU4J's root-locale word `BreakIterator`; ICU4X's `auto` word segmenter uses the
+//! CJK dictionary (matching ICU4X's dictionary mode for Chinese and Japanese) paired with
+//! the compact LSTM model for South-East Asian scripts (checked against `kotlin_golden.json`
+//! `searchTerms`).
 
 use std::sync::LazyLock;
 
@@ -39,7 +40,7 @@ pub fn create_search_terms(query: &str) -> Vec<String> {
 
 /// Built once: loading the dictionaries is not free, and the data is static.
 static SEGMENTER: LazyLock<WordSegmenterBorrowed<'static>> =
-    LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
+    LazyLock::new(|| WordSegmenter::new_auto(WordBreakInvariantOptions::default()));
 
 const GENERAL_CATEGORY: CodePointMapDataBorrowed<'static, GeneralCategory> =
     CodePointMapData::<GeneralCategory>::new();
