@@ -203,8 +203,9 @@ fi
 
 TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 RAW_GUI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste-linux"
-RAW_THIN_CLI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste"
+RAW_CARGO_CLI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste"
 RAW_STANDALONE_CLI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste-standalone"
+RAW_THIN_CLI_BIN="${TARGET_ROOT}/${PROFILE}/crosspaste-thin"
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
     CARGO_FLAGS=()
@@ -217,17 +218,19 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
 
     # The portable `.tar.gz` tarball does not bundle GTK4 and is supported on headless Linux
     # servers without libgtk-4-1 (see doc/en/CLI.md), so it keeps the standalone `embedded-daemon`
-    # CLI. Build it before the thin CLI so `target/<profile>/crosspaste` ends up holding the thin
-    # binary for `.deb` / `.rpm` / `.AppImage` and subsequent `--skip-build` steps.
+    # CLI while `.deb` / `.rpm` / `.AppImage` use the thin `--no-default-features` CLI. Copy each
+    # built variant to a distinct filename (`crosspaste-standalone` vs `crosspaste-thin`) so
+    # `--skip-build` can never mix the two variants.
     if [[ "${NEED_STANDALONE_CLI}" -eq 1 ]]; then
         echo "==> Building standalone crosspaste CLI with embedded-daemon (${PROFILE})..."
         (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste "${CARGO_FLAGS[@]}")
-        install -m 755 "${RAW_THIN_CLI_BIN}" "${RAW_STANDALONE_CLI_BIN}"
+        install -m 755 "${RAW_CARGO_CLI_BIN}" "${RAW_STANDALONE_CLI_BIN}"
     fi
 
     if [[ "${NEED_THIN_CLI}" -eq 1 ]]; then
         echo "==> Building thin crosspaste CLI (${PROFILE})..."
         (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --no-default-features --bin crosspaste "${CARGO_FLAGS[@]}")
+        install -m 755 "${RAW_CARGO_CLI_BIN}" "${RAW_THIN_CLI_BIN}"
     fi
 fi
 
@@ -236,20 +239,13 @@ if [[ ! -f "${RAW_GUI_BIN}" ]]; then
     exit 1
 fi
 
-RESOLVED_STANDALONE_CLI_BIN=""
-if [[ "${NEED_STANDALONE_CLI}" -eq 1 ]]; then
-    if [[ -f "${RAW_STANDALONE_CLI_BIN}" ]]; then
-        RESOLVED_STANDALONE_CLI_BIN="${RAW_STANDALONE_CLI_BIN}"
-    elif [[ -f "${RAW_THIN_CLI_BIN}" ]]; then
-        RESOLVED_STANDALONE_CLI_BIN="${RAW_THIN_CLI_BIN}"
-    else
-        echo "error: expected built binaries at ${RAW_STANDALONE_CLI_BIN} or ${RAW_THIN_CLI_BIN}" >&2
-        exit 1
-    fi
+if [[ "${NEED_STANDALONE_CLI}" -eq 1 && ! -f "${RAW_STANDALONE_CLI_BIN}" ]]; then
+    echo "error: expected built binaries at ${RAW_STANDALONE_CLI_BIN} (run without --skip-build to build standalone crosspaste-cli with embedded-daemon)" >&2
+    exit 1
 fi
 
 if [[ "${NEED_THIN_CLI}" -eq 1 && ! -f "${RAW_THIN_CLI_BIN}" ]]; then
-    echo "error: expected built binaries at ${RAW_THIN_CLI_BIN}" >&2
+    echo "error: expected built binaries at ${RAW_THIN_CLI_BIN} (run without --skip-build to build thin crosspaste-cli with --no-default-features)" >&2
     exit 1
 fi
 
@@ -277,7 +273,7 @@ STRIP_TARGETS=("${GUI_BIN}")
 STANDALONE_CLI_BIN=""
 if [[ "${NEED_STANDALONE_CLI}" -eq 1 ]]; then
     STANDALONE_CLI_BIN="${STAGED_BIN_DIR}/crosspaste-standalone"
-    install -m 755 "${RESOLVED_STANDALONE_CLI_BIN}" "${STANDALONE_CLI_BIN}"
+    install -m 755 "${RAW_STANDALONE_CLI_BIN}" "${STANDALONE_CLI_BIN}"
     STRIP_TARGETS+=("${STANDALONE_CLI_BIN}")
 fi
 
