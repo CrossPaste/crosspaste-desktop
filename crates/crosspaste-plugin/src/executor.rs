@@ -100,13 +100,7 @@ impl ProcessPluginExecutor {
         }
 
         require_real_plugin_directory(directory)?;
-        let resolved = resolve_plugin_command(directory, command)?;
-        let Some((program, args)) = resolved.split_first() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "plugin command is empty",
-            ));
-        };
+        let resolved = resolve_plugin_command_spec(directory, command)?;
 
         let mut env: HashMap<String, String> = std::env::vars().collect();
         configure_plugin_environment(
@@ -117,8 +111,12 @@ impl ProcessPluginExecutor {
             &self.extra_path_dirs,
         );
 
-        let mut cmd = Command::new(program);
-        cmd.args(args)
+        let mut cmd = Command::new(&resolved.program);
+        #[cfg(unix)]
+        if let Some(arg0) = &resolved.invocation_arg0 {
+            cmd.arg0(arg0);
+        }
+        cmd.args(&resolved.args)
             .current_dir(directory)
             .env_clear()
             .envs(env)
@@ -520,6 +518,13 @@ pub(crate) fn require_real_plugin_directory(directory: &Path) -> std::io::Result
     Ok(())
 }
 
+struct ResolvedPluginCommand {
+    program: String,
+    #[cfg(unix)]
+    invocation_arg0: Option<String>,
+    args: Vec<String>,
+}
+
 /// A relative executable containing a path separator (`./tool`, `bin\tool.exe`) resolves strictly
 /// inside `directory` (blocking `..` traversal and symlink escapes); bare names (`powershell`)
 /// keep `PATH` lookup; absolute local paths (`/usr/bin/osascript`) are left for the OS.
@@ -527,6 +532,17 @@ pub fn resolve_plugin_command(
     directory: &Path,
     command: &[String],
 ) -> std::io::Result<Vec<String>> {
+    let spec = resolve_plugin_command_spec(directory, command)?;
+    let mut out = Vec::with_capacity(1 + spec.args.len());
+    out.push(spec.program);
+    out.extend(spec.args);
+    Ok(out)
+}
+
+fn resolve_plugin_command_spec(
+    directory: &Path,
+    command: &[String],
+) -> std::io::Result<ResolvedPluginCommand> {
     let Some((executable, rest)) = command.split_first() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -537,7 +553,10 @@ pub fn resolve_plugin_command(
     let kind = classify_command_executable(executable)
         .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason))?;
 
-    let resolved = match kind {
+    #[cfg(unix)]
+    let mut invocation_arg0 = None;
+
+    let program = match kind {
         CommandExecutableKind::Bare => executable.clone(),
         CommandExecutableKind::AbsoluteUnix => {
             if !cfg!(unix) {
@@ -565,14 +584,24 @@ pub fn resolve_plugin_command(
                 candidate.push(segment);
             }
             let canonical_exec = resolve_existing_relative_executable(&canonical_dir, &candidate)?;
+            #[cfg(unix)]
+            {
+                let mut invocation = directory.to_path_buf();
+                for segment in &segments {
+                    invocation.push(segment);
+                }
+                invocation_arg0 = Some(invocation.to_string_lossy().into_owned());
+            }
             format_resolved_executable_path(&canonical_exec)
         }
     };
 
-    let mut out = Vec::with_capacity(command.len());
-    out.push(resolved);
-    out.extend_from_slice(rest);
-    Ok(out)
+    Ok(ResolvedPluginCommand {
+        program,
+        #[cfg(unix)]
+        invocation_arg0,
+        args: rest.to_vec(),
+    })
 }
 
 fn canonicalize_contained_file(canonical_dir: &Path, target: &Path) -> std::io::Result<PathBuf> {
@@ -950,17 +979,70 @@ mod tests {
         let err = resolve_plugin_command(&link_plugin_dir, &["bin/real.sh".into()]).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 
-        // Symlink whose canonical target stays strictly inside the plugin directory -> allowed.
+        // Symlink whose canonical target stays strictly inside the plugin directory -> allowed,
+        // and preserves the symlink's invocation path as `argv[0]` on Unix.
         std::os::unix::fs::symlink("bin/real.sh", plugin_dir.join("internal-link")).unwrap();
-        let resolved = resolve_plugin_command(&plugin_dir, &["./internal-link".into()]).unwrap();
+        let spec = resolve_plugin_command_spec(&plugin_dir, &["./internal-link".into()]).unwrap();
         assert_eq!(
-            resolved,
-            vec![
-                std::fs::canonicalize(&inside_bin)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            ]
+            spec.program,
+            std::fs::canonicalize(&inside_bin)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert_eq!(
+            spec.invocation_arg0.as_deref(),
+            Some(plugin_dir.join("internal-link").to_string_lossy().as_ref())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_print_arg0_when_invoked_by_executor() {
+        if std::env::var("CROSSPASTE_ACTION").as_deref() == Ok("__print_arg0__") {
+            let arg0 = std::env::args().next().unwrap_or_default();
+            println!("EXECUTOR_ARG0={arg0}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_preserves_unix_arg0_for_internal_symlink_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugin_dir = temp.path().join("demo");
+        std::fs::create_dir_all(plugin_dir.join("bin")).unwrap();
+
+        // Copy the locally compiled test binary into the plugin directory and invoke it through
+        // an internal symlink so multicall binaries (e.g. `bin/tr -> ../busybox`) see their
+        // symlink invocation name in `argv[0]` while still executing the canonical target.
+        let real_bin = plugin_dir.join("real_bin");
+        std::fs::copy(std::env::current_exe().unwrap(), &real_bin).unwrap();
+        let symlink_path = plugin_dir.join("bin/alias_bin");
+        std::os::unix::fs::symlink("../real_bin", &symlink_path).unwrap();
+
+        let executor = ProcessPluginExecutor::default();
+        let result = executor
+            .execute(
+                &plugin_dir,
+                &[
+                    "./bin/alias_bin".into(),
+                    "--exact".into(),
+                    "executor::tests::helper_print_arg0_when_invoked_by_executor".into(),
+                    "--nocapture".into(),
+                ],
+                "",
+                "en",
+                None,
+                Some("__print_arg0__"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0), "stderr={}", result.stderr);
+        let expected_line = format!("EXECUTOR_ARG0={}", symlink_path.to_string_lossy());
+        assert!(
+            result.stdout.lines().any(|line| line == expected_line),
+            "expected `{expected_line}` in stdout:\n{}",
+            result.stdout
         );
     }
 
