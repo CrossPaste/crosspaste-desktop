@@ -123,7 +123,7 @@ impl From<BootstrapError> for ServiceHostError {
 #[derive(Clone)]
 pub struct ServiceHostOptions {
     /// Whether startup should synchronize the OS launch-at-login registration (for example,
-    /// macOS `~/Library/LaunchAgents`) with `config.json`.
+    /// macOS `SMAppService.mainApp` or Windows `StartupTask` / `HKCU\...\Run`) with `config.json`.
     ///
     /// Defaults to `true` for [`LaunchMode::Gui`] and `false` for [`LaunchMode::Headless`].
     /// Tests can disable this explicitly so `--release` test runs never touch the host user's

@@ -17,6 +17,8 @@ pub mod keychain;
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+pub mod macos_login_item;
 pub mod native_formats;
 pub mod network_adapters;
 pub mod network_profile;
