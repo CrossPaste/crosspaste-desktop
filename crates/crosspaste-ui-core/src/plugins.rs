@@ -440,7 +440,18 @@ impl PluginsService {
                 }
             }
             PluginExecutionOutcome::Failed { plugin_name, kind } => {
-                tracing::warn!(plugin = %plugin_name, failure = ?kind, "Plugin execution failed");
+                let failure_kind = match &kind {
+                    PluginFailureKind::TimedOut => "timed_out",
+                    PluginFailureKind::OutputTooLarge => "output_too_large",
+                    PluginFailureKind::NoOutput => "no_output",
+                    PluginFailureKind::CopyFailed => "copy_failed",
+                    PluginFailureKind::Message(_) => "process_error",
+                };
+                tracing::warn!(
+                    plugin = %plugin_name,
+                    failure = failure_kind,
+                    "Plugin execution failed"
+                );
                 let detail = match kind {
                     PluginFailureKind::TimedOut => {
                         self.localization.translate("plugin_timed_out", &[])

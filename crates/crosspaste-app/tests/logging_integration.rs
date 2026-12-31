@@ -18,8 +18,36 @@ use crosspaste_app::state::AppState;
 use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions};
 use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
 
+const TEST_NAME: &str =
+    "service_host_writes_log_file_reloads_debug_mode_live_and_detaches_on_shutdown";
+const CHILD_ENV: &str = "CROSSPASTE_LOGGING_INTEGRATION_CHILD";
+
 #[test]
 fn service_host_writes_log_file_reloads_debug_mode_live_and_detaches_on_shutdown() {
+    // Isolate from any caller-provided `RUST_LOG` (e.g. `RUST_LOG=warn`) without using unsafe
+    // in-process env mutation by re-executing this single test once with `RUST_LOG` cleared.
+    if std::env::var_os("RUST_LOG").is_some() && std::env::var_os(CHILD_ENV).is_none() {
+        let exe = std::env::current_exe().expect("resolve current test executable");
+        let output = std::process::Command::new(exe)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env_remove("RUST_LOG")
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn isolated logging integration test");
+        assert!(
+            output.status.success(),
+            "isolated logging integration test failed (status: {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    assert!(
+        std::env::var_os("RUST_LOG").is_none(),
+        "RUST_LOG must be cleared in isolated logging integration test"
+    );
+
     let dir = tempfile::tempdir().unwrap();
     let log_path = dir.path().join("logs").join(LOG_FILE_NAME);
 
@@ -62,17 +90,14 @@ fn service_host_writes_log_file_reloads_debug_mode_live_and_detaches_on_shutdown
         log_path.display()
     );
 
-    // Before toggling debug mode, info events land while debug events are filtered out
-    // (unless the caller explicitly set RUST_LOG in the test environment).
+    // Before toggling debug mode, info events land while debug events are filtered out.
     emit_shell_log(ShellLogLevel::Debug, "AboutTest", "shell-debug-before");
     emit_shell_log(ShellLogLevel::Info, "AboutTest", "shell-info-before");
     flush();
     let initial_content = fs::read_to_string(&log_path).unwrap();
     assert!(initial_content.contains("CrossPaste service host starting"));
     assert!(initial_content.contains("shell-info-before"));
-    if std::env::var_os("RUST_LOG").is_none() {
-        assert!(!initial_content.contains("shell-debug-before"));
-    }
+    assert!(!initial_content.contains("shell-debug-before"));
 
     // Toggling `general.enable_debug_mode` (as triggered by the About logo 5-tap) must
     // dynamically reload the live filter to DEBUG without restarting.

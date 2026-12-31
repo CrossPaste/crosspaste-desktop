@@ -167,6 +167,7 @@ struct RollingState {
     file: Option<File>,
     current_date: String,
     current_size: u64,
+    archived_bytes: u64,
 }
 
 /// Thread-safe daily- and size-rolling file writer backing `<user_dir>/logs/crosspaste.log`.
@@ -221,7 +222,8 @@ impl RollingLogWriter {
             initial_size = meta.len();
         }
 
-        prune_rotated_logs(&logs_dir, &today, initial_size, policy);
+        let archived_bytes =
+            prune_rotated_logs(&logs_dir, &today, initial_size, policy).unwrap_or(0);
 
         Ok(Self {
             logs_dir,
@@ -232,6 +234,7 @@ impl RollingLogWriter {
                 file: Some(file),
                 current_date: today,
                 current_size: initial_size,
+                archived_bytes,
             }),
         })
     }
@@ -252,11 +255,12 @@ impl RollingLogWriter {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let today = (self.today_fn)();
 
+        let record_len = bytes.len() as u64;
         let needs_date_rollover = state.current_date != today && state.current_size > 0;
         let needs_size_rollover = state.current_size > 0
-            && state.current_size.saturating_add(bytes.len() as u64)
-                > self.policy.max_active_file_bytes;
+            && state.current_size.saturating_add(record_len) > self.policy.max_active_file_bytes;
 
+        let mut pruned_now = false;
         if needs_date_rollover || needs_size_rollover {
             let archive_date = state.current_date.clone();
             if let Some(mut old_file) = state.file.take() {
@@ -279,24 +283,55 @@ impl RollingLogWriter {
                     state.file = None;
                 }
             }
-            let projected_active = state.current_size.saturating_add(bytes.len() as u64);
-            prune_rotated_logs(&self.logs_dir, &today, projected_active, self.policy);
+            let projected_active = state.current_size.saturating_add(record_len);
+            if let Some(remaining) =
+                prune_rotated_logs(&self.logs_dir, &today, projected_active, self.policy)
+            {
+                state.archived_bytes = remaining;
+            }
+            pruned_now = true;
         } else if state.current_date != today {
-            state.current_date = today;
+            state.current_date = today.clone();
+            let projected_active = state.current_size.saturating_add(record_len);
+            if let Some(remaining) =
+                prune_rotated_logs(&self.logs_dir, &today, projected_active, self.policy)
+            {
+                state.archived_bytes = remaining;
+            }
+            pruned_now = true;
         }
 
+        let mut reopened_file = false;
         if state.file.is_none()
             && let Ok(reopened) = open_append_file(&self.log_path)
         {
             state.current_size = reopened.metadata().map(|m| m.len()).unwrap_or(0);
             state.file = Some(reopened);
+            reopened_file = true;
+        }
+
+        // Enforce the total size cap between rotations too so an active file growing toward
+        // `max_active_file_bytes` alongside existing archives never pushes total bytes over cap.
+        let projected_active = state.current_size.saturating_add(record_len);
+        if (!pruned_now || reopened_file)
+            && state.archived_bytes > 0
+            && projected_active.saturating_add(state.archived_bytes)
+                > self.policy.total_size_cap_bytes
+            && let Some(remaining) = prune_rotated_logs(
+                &self.logs_dir,
+                &state.current_date,
+                projected_active,
+                self.policy,
+            )
+        {
+            state.archived_bytes = remaining;
         }
 
         if let Some(file) = state.file.as_mut()
             && file.write_all(bytes).is_ok()
         {
             let _ = file.flush();
-            state.current_size = state.current_size.saturating_add(bytes.len() as u64);
+            state.current_size = state.current_size.saturating_add(record_len);
         }
     }
 
@@ -326,20 +361,31 @@ fn file_mtime_ymd(meta: &fs::Metadata) -> Option<String> {
     Some(local_ymd(millis_i64))
 }
 
-/// Computes the archive path for `date_ymd`, matching Kotlin's `crosspaste.log.YYYY-MM-DD.log`
-/// for the first archive of the day and appending `.1.log`, `.2.log`, ... on intra-day rollovers.
+/// Computes the next strictly monotonic archive path for `date_ymd`, using Kotlin's
+/// `crosspaste.log.YYYY-MM-DD.log` when no archive for `date_ymd` exists yet and strictly
+/// increasing `.1.log`, `.2.log`, ... above the highest existing sequence for `date_ymd` so
+/// pruning older archives never lets a newer archive reuse a lower sequence number.
 fn next_archive_path(logs_dir: &Path, date_ymd: &str) -> PathBuf {
-    let primary = logs_dir.join(format!("{LOG_FILE_NAME}.{date_ymd}.log"));
-    if !primary.exists() {
-        return primary;
-    }
-    for seq in 1u32..=10_000 {
-        let candidate = logs_dir.join(format!("{LOG_FILE_NAME}.{date_ymd}.{seq}.log"));
-        if !candidate.exists() {
-            return candidate;
+    let mut max_seq: Option<u32> = None;
+    if let Ok(entries) = fs::read_dir(logs_dir) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some((entry_date, seq)) = parse_rotated_archive_name(&name)
+                && entry_date == date_ymd
+            {
+                max_seq = Some(max_seq.map_or(seq, |prev| prev.max(seq)));
+            }
         }
     }
-    primary
+    match max_seq {
+        None => logs_dir.join(format!("{LOG_FILE_NAME}.{date_ymd}.log")),
+        Some(prev) => {
+            let next_seq = prev.saturating_add(1);
+            logs_dir.join(format!("{LOG_FILE_NAME}.{date_ymd}.{next_seq}.log"))
+        }
+    }
 }
 
 /// Parses rotated archive filenames (`crosspaste.log.YYYY-MM-DD.log` or
@@ -374,9 +420,14 @@ fn is_valid_ymd_shape(s: &str) -> bool {
         && bytes[8..10].iter().all(u8::is_ascii_digit)
 }
 
-fn prune_rotated_logs(logs_dir: &Path, today_ymd: &str, active_size: u64, policy: RollingPolicy) {
+fn prune_rotated_logs(
+    logs_dir: &Path,
+    today_ymd: &str,
+    active_size: u64,
+    policy: RollingPolicy,
+) -> Option<u64> {
     let Ok(entries) = fs::read_dir(logs_dir) else {
-        return;
+        return None;
     };
 
     struct ArchiveEntry {
@@ -419,15 +470,16 @@ fn prune_rotated_logs(logs_dir: &Path, today_ymd: &str, active_size: u64, policy
 
     kept.sort_by(|a, b| a.date_ymd.cmp(&b.date_ymd).then_with(|| a.seq.cmp(&b.seq)));
 
-    let mut total_bytes = active_size.saturating_add(kept.iter().map(|e| e.size).sum::<u64>());
+    let mut archived_bytes: u64 = kept.iter().map(|e| e.size).sum();
     for entry in kept {
-        if total_bytes <= policy.total_size_cap_bytes {
+        if active_size.saturating_add(archived_bytes) <= policy.total_size_cap_bytes {
             break;
         }
         if fs::remove_file(&entry.path).is_ok() {
-            total_bytes = total_bytes.saturating_sub(entry.size);
+            archived_bytes = archived_bytes.saturating_sub(entry.size);
         }
     }
+    Some(archived_bytes)
 }
 
 /// Per-event line buffer that writes a complete formatted record atomically on drop so concurrent
@@ -861,43 +913,107 @@ mod tests {
         );
     }
 
+    fn total_managed_log_bytes(logs_dir: &Path) -> u64 {
+        fs::read_dir(logs_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == LOG_FILE_NAME || parse_rotated_archive_name(&name).is_some() {
+                    Some(entry.metadata().unwrap().len())
+                } else {
+                    None
+                }
+            })
+            .sum()
+    }
+
     #[test]
-    fn rolling_writer_rotates_intra_day_by_size_and_respects_total_size_cap() {
+    fn rolling_writer_enforces_total_size_cap_between_rotations() {
         let dir = tempfile::tempdir().unwrap();
         let logs_dir = dir.path().join("logs");
         let (_date, clock) = test_clock("2026-12-31");
 
+        // Each active file holds 2 records of 30 bytes (60B <= 65B); two archives + a growing
+        // active file would hit 180B (> 150B) before the next rollover unless pruned mid-file.
         let policy = RollingPolicy {
             max_history_days: 7,
-            total_size_cap_bytes: 200,
-            max_active_file_bytes: 80,
+            total_size_cap_bytes: 150,
+            max_active_file_bytes: 65,
         };
         let writer = RollingLogWriter::open_with_policy(logs_dir.clone(), policy, clock).unwrap();
 
-        let line = "x".repeat(50) + "\n";
-        for _ in 0..8 {
+        for i in 0..10 {
+            let line = format!("rec-{i:02}-{}\n", "x".repeat(22));
+            assert_eq!(line.len(), 30);
             writer.write_record(line.as_bytes());
+            let total = total_managed_log_bytes(&logs_dir);
+            assert!(
+                total <= policy.total_size_cap_bytes,
+                "after write {i}, total log bytes {total} exceeded cap {}",
+                policy.total_size_cap_bytes
+            );
+        }
+        writer.flush();
+        assert!(logs_dir.join(LOG_FILE_NAME).is_file());
+    }
+
+    #[test]
+    fn rolling_writer_preserves_newest_archives_after_pruning_frees_earlier_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs_dir = dir.path().join("logs");
+        let (_date, clock) = test_clock("2026-12-31");
+
+        // Each batch is 50 bytes -> triggers a rollover on every subsequent write.
+        // Cap = 160B fits at most 2 archives (100B) + active file (50B) = 150B.
+        let policy = RollingPolicy {
+            max_history_days: 7,
+            total_size_cap_bytes: 160,
+            max_active_file_bytes: 60,
+        };
+        let writer = RollingLogWriter::open_with_policy(logs_dir.clone(), policy, clock).unwrap();
+
+        for batch in 1..=5 {
+            let line = format!("batch-{batch:02}-{}\n", "y".repeat(40));
+            assert_eq!(line.len(), 50);
+            writer.write_record(line.as_bytes());
+            assert!(
+                total_managed_log_bytes(&logs_dir) <= policy.total_size_cap_bytes,
+                "cap exceeded at batch {batch}"
+            );
         }
         writer.flush();
 
-        // Total size across active + rotated files must stay bounded near total_size_cap_bytes.
-        let mut total = 0u64;
-        let mut archive_count = 0usize;
-        for entry in fs::read_dir(&logs_dir).unwrap().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let len = entry.metadata().unwrap().len();
-            total += len;
-            if parse_rotated_archive_name(&name).is_some() {
-                archive_count += 1;
-            }
-        }
+        // After 5 batches (4 rollovers), active has batch-05 and the two retained archives must
+        // be the newest two (batch-03 and batch-04), never losing batch-04 to a reused seq=0 name.
         assert!(
-            total <= policy.total_size_cap_bytes,
-            "total log bytes {total} exceeded cap {}",
-            policy.total_size_cap_bytes
+            fs::read_to_string(logs_dir.join(LOG_FILE_NAME))
+                .unwrap()
+                .contains("batch-05")
         );
-        assert!(archive_count >= 1, "expected at least one rotated archive");
-        assert!(logs_dir.join(LOG_FILE_NAME).is_file());
+        let mut retained_archives: Vec<(u32, String)> = fs::read_dir(&logs_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let (_, seq) = parse_rotated_archive_name(&name)?;
+                let content = fs::read_to_string(entry.path()).unwrap();
+                Some((seq, content))
+            })
+            .collect();
+        retained_archives.sort_by_key(|(seq, _)| *seq);
+
+        assert_eq!(retained_archives.len(), 2);
+        assert!(
+            retained_archives[0].1.contains("batch-03"),
+            "expected batch-03 in oldest retained archive, got {:?}",
+            retained_archives
+        );
+        assert!(
+            retained_archives[1].1.contains("batch-04"),
+            "expected batch-04 in newest retained archive, got {:?}",
+            retained_archives
+        );
     }
 
     #[test]
