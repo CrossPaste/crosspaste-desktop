@@ -14,6 +14,7 @@ test-support = []
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = { workspace = true }
+crosspaste-cli-protocol = { path = "../crosspaste-cli-protocol" }
 crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-mcp = { path = "../crosspaste-mcp" }

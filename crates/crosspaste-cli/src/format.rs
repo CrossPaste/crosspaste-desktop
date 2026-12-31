@@ -8,10 +8,10 @@ use std::io::{self, BufRead, IsTerminal};
 use std::path::Path;
 use std::process::Command;
 
-use crosspaste_core::time::now_epoch_millis;
 use unicode_width::UnicodeWidthChar;
 
-use crosspaste_app::cli::api::CliPasteSummaryDto;
+use crosspaste_cli_protocol::api::CliPasteSummaryDto;
+use crosspaste_cli_protocol::time::now_epoch_millis;
 
 /// Strips C0/C1 control characters and DEL so pasteboard-derived text can never inject terminal
 /// escape sequences.

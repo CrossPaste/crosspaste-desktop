@@ -2,8 +2,7 @@
 //!
 //! Peer names and IDs arrive from the LAN and are only length-checked, so printed as is they
 //! could carry escape sequences the terminal would act on (OSC 52 writes the clipboard, others
-//! retitle or redraw the window) or bidi overrides that make the line read differently. The UI
-//! renders text and needs none of this; the interim headless commands print to a terminal.
+//! retitle or redraw the window) or bidi overrides that make the line read differently.
 
 use std::borrow::Cow;
 

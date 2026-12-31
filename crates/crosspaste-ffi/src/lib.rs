@@ -8,6 +8,7 @@ uniffi::setup_scaffolding!();
 
 mod card_display;
 mod devices;
+mod direct_cli;
 mod editor;
 mod error;
 mod extensions;
@@ -29,6 +30,7 @@ mod updates;
 
 pub use card_display::*;
 pub use devices::*;
+pub use direct_cli::*;
 pub use editor::*;
 pub use error::*;
 pub use extensions::*;

@@ -112,6 +112,10 @@ pub use color::{
     source_icon_side_card_display_size, source_icon_side_card_request_size,
     source_icon_trim_crop_rect, source_icon_trim_request_size,
 };
+pub use crosspaste_app::cli::direct::{
+    DIRECT_EXIT_ERROR, DIRECT_EXIT_OK, DIRECT_EXIT_USAGE, SEND_FILE_USAGE, run_headless,
+    run_headless_exit_code, run_send_file, run_send_file_exit_code,
+};
 pub use crosspaste_app::paste::DroppedPastePayload;
 pub use crosspaste_app::plugin::PluginEnableApproval;
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};

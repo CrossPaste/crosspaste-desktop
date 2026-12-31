@@ -18,7 +18,7 @@ pub const LEGACY_CONFIG_FILE_NAME: &str = "appConfig.json";
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 /// Default sync listener port (matching Kotlin `DesktopAppConfig.port`).
-pub const DEFAULT_PORT: u16 = 13129;
+pub const DEFAULT_PORT: u16 = crosspaste_cli_protocol::manual_add::DEFAULT_PORT;
 
 /// Default height in logical units of the bottom horizontal search window.
 pub const DEFAULT_SEARCH_WINDOW_HEIGHT: i32 = 332;

@@ -40,14 +40,18 @@ jobs:
         run: python3 -m unittest discover -s .github/scripts -p "test_*.py"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy -p crosspaste-cli --no-default-features --all-targets -- -D warnings
       # macOS has no C toolchain that runs here, so the whole graph cannot be linted for it.
-      # Lint the crate that carries the `#[cfg(target_os = "macos")]` modules; the macOS code
-      # in other crates is verified on a real Mac, not in CI (see CLAUDE.md).
+      # Lint the crate that carries the `#[cfg(target_os = "macos")]` modules and the thin CLI
+      # (zero C dependencies); other macOS code is verified on a real Mac (see CLAUDE.md).
       - run: cargo clippy --all-targets -p crosspaste-platform --target aarch64-apple-darwin -- -D warnings
+      - run: cargo clippy -p crosspaste-cli --no-default-features --lib --bins --target aarch64-apple-darwin -- -D warnings
       - run: cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      - run: cargo clippy -p crosspaste-cli --no-default-features --lib --bins --target x86_64-pc-windows-gnu -- -D warnings
       # `apps/linux` is excluded from `default-members` so local macOS/Windows `cargo test` runs
       # do not require GTK4 headers; check it explicitly on the Linux runner so Dependabot and
       # `crosspaste-ui-core` changes cannot silently break the Linux shell.
       - run: cargo clippy -p crosspaste-linux --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo test -p crosspaste-cli --no-default-features
       - run: cargo test -p crosspaste-linux

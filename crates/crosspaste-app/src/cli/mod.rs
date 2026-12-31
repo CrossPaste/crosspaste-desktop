@@ -2,10 +2,12 @@
 //! (Windows), 1:1 port of Kotlin `com.crosspaste.cli.*`.
 
 pub mod api;
+pub mod direct;
 pub mod editor;
 pub mod endpoint;
 pub mod image_transcoder;
 pub mod pairing;
+pub mod pin_display;
 pub mod routing;
 pub mod server;
 pub mod watch;

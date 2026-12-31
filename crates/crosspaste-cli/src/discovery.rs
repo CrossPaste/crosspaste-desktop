@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crosspaste_app::cli::CliEndpoint;
-use crosspaste_app::cli::api::{CLI_DEV_ENDPOINT_FILE_NAME, CLI_ENDPOINT_FILE_NAME, CliStatusDto};
-use crosspaste_app::paths::{installed_default_user_dir, user_data_dir_override};
+use crosspaste_cli_protocol::api::{
+    CLI_DEV_ENDPOINT_FILE_NAME, CLI_ENDPOINT_FILE_NAME, CliStatusDto,
+};
+use crosspaste_cli_protocol::endpoint::CliEndpoint;
+use crosspaste_cli_protocol::paths::{installed_default_user_dir, user_data_dir_override};
 
 use crate::transport::CliClient;
 
@@ -376,7 +378,7 @@ pub(crate) fn resolve_linux_gui_launch_spec(
     appdir: Option<&std::ffi::OsStr>,
     extract_env: Option<&std::ffi::OsStr>,
 ) -> Option<LinuxGuiLaunchSpec> {
-    let persistent = crosspaste_app::app_startup::resolve_linux_persistent_executable_info(
+    let persistent = crosspaste_cli_protocol::linux_exec::resolve_linux_persistent_executable_info(
         resolved_exe,
         appimage,
         appdir,
@@ -406,7 +408,7 @@ pub(crate) fn resolve_linux_gui_launch_spec(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn resolve_linux_gui_binary_from_exe(resolved_exe: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_linux_gui_binary_from_exe(resolved_exe: &Path) -> Option<PathBuf> {
     let bin_dir = resolved_exe.parent()?;
     // Linux GUI shell binary is `crosspaste-linux`. Never fall back to the CLI binary itself.
     for ancestor in [

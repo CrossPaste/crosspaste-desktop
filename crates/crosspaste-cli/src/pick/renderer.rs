@@ -688,7 +688,7 @@ fn footer_line(width: usize, style: StylePalette) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crosspaste_app::cli::api::CliPasteSummaryDto;
+    use crosspaste_cli_protocol::api::CliPasteSummaryDto;
 
     use super::super::fuzzy::fuzzy_match;
     use super::*;
