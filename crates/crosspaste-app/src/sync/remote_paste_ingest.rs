@@ -32,8 +32,8 @@ use crate::striped_mutex::StripedMutex;
 
 use super::files_index::validate_file_transfer_metadata;
 use super::paste_receive::{
-    PasteDisposition, bind_peer, bind_peer_identity, classify, non_file_limit_bytes,
-    store_live_discard, store_live_sanitized, strip_unsyncable_file_companions,
+    PasteDisposition, bind_peer_identity, classify, non_file_limit_bytes, store_live_discard,
+    store_live_sanitized, strip_unsyncable_file_companions,
 };
 use super::paste_sync_queue::PasteSyncQueue;
 use super::paste_sync_service::policy::{
@@ -167,10 +167,11 @@ pub struct NoOpRemoteIngestGuard;
 
 impl RemoteIngestGuard for NoOpRemoteIngestGuard {}
 
-/// Binds an incoming [`PasteData`] to its transport-authenticated [`RemoteOrigin`] identity,
-/// marks `remote = true`, and sanitizes native clipboard formats.
+/// Binds an incoming [`PasteData`] to its transport-authenticated [`RemoteOrigin`] identity and
+/// marks `remote = true` without touching native clipboard formats (each ingress path sanitizes
+/// native formats once with its own budget on the appropriate thread).
 pub fn bind_authenticated_remote_identity(paste: &mut PasteData, origin: &RemoteOrigin) {
-    bind_peer(paste, origin.app_instance_id());
+    bind_peer_identity(paste, origin.app_instance_id());
 }
 
 /// Normalizes and bounds incoming relay-seen peer IDs.
@@ -372,7 +373,7 @@ impl RemotePasteIngest {
         seen: BTreeSet<String>,
     ) -> Result<Option<i64>, Code> {
         let max_non_file_bytes = self.live_max_non_file_bytes();
-        bind_peer_identity(&mut paste, origin.app_instance_id());
+        bind_authenticated_remote_identity(&mut paste, &origin);
         strip_unsyncable_file_companions(&mut paste);
         sanitize_native_formats_in_paste_with_non_file_limit(&mut paste, max_non_file_bytes);
         let source = origin.app_instance_id().to_owned();
@@ -460,7 +461,7 @@ impl RemotePasteIngest {
         paste: &mut PasteData,
         origin: &RemoteOrigin,
     ) -> Result<LiveFileAdmission, Code> {
-        bind_peer_identity(paste, origin.app_instance_id());
+        bind_authenticated_remote_identity(paste, origin);
         let peer = origin.app_instance_id();
         let remote_id = paste.id;
         if remote_id <= 0 {
@@ -660,7 +661,7 @@ pub(super) fn receive_pull_batch_blocking(
     let mut clipboard_paste = None;
     for (index, mut paste) in pastes.into_iter().enumerate() {
         let is_newest = index + 1 == len;
-        bind_peer_identity(&mut paste, origin.app_instance_id());
+        bind_authenticated_remote_identity(&mut paste, origin);
         paste.create_time = first_time + index as i64;
         strip_unsyncable_file_companions(&mut paste);
         sanitize_native_formats_in_paste_with_non_file_limit(&mut paste, max_non_file_bytes);
