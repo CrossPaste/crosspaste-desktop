@@ -12,6 +12,28 @@ final class AppLifecycleAndPasteActionTests: XCTestCase {
         XCTAssertTrue(LaunchOptions.parse(arguments: ["CrossPaste", "--other", "--minimize"]).startMinimized)
     }
 
+    func testDirectCliRunnerParsesHeadlessAndSendFileArguments() {
+        XCTAssertNil(DirectCliRunner.parse(arguments: ["CrossPaste"]))
+        XCTAssertNil(DirectCliRunner.parse(arguments: ["CrossPaste", "--minimize"]))
+        XCTAssertEqual(DirectCliRunner.parse(arguments: ["CrossPaste", "--headless"]), .headless)
+        XCTAssertEqual(
+            DirectCliRunner.parse(arguments: ["CrossPaste", "send-file", "42", "phone"]),
+            .sendFile(pasteId: 42, peerId: "phone")
+        )
+        XCTAssertEqual(
+            DirectCliRunner.parse(arguments: ["CrossPaste", "send-file", "0", "phone"]),
+            .invalidSendFileUsage
+        )
+        XCTAssertEqual(
+            DirectCliRunner.parse(arguments: ["CrossPaste", "send-file", "42", "  "]),
+            .invalidSendFileUsage
+        )
+        XCTAssertEqual(
+            DirectCliRunner.parse(arguments: ["CrossPaste", "send-file", "42"]),
+            .invalidSendFileUsage
+        )
+    }
+
     func testLaunchOptionsDetectsLoginItemAppleEvent() {
         XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(appleEvent: nil))
 

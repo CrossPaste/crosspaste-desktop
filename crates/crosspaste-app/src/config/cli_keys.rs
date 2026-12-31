@@ -1,9 +1,7 @@
 //! Canonical dotted config key paths, legacy flat camelCase aliases, validation, and human-
 //! readable flattening for `crosspaste config` CLI commands (`GET /cli/config`, `PUT /cli/config`).
 
-use std::collections::BTreeMap;
-
-use serde_json::Value;
+pub use crosspaste_cli_protocol::config_keys::flatten_config_json;
 
 use crate::clean::CLEAN_TIME_OPTIONS;
 use crate::paste::source_exclusion::DesktopSourceExclusionService;
@@ -527,39 +525,6 @@ pub fn apply_cli_config_set(
 
 /// Flattens a JSON config object into sorted dotted paths for human-readable `crosspaste config`
 /// output, omitting `schemaVersion` and empty nested platform containers.
-pub fn flatten_config_json(root: &serde_json::Map<String, Value>) -> BTreeMap<String, Value> {
-    let mut out = BTreeMap::new();
-    flatten_into("", root, &mut out);
-    out
-}
-
-fn flatten_into(
-    prefix: &str,
-    map: &serde_json::Map<String, Value>,
-    out: &mut BTreeMap<String, Value>,
-) {
-    for (key, value) in map {
-        if prefix.is_empty() && key == "schemaVersion" {
-            continue;
-        }
-        let path = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
-        match value {
-            Value::Object(nested) => {
-                if !nested.is_empty() {
-                    flatten_into(&path, nested, out);
-                }
-            }
-            other => {
-                out.insert(path, other.clone());
-            }
-        }
-    }
-}
-
 fn is_known_canonical_key(key: &str) -> bool {
     matches!(
         key,

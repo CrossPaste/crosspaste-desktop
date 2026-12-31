@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crosspaste_app::cli::api::{
+use crosspaste_cli_protocol::api::{
     CLI_API_VERSION, CliConfigSetRequest, CliMessageDto, CliStatusDto, CliTagCreateRequest,
     CliTagDto,
 };
@@ -211,7 +211,7 @@ pub(super) async fn cmd_config(ctx: CliRunContext, args: ConfigArgs) -> u8 {
                 } else {
                     println!("Configuration:");
                     println!();
-                    let flat = crosspaste_app::config::cli_keys::flatten_config_json(&config);
+                    let flat = crosspaste_cli_protocol::config_keys::flatten_config_json(&config);
                     let max_len = flat.keys().map(String::len).max().unwrap_or(0);
                     for (k, v) in flat {
                         let rendered = match v {

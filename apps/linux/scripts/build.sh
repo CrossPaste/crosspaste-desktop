@@ -204,8 +204,8 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
     echo "==> Building crosspaste-linux (${PROFILE})..."
     (cd "${REPO_ROOT}" && cargo build -p crosspaste-linux "${CARGO_FLAGS[@]}")
 
-    echo "==> Building crosspaste CLI (${PROFILE})..."
-    (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste "${CARGO_FLAGS[@]}")
+    echo "==> Building thin crosspaste CLI (${PROFILE})..."
+    (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --no-default-features --bin crosspaste "${CARGO_FLAGS[@]}")
 fi
 
 TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"

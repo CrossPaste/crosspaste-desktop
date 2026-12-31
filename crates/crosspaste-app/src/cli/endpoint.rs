@@ -7,25 +7,11 @@ use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::api::{CLI_DEV_ENDPOINT_FILE_NAME, CLI_ENDPOINT_FILE_NAME};
+pub use crosspaste_cli_protocol::endpoint::CliEndpoint;
 
-/// Discovery record written atomically by the running app once its CLI socket is ready and
-/// deleted on shutdown.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliEndpoint {
-    pub pid: i64,
-    pub socket_path: String,
-    pub api_version: i32,
-    pub app_instance_id: String,
-    /// Per-instance bearer secret required when serving over loopback TCP (Windows).
-    /// Omitted on Unix domain sockets where filesystem permissions enforce user isolation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_token: Option<String>,
-}
+use super::api::{CLI_DEV_ENDPOINT_FILE_NAME, CLI_ENDPOINT_FILE_NAME};
 
 /// Resolves the secondary `cli-endpoint.dev.json` pointer path for development (debug) builds
 /// running against the repository's `.dev-data` directory, or `None` in release builds / isolated

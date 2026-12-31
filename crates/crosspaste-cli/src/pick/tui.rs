@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crosspaste_app::cli::api::{CliPasteDetailDto, CliPasteListDto, CliPasteSummaryDto};
-use crosspaste_app::cli::image_transcoder::CliRawImage;
+use crosspaste_cli_protocol::api::{CliPasteDetailDto, CliPasteListDto, CliPasteSummaryDto};
+use crosspaste_cli_protocol::image::CliRawImage;
 
 use super::model::{PickEffect, PickFilters, PickState, to_pick_action};
 use super::renderer::{

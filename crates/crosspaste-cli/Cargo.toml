@@ -5,19 +5,26 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "CrossPaste CLI client, interactive picker TUI, and headless binary"
+description = "CrossPaste CLI client, interactive picker TUI, and optional embedded headless binary"
 
 [[bin]]
 name = "crosspaste"
 path = "src/main.rs"
 
+[features]
+# Embeds `crosspaste-app` directly so `cargo run -p crosspaste-cli -- --headless` and standalone
+# headless builds work without a sibling GUI package. Desktop packaging scripts build with
+# `--no-default-features` to ship a thin CLI client (~2 MiB) that delegates `--headless` and
+# `send-file` to the sibling host binary or FFI library.
+default = ["embedded-daemon"]
+embedded-daemon = ["dep:crosspaste-app", "dep:tracing", "dep:tracing-subscriber"]
+
 [dependencies]
 base64 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
-crosspaste-app = { path = "../crosspaste-app" }
-crosspaste-core = { path = "../crosspaste-core" }
-crosspaste-crypto = { path = "../crosspaste-crypto" }
+crosspaste-app = { path = "../crosspaste-app", optional = true }
+crosspaste-cli-protocol = { path = "../crosspaste-cli-protocol" }
 form_urlencoded = "1"
 http = "1"
 http-body-util = "0.1"
@@ -27,18 +34,27 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 crosspaste-app = { path = "../crosspaste-app", features = ["test-support"] }
+crosspaste-core = { path = "../crosspaste-core" }
+crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-platform = { path = "../crosspaste-platform" }
 tokio = { workspace = true, features = ["test-util"] }

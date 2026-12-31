@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
 
-use crosspaste_app::cli::api::{
+use crosspaste_cli_protocol::api::{
     CliDeviceAddRequest, CliDeviceAddResultDto, CliDeviceDto, CliMessageDto, CliNearbyDeviceDto,
     CliPairCancelRequest, CliPairInitiateRequest, CliPairSessionDto, CliPairSubmitRequest,
     CliPairSubmitResultDto, CliPairTokenDto,

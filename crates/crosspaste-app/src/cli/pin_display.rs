@@ -1,25 +1,19 @@
-//! Interim headless stand-in for the acceptor's PIN cards (Kotlin `PairingV3TokenCards`): the
+//! Headless stand-in for the acceptor's PIN cards (Kotlin `PairingV3TokenCards`): the
 //! headless service prints each incoming pairing v3 session's PIN to stdout, so a peer can pair
-//! with this device, as the initiator, before the UI exists. Kotlin's CLI exposes the same PINs
-//! to the local user (`CliPairingService.v3AcceptorRequests`). Replaced by the UI.
+//! with this device as the initiator without a GUI window.
 //!
-//! Only the acceptor's own PIN is printed, as the screen would show it; it never reaches the
-//! network or the log. The peer's name comes from the network and is printed terminal-safe.
-//!
-//! There is no local way to reopen the acceptance window yet (Kotlin's Add Device screen or
-//! `crosspaste token --wait`), so a window locked by spent proof failures stays locked until the
-//! service restarts.
+//! Only the acceptor's own PIN is printed; it never reaches the network or the log. The peer's
+//! name comes from the network and is printed terminal-safe.
 
 use std::collections::HashMap;
 use std::io::Write;
 
+use crosspaste_cli_protocol::terminal_text::terminal_safe;
 use crosspaste_crypto::pairing::PakeRole;
 use tokio::sync::watch;
 
-use crosspaste_app::pairing::session::PairingSessionUiState;
-use crosspaste_app::pairing::session_state::PairingSessionState;
-
-use crate::terminal_text::terminal_safe;
+use crate::pairing::session::PairingSessionUiState;
+use crate::pairing::session_state::PairingSessionState;
 
 /// What was last announced for one session: its PIN generation, or its terminal state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

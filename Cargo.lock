@@ -733,6 +733,7 @@ version = "3.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "crosspaste-cli-protocol",
  "crosspaste-core",
  "crosspaste-crypto",
  "crosspaste-mcp",
@@ -779,6 +780,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "crosspaste-app",
+ "crosspaste-cli-protocol",
  "crosspaste-core",
  "crosspaste-crypto",
  "crosspaste-platform",
@@ -796,6 +798,15 @@ dependencies = [
  "tracing-subscriber",
  "unicode-width",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "crosspaste-cli-protocol"
+version = "3.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -842,6 +853,8 @@ name = "crosspaste-ffi"
 version = "3.0.1"
 dependencies = [
  "crosspaste-ui-core",
+ "tracing",
+ "tracing-subscriber",
  "uniffi",
 ]
 
