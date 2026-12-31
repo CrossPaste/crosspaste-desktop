@@ -17,7 +17,7 @@ path = "src/main.rs"
 # `--no-default-features` to ship a thin CLI client (~2 MiB) that delegates `--headless` and
 # `send-file` to the sibling host binary or FFI library.
 default = ["embedded-daemon"]
-embedded-daemon = ["dep:crosspaste-app", "dep:tracing", "dep:tracing-subscriber"]
+embedded-daemon = ["dep:crosspaste-app"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -34,8 +34,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
-tracing = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, optional = true }
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]

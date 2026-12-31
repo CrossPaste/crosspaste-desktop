@@ -245,7 +245,9 @@ public final class SettingsStore: ObservableObject {
             applySnapshot(next, enforceMonotonicRevision: true)
             return true
         } catch {
-            lastErrorMessage = CrossPasteErrorFormatter.describe(error)
+            let message = CrossPasteErrorFormatter.describe(error)
+            ShellLogger.warn("SettingsStore", "Failed to update settings: \(message)")
+            lastErrorMessage = message
             return false
         }
     }

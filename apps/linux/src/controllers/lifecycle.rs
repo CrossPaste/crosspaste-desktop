@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crosspaste_ui_core::{AppHost, SyncStatus, UiError};
+use tracing::{error, info, warn};
 
 /// High-level host lifecycle state presented to the GTK shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,9 +171,17 @@ impl<H: LifecycleHost> AppLifecycleController<H> {
                     };
 
                     if should_discard {
+                        info!(
+                            "Discarding newly started host because shutdown was already requested"
+                        );
                         started.shutdown();
                         on_state(HostLifecycleState::Stopped);
                     } else {
+                        info!(
+                            app_instance_id = %app_instance_id,
+                            ?sync_status,
+                            "Linux host lifecycle transitioned to Running"
+                        );
                         on_state(HostLifecycleState::Running {
                             sync_status,
                             app_instance_id,
@@ -180,6 +189,10 @@ impl<H: LifecycleHost> AppLifecycleController<H> {
                     }
                 }
                 Err(UiError::AlreadyRunning { running_pid }) => {
+                    warn!(
+                        ?running_pid,
+                        "Another CrossPaste instance is already running"
+                    );
                     state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -187,6 +200,7 @@ impl<H: LifecycleHost> AppLifecycleController<H> {
                     on_state(HostLifecycleState::AlreadyRunning { running_pid });
                 }
                 Err(err) => {
+                    error!(error = %err, "Linux host startup failed");
                     state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())

@@ -349,6 +349,10 @@ public final class GlobalHotKeyManager {
         }
         guard installEventHandlerIfNeeded() else {
             failedActions = Set(specs.map(\.0))
+            ShellLogger.warn(
+                "GlobalHotKeyManager",
+                "Failed to install Carbon hotkey event handler; \(failedActions.count) shortcut(s) unavailable"
+            )
             return
         }
 
@@ -357,12 +361,16 @@ public final class GlobalHotKeyManager {
                 registeredActions.insert(action)
             } else {
                 failedActions.insert(action)
-                fputs(
-                    "CrossPaste: failed to register global hotkey for \(action.localizationKey)\n",
-                    stderr
+                ShellLogger.warn(
+                    "GlobalHotKeyManager",
+                    "Failed to register global hotkey for \(action.localizationKey) (keyCode=\(spec.keyCode), modifiers=\(spec.modifiers))"
                 )
             }
         }
+        ShellLogger.debug(
+            "GlobalHotKeyManager",
+            "Synced Carbon hotkeys (registered=\(registeredActions.count), failed=\(failedActions.count))"
+        )
     }
 
     private func installEventHandlerIfNeeded() -> Bool {

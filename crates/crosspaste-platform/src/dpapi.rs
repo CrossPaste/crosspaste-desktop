@@ -26,7 +26,9 @@ pub fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
         )
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        tracing::warn!(error = %err, "Windows DPAPI CryptProtectData failed");
+        return Err(err);
     }
     Ok(take(output))
 }
@@ -47,7 +49,9 @@ pub fn unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
         )
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        tracing::warn!(error = %err, "Windows DPAPI CryptUnprotectData failed");
+        return Err(err);
     }
     Ok(take(output))
 }

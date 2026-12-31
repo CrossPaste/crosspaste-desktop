@@ -24,6 +24,7 @@ mod host;
 pub mod i18n;
 mod image_size;
 pub mod layout_metrics;
+pub mod logging;
 mod model;
 pub mod network_interfaces;
 pub mod network_profile;
@@ -239,6 +240,10 @@ pub use layout_metrics::{
     scrollbar_content_offset_for_thumb, scrollbar_should_show_thumb,
     search_window_top_bar_column_widths, theme_mode_slider_index, theme_mode_slider_thumb_offset_x,
     vertical_scrollbar_wheel_step_dip,
+};
+pub use logging::{
+    ShellLogLevel, current_log_file_path, init_early_stderr_logging, record_shell_crash_log,
+    shell_log,
 };
 pub use model::{
     ConnectedDeviceViewModel, DEFAULT_HISTORY_LIMIT, DEFAULT_SEARCH_WINDOW_HEIGHT, HistoryCursor,

@@ -440,6 +440,7 @@ impl PluginsService {
                 }
             }
             PluginExecutionOutcome::Failed { plugin_name, kind } => {
+                tracing::warn!(plugin = %plugin_name, failure = ?kind, "Plugin execution failed");
                 let detail = match kind {
                     PluginFailureKind::TimedOut => {
                         self.localization.translate("plugin_timed_out", &[])

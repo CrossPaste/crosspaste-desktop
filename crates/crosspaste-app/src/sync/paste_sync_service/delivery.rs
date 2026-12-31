@@ -51,6 +51,12 @@ impl PasteSyncService {
         if pending.is_empty() {
             return Ok(());
         }
+        tracing::debug!(
+            paste_id,
+            paste_type = paste.paste_type,
+            target_count = pending.len(),
+            "Starting local paste sync fan-out"
+        );
         // Every candidate of this round counts as seen, including ones reached in an earlier
         // attempt, so a receiver never relays back to them (Kotlin `SyncPasteTaskExecutor`).
         let Some(seen) = build_local_seen_set(
@@ -85,13 +91,21 @@ impl PasteSyncService {
                             ?error,
                             "Local paste sync rejected (non-retriable)"
                         );
+                    } else if attempt + 1 >= MAX_SYNC_ATTEMPTS {
+                        tracing::warn!(
+                            paste_id,
+                            peer = %peer_id,
+                            attempts = MAX_SYNC_ATTEMPTS,
+                            ?error,
+                            "Local paste sync failed after max retries"
+                        );
                     } else {
                         tracing::debug!(
                             paste_id,
                             peer = %peer_id,
                             attempt = attempt + 1,
                             ?error,
-                            "Local paste sync failed"
+                            "Local paste sync failed; will retry"
                         );
                     }
                 }
@@ -194,6 +208,12 @@ impl PasteSyncService {
                 "Sync blocked by configured content type or file size policy",
             ));
         }
+        tracing::info!(
+            paste_id,
+            peer,
+            paste_type = paste.paste_type,
+            "Sending paste to peer"
+        );
         self.send(paste, info, &[self.local_id.clone(), peer.to_owned()])
             .await
     }

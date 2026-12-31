@@ -259,6 +259,8 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
             return;
         }
 
+        ShellLogger.Info("AppShellCoordinator", "Shutting down Windows shell coordinator and host");
+
         // AppDomain.ProcessExit runs on a non-UI thread; only touch WinUI controls/timers when
         // executing on the UI dispatcher thread to avoid RPC_E_WRONG_THREAD (0x8001010E).
         var onUiThread = false;
@@ -732,10 +734,13 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
                 break;
 
             case HostLifecycleState.Running running:
+                var isFirstLaunch = _lifecycle.ActiveHost?.IsFirstLaunch() ?? false;
+                ShellLogger.Info(
+                    "AppShellCoordinator",
+                    $"Host running (appInstanceId={running.AppInstanceId}, firstLaunch={isFirstLaunch}, startMinimized={_launchOptions.StartMinimized}, syncStatus={running.SyncStatus})");
                 AttachStoresToActiveHost(running.SyncStatus);
                 InstallPlatformHooks();
                 ApplyAllShellVisuals();
-                var isFirstLaunch = _lifecycle.ActiveHost?.IsFirstLaunch() ?? false;
                 if (!_launchOptions.StartMinimized)
                 {
                     FirstLaunchHandler.HandleFirstLaunch(
@@ -756,6 +761,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
                 var pidText = string.IsNullOrEmpty(already.RunningPid)
                     ? "Another CrossPaste instance is already running."
                     : $"Another CrossPaste instance is already running (PID {already.RunningPid}).";
+                ShellLogger.Info("AppShellCoordinator", $"Exiting duplicate instance: {pidText}");
                 if (!_launchOptions.StartMinimized)
                 {
                     Win32Interop.ShowWindow(_searchWindow.Hwnd, Win32Interop.SwHide);
@@ -765,8 +771,13 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
                 break;
 
             case HostLifecycleState.Failed failed:
+                ShellLogger.Error("AppShellCoordinator", $"Startup failed: {failed.Message}");
+                var crashPath = ShellLogger.RecordCrashLog($"Windows startup failed: {failed.Message}");
+                var dialogText = string.IsNullOrEmpty(crashPath)
+                    ? failed.Message
+                    : $"{failed.Message}\n\nDetails were written to:\n{crashPath}";
                 Win32Interop.ShowWindow(_searchWindow.Hwnd, Win32Interop.SwHide);
-                Win32Interop.ShowErrorMessageBox(0, "CrossPaste", failed.Message);
+                Win32Interop.ShowErrorMessageBox(0, "CrossPaste", dialogText);
                 QuitApplication();
                 break;
 
@@ -797,9 +808,9 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
                     {
                         host.NotifyNetworkChanged();
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // Ignore errors while host is transitioning or shutting down.
+                        ShellLogger.Debug("AppShellCoordinator", $"NotifyNetworkChanged skipped: {ex.Message}");
                     }
                 },
                 onSystemWake: () =>
@@ -808,9 +819,9 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
                     {
                         host.NotifySystemWake();
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // Ignore errors while host is transitioning or shutting down.
+                        ShellLogger.Debug("AppShellCoordinator", $"NotifySystemWake skipped: {ex.Message}");
                     }
                 });
             SyncPastePanelSettings();
@@ -829,6 +840,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
 
     private void RecoverFromMigrationFailure(string errorMessage)
     {
+        ShellLogger.Warn("AppShellCoordinator", $"Recovering host after storage migration failure: {errorMessage}");
         _trayController.DismissFirstLaunchTrayGuide();
         _searchWindow.HideBubbleForRecovery();
         _pastePanelController.HidePanel();
