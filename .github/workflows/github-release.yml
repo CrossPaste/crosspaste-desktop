@@ -186,6 +186,7 @@ jobs:
             --bucket "${BUCKET}"
             --exclude-store-packages
             --github-assets-dir github-release-assets
+            --clean
             --files-out verified-files.txt
           )
           if [[ "${REQUIRE_ALL}" == "true" ]]; then

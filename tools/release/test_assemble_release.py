@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -825,6 +826,7 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         self.assertIn("verify-release-downloads", gh_rel_text)
         self.assertIn("--exclude-store-packages", gh_rel_text)
         self.assertIn("--github-assets-dir github-release-assets", gh_rel_text)
+        self.assertIn("--clean", gh_rel_text)
         self.assertIn('ASSET_PATHS+=("github-release-assets/${fname}")', gh_rel_text)
         self.assertIn("render-release-notes", gh_rel_text)
         self.assertIn("staging-complete", gh_rel_text)
@@ -1167,7 +1169,44 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
                 0,
             )
 
-            # Overlapping --github-assets-dir and --release-dir must fail closed.
+            # Overlapping --github-assets-dir with --release-dir, --manifest/staging tree (including
+            # sibling packages/), or cwd must fail closed even when --clean is passed, without
+            # deleting any existing files.
+            for forbidden_dir in (
+                release_dir,
+                out / "site-staging",
+                out / "site-staging" / "packages",
+                Path.cwd(),
+            ):
+                self.assertNotEqual(
+                    ar.main(
+                        [
+                            "verify-release-downloads",
+                            "--release-dir",
+                            str(release_dir),
+                            "--manifest",
+                            str(manifest_path),
+                            "--full-version",
+                            "3.0.0.1",
+                            "--channel",
+                            "production",
+                            "--exclude-store-packages",
+                            "--github-assets-dir",
+                            str(forbidden_dir),
+                            "--clean",
+                        ]
+                    ),
+                    0,
+                    f"Expected --github-assets-dir={forbidden_dir} to be rejected",
+                )
+            self.assertTrue(manifest_path.is_file())
+            self.assertTrue((out / "site-staging" / "packages").is_dir())
+
+            # Pre-existing --github-assets-dir must fail closed unless --clean is passed.
+            existing_dir = tmp / "existing-assets"
+            existing_dir.mkdir()
+            sentinel = existing_dir / "keep.txt"
+            sentinel.write_text("keep", encoding="utf-8")
             self.assertNotEqual(
                 ar.main(
                     [
@@ -1182,11 +1221,45 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
                         "production",
                         "--exclude-store-packages",
                         "--github-assets-dir",
-                        str(release_dir),
+                        str(existing_dir),
                     ]
                 ),
                 0,
             )
+            self.assertTrue(sentinel.is_file())
+
+            # Passing --clean replaces an existing non-overlapping directory cleanly, and works
+            # in the flat github-release.yml workspace layout where staged-manifest.json sits next
+            # to downloaded-release/ and github-release-assets/.
+            flat_workspace = tmp / "runner-workspace"
+            flat_workspace.mkdir()
+            flat_manifest = flat_workspace / "staged-manifest.json"
+            shutil.copy2(manifest_path, flat_manifest)
+            flat_gh_assets = flat_workspace / "github-release-assets"
+            flat_gh_assets.mkdir()
+            (flat_gh_assets / "stale.txt").write_text("stale", encoding="utf-8")
+            self.assertEqual(
+                ar.main(
+                    [
+                        "verify-release-downloads",
+                        "--release-dir",
+                        str(release_dir),
+                        "--manifest",
+                        str(flat_manifest),
+                        "--full-version",
+                        "3.0.0.1",
+                        "--channel",
+                        "production",
+                        "--exclude-store-packages",
+                        "--github-assets-dir",
+                        str(flat_gh_assets),
+                        "--clean",
+                    ]
+                ),
+                0,
+            )
+            self.assertFalse((flat_gh_assets / "stale.txt").exists())
+            self.assertTrue((flat_gh_assets / "checksum.txt").is_file())
 
             # Clean GitHub Release staging excludes unsigned Store packages while preserving OSS.
             self.assertEqual(
@@ -1313,7 +1386,8 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
             self.assertIn("`linux, macos, windows` (2 downloadable artifact(s) + `checksum.txt`)", preview_notes)
 
             # With --exclude-store-packages, Store-only MSIX packages are omitted from the count
-            # and Windows installation guidance is appended.
+            # and Windows installation guidance reflects only actual manifest artifacts without
+            # claiming unverified Authenticode signing or unbuilt architectures.
             manifest_with_store = tmp / "manifest-store.json"
             manifest_with_store.write_text(
                 json.dumps(
@@ -1321,10 +1395,11 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
                         "platforms": ["linux", "macos", "windows"],
                         "release": {
                             "checksum.txt": {"size": 10, "sha256": "0" * 64},
-                            "CrossPaste-3.0.1-windows-x64-setup.exe": {"size": 20, "sha256": "1" * 64},
-                            "crosspaste-3.0.1-store.x64.msix": {"size": 30, "sha256": "2" * 64},
-                            "crosspaste-3.0.1-store.arm64.msix": {"size": 31, "sha256": "3" * 64},
-                            "crosspaste-3.0.1-store.msixbundle": {"size": 60, "sha256": "4" * 64},
+                            f"CrossPaste-{ws_version}-windows-x64-setup.exe": {"size": 20, "sha256": "1" * 64},
+                            f"crosspaste-{ws_version}-1-windows-amd64.zip": {"size": 25, "sha256": "5" * 64},
+                            f"crosspaste-{ws_version}-store.x64.msix": {"size": 30, "sha256": "2" * 64},
+                            f"crosspaste-{ws_version}-store.arm64.msix": {"size": 31, "sha256": "3" * 64},
+                            f"crosspaste-{ws_version}-store.msixbundle": {"size": 60, "sha256": "4" * 64},
                         },
                     }
                 ),
@@ -1340,13 +1415,13 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
                 exclude_store_packages=True,
             )
             self.assertIn(
-                "`linux, macos, windows` (1 downloadable artifact(s) + `checksum.txt`)",
+                "`linux, macos, windows` (2 downloadable artifact(s) + `checksum.txt`)",
                 filtered_notes,
             )
-            self.assertIn(
-                f"CrossPaste-{ws_version}-windows-{{x64,arm64}}-setup.exe",
-                filtered_notes,
-            )
+            self.assertIn(f"`CrossPaste-{ws_version}-windows-x64-setup.exe`", filtered_notes)
+            self.assertIn(f"`crosspaste-{ws_version}-1-windows-amd64.zip`", filtered_notes)
+            self.assertNotIn("arm64-setup.exe", filtered_notes)
+            self.assertNotIn("signed `CrossPaste", filtered_notes)
             self.assertIn("Microsoft Store", filtered_notes)
 
             # Missing changelog section must fail.

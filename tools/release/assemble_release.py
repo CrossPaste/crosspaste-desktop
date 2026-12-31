@@ -1035,6 +1035,10 @@ def plan_github_release(
     )
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return a == b or a in b.parents or b in a.parents
+
+
 def verify_release_downloads(
     *,
     release_dir: Path,
@@ -1045,6 +1049,7 @@ def verify_release_downloads(
     require_all_platforms: bool = False,
     exclude_store_packages: bool = False,
     github_assets_dir: Path | None = None,
+    clean: bool = False,
 ) -> list[str]:
     """Verify OSS-downloaded flat release artifacts against staged manifest.json and checksum.txt.
 
@@ -1146,16 +1151,42 @@ def verify_release_downloads(
                 f"Refusing to overwrite symlink --github-assets-dir: {github_assets_dir}"
             )
         resolved_release = release_dir.resolve()
+        resolved_manifest = manifest_path.resolve()
+        resolved_cwd = Path.cwd().resolve()
         resolved_github = github_assets_dir.resolve()
-        if (
-            resolved_github == resolved_release
-            or resolved_release in resolved_github.parents
-            or resolved_github in resolved_release.parents
-        ):
+        if _paths_overlap(resolved_github, resolved_release):
             raise ValueError(
                 f"--github-assets-dir ({github_assets_dir}) must not overlap --release-dir ({release_dir})."
             )
+        if _paths_overlap(resolved_github, resolved_manifest):
+            raise ValueError(
+                f"--github-assets-dir ({github_assets_dir}) must not overlap --manifest ({manifest_path})."
+            )
+        # If manifest lives inside an assembled `site-staging/meta/manifest.json` tree, protect the
+        # entire `site-staging/` tree (including sibling `packages/`) without blocking sibling dirs
+        # in a flat runner workspace where `staged-manifest.json` sits directly in cwd.
+        staging_root = resolved_manifest.parent.parent
+        if (
+            resolved_manifest.parent.name == "meta"
+            and (staging_root / "staging-complete").is_file()
+            and _paths_overlap(resolved_github, staging_root)
+        ):
+            raise ValueError(
+                f"--github-assets-dir ({github_assets_dir}) must not overlap staging tree ({staging_root})."
+            )
+        if resolved_github == resolved_cwd or resolved_github in resolved_cwd.parents:
+            raise ValueError(
+                f"--github-assets-dir ({github_assets_dir}) must not target the current working directory or its ancestors."
+            )
         if github_assets_dir.exists():
+            if not github_assets_dir.is_dir():
+                raise NotADirectoryError(
+                    f"--github-assets-dir exists and is not a directory: {github_assets_dir}"
+                )
+            if not clean:
+                raise FileExistsError(
+                    f"--github-assets-dir already exists: {github_assets_dir} (pass --clean to replace it)."
+                )
             shutil.rmtree(github_assets_dir)
         github_assets_dir.mkdir(parents=True)
         for name in selected_non_checksum:
@@ -1246,21 +1277,44 @@ def render_github_release_notes(
         platform_list = manifest.get("platforms") or []
         platforms = ", ".join(platform_list)
         release_files = manifest.get("release") or {}
-        artifact_count = sum(
-            1
+        public_files = sorted(
+            name
             for name in release_files
             if name != "checksum.txt"
             and not (exclude_store_packages and is_store_only_release_artifact(name))
         )
+        artifact_count = len(public_files)
         if platforms:
             verification_lines.append(
                 f"- Platforms included: `{platforms}` ({artifact_count} downloadable artifact(s) + `checksum.txt`)."
             )
         if exclude_store_packages and "windows" in platform_list:
-            verification_lines.append(
-                f"- Windows installation: use the signed `CrossPaste-{clean_version}-windows-{{x64,arm64}}-setup.exe` "
-                "installer or portable `.zip` from this release, or install the MSIX package from the Microsoft Store."
-            )
+            win_installers = [
+                name
+                for name in public_files
+                if "windows" in name.lower() and name.lower().endswith((".exe", ".msi"))
+            ]
+            win_portables = [
+                name
+                for name in public_files
+                if "windows" in name.lower() and name.lower().endswith(".zip")
+            ]
+            win_parts: list[str] = []
+            if win_installers:
+                listed_installers = ", ".join(f"`{name}`" for name in win_installers)
+                win_parts.append(f"an installer ({listed_installers})")
+            if win_portables:
+                listed_portables = ", ".join(f"`{name}`" for name in win_portables)
+                win_parts.append(f"a portable archive ({listed_portables})")
+            if win_parts:
+                verification_lines.append(
+                    f"- Windows installation: use {' or '.join(win_parts)} from this release, "
+                    "or install from the Microsoft Store."
+                )
+            else:
+                verification_lines.append(
+                    "- Windows installation: install from the Microsoft Store."
+                )
     sections.append("\n".join(verification_lines))
 
     return "\n\n".join(sections).rstrip() + "\n"
@@ -1321,6 +1375,7 @@ def cmd_verify_release_downloads(args: argparse.Namespace) -> int:
         require_all_platforms=args.require_all_platforms,
         exclude_store_packages=args.exclude_store_packages,
         github_assets_dir=Path(args.github_assets_dir) if args.github_assets_dir else None,
+        clean=args.clean,
     )
     if args.files_out:
         Path(args.files_out).write_text("".join(f"{name}\n" for name in files), encoding="utf-8")
@@ -1454,6 +1509,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver_dl.add_argument(
         "--github-assets-dir",
         help="Optional clean output directory populated with filtered GitHub Release assets and a matching checksum.txt.",
+    )
+    p_ver_dl.add_argument(
+        "--clean",
+        action="store_true",
+        help="Remove an existing --github-assets-dir before staging filtered GitHub Release assets.",
     )
     p_ver_dl.add_argument("--files-out", help="Optional output file listing verified filenames (one per line).")
     p_ver_dl.set_defaults(func=cmd_verify_release_downloads)
