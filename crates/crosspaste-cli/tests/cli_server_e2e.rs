@@ -1700,7 +1700,7 @@ mod unix_pair_pty_tests {
     use crosspaste_app::cli::CliEndpoint;
     use crosspaste_app::cli::api::{
         CLI_API_VERSION, CLI_ENDPOINT_FILE_NAME, CliMessageDto, CliPairCancelRequest,
-        CliPairSessionDto, CliStatusDto,
+        CliPairSessionDto, CliPairSubmitResultDto, CliStatusDto,
     };
 
     struct PtyPair {
@@ -1749,6 +1749,27 @@ mod unix_pair_pty_tests {
 
             PtyPair { master, slave }
         }
+    }
+
+    fn set_tty_echo(pty: &PtyPair, enabled: bool) {
+        use std::os::fd::AsRawFd;
+        let mut tio = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        assert_eq!(
+            unsafe { libc::tcgetattr(pty.slave.as_raw_fd(), tio.as_mut_ptr()) },
+            0,
+            "tcgetattr on PTY slave failed"
+        );
+        let mut tio = unsafe { tio.assume_init() };
+        if enabled {
+            tio.c_lflag |= libc::ECHO;
+        } else {
+            tio.c_lflag &= !libc::ECHO;
+        }
+        assert_eq!(
+            unsafe { libc::tcsetattr(pty.slave.as_raw_fd(), libc::TCSANOW, &tio) },
+            0,
+            "tcsetattr on PTY slave failed"
+        );
     }
 
     fn tty_echo_enabled(pty: &PtyPair) -> bool {
@@ -2002,5 +2023,165 @@ mod unix_pair_pty_tests {
         );
 
         server_task.abort();
+    }
+
+    fn wait_for_prompt_count(pty: &mut PtyPair, output: &mut String, expected_count: usize) {
+        let needle = "Enter the PIN (input hidden, q to cancel):";
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            drain_master(&mut pty.master, output);
+            if output.matches(needle).count() >= expected_count && !tty_echo_enabled(pty) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "timed out waiting for {expected_count} hidden PIN prompt(s) with ECHO disabled; echo={}, output={output:?}",
+            tty_echo_enabled(pty)
+        );
+    }
+
+    fn start_retry_pair_daemon(
+        rt: &tokio::runtime::Runtime,
+        dir: &std::path::Path,
+        session_id: &'static str,
+        submit_entered: Arc<tokio::sync::Notify>,
+        submit_release: Arc<tokio::sync::Notify>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (port, task) = rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let app = axum::Router::new()
+                .route(
+                    "/cli/status",
+                    axum::routing::get(|| async {
+                        axum::Json(CliStatusDto {
+                            app_version: "3.0.0".into(),
+                            app_instance_id: "pty-retry-daemon".into(),
+                            api_version: CLI_API_VERSION,
+                            port: 13129,
+                            pasteboard_listening: false,
+                            device_count: 0,
+                            paste_count: 0,
+                        })
+                    }),
+                )
+                .route(
+                    "/cli/pair/initiate",
+                    axum::routing::post(move || async move {
+                        axum::Json(CliPairSessionDto {
+                            session_id: session_id.to_owned(),
+                            app_instance_id: "peer-1".into(),
+                            device_name: "Peer Device".into(),
+                            credential_type: "V3_PIN".into(),
+                            peer_fingerprint: Some("ABCD-1234".into()),
+                            pin_expires_at: None,
+                        })
+                    }),
+                )
+                .route(
+                    "/cli/pair/submit",
+                    axum::routing::post(move || {
+                        let submit_entered = submit_entered.clone();
+                        let submit_release = submit_release.clone();
+                        async move {
+                            submit_entered.notify_one();
+                            submit_release.notified().await;
+                            axum::Json(CliPairSubmitResultDto {
+                                paired: false,
+                                retryable: true,
+                                message: "Incorrect PIN. Try again.".into(),
+                            })
+                        }
+                    }),
+                );
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (port, task)
+        });
+        let endpoint = CliEndpoint {
+            pid: i64::from(std::process::id()),
+            socket_path: format!("tcp://127.0.0.1:{port}"),
+            api_version: CLI_API_VERSION,
+            app_instance_id: "pty-retry-daemon".into(),
+            auth_token: None,
+        };
+        std::fs::write(
+            dir.join(CLI_ENDPOINT_FILE_NAME),
+            serde_json::to_string(&endpoint).unwrap(),
+        )
+        .unwrap();
+        task
+    }
+
+    #[test]
+    fn unix_pair_sigterm_during_retry_restores_current_prompt_echo_state() {
+        for (initial_echo, retry_echo, session_id) in [
+            (false, true, "sess-pty-retry-off-to-on"),
+            (true, false, "sess-pty-retry-on-to-off"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let submit_entered = Arc::new(tokio::sync::Notify::new());
+            let submit_release = Arc::new(tokio::sync::Notify::new());
+            let server_task = start_retry_pair_daemon(
+                &rt,
+                dir.path(),
+                session_id,
+                submit_entered.clone(),
+                submit_release.clone(),
+            );
+
+            let mut pty = open_pty_pair();
+            set_tty_echo(&pty, initial_echo);
+            assert_eq!(tty_echo_enabled(&pty), initial_echo);
+
+            let mut child = spawn_pair_on_pty(dir.path(), &pty);
+            let mut output = String::new();
+            wait_for_prompt_count(&mut pty, &mut output, 1);
+
+            // Submit a 6-digit PIN and pause inside `/cli/pair/submit` so we can deterministically
+            // flip the TTY ECHO bit before the retry prompt starts.
+            pty.master.write_all(b"111111\n").unwrap();
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), submit_entered.notified())
+                    .await
+                    .expect("expected first PIN attempt to reach /cli/pair/submit");
+            });
+
+            set_tty_echo(&pty, retry_echo);
+            assert_eq!(tty_echo_enabled(&pty), retry_echo);
+            submit_release.notify_one();
+
+            // Wait for the retry prompt (and for the CLI to have entered `read_line_no_echo_tty`
+            // with ECHO cleared). When `retry_echo` is false, wait briefly after the prompt text
+            // appears so `sigaction` installation completes before sending `SIGTERM`.
+            wait_for_prompt_count(&mut pty, &mut output, 2);
+            if !retry_echo {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            let pid = child.id() as libc::pid_t;
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            let status = wait_for_child_exit(&mut child, &mut pty, &mut output);
+
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGTERM),
+                "case ({initial_echo} -> {retry_echo}): expected SIGTERM, got {status:?}; output={output:?}"
+            );
+            assert_eq!(
+                tty_echo_enabled(&pty),
+                retry_echo,
+                "case ({initial_echo} -> {retry_echo}): SIGTERM during retry must restore the second prompt's ECHO state"
+            );
+
+            server_task.abort();
+        }
     }
 }

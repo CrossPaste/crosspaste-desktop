@@ -249,28 +249,14 @@ pub enum HiddenLineRead {
 
 #[cfg(unix)]
 mod unix_hidden_input {
-    use std::cell::UnsafeCell;
     use std::io;
     use std::mem::MaybeUninit;
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     use super::HiddenLineRead;
 
-    const ECHO_STATE_UNINIT: u8 = 0;
-    const ECHO_STATE_WRITING: u8 = 1;
-    const ECHO_STATE_READY: u8 = 2;
-
-    struct SyncTermios(UnsafeCell<MaybeUninit<libc::termios>>);
-    // SAFETY: Written at most once by the single thread that transitions `ECHO_STATE` from
-    // `ECHO_STATE_UNINIT` to `ECHO_STATE_WRITING`, published via `Release` store of
-    // `ECHO_STATE_READY`, and only read after observing `ECHO_STATE_READY` with `Acquire`
-    // ordering. Never mutated again after `ECHO_STATE_READY`.
-    unsafe impl Sync for SyncTermios {}
-
     static ECHO_GUARD_LOCK: Mutex<()> = Mutex::new(());
-    static ECHO_SAVED_TERMIOS: SyncTermios = SyncTermios(UnsafeCell::new(MaybeUninit::uninit()));
-    static ECHO_STATE: AtomicU8 = AtomicU8::new(ECHO_STATE_UNINIT);
     static ECHO_RESTORE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static ECHO_SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
     static ECHO_WAKE_PIPE: OnceLock<Option<(libc::c_int, libc::c_int)>> = OnceLock::new();
@@ -334,17 +320,29 @@ mod unix_hidden_input {
         }
     }
 
+    /// Restores only the `libc::ECHO` flag on `STDIN_FILENO` using async-signal-safe
+    /// `tcgetattr`/`tcsetattr` so unrelated terminal attributes changed between prompts are
+    /// never overwritten by a stale snapshot.
+    unsafe fn restore_stdin_echo_bit() -> bool {
+        // SAFETY: `tcgetattr` and `tcsetattr` are POSIX async-signal-safe.
+        unsafe {
+            let mut tio = MaybeUninit::<libc::termios>::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, tio.as_mut_ptr()) != 0 {
+                return false;
+            }
+            let mut tio = tio.assume_init();
+            tio.c_lflag |= libc::ECHO;
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio) == 0
+        }
+    }
+
     extern "C" fn echo_signal_handler(sig: libc::c_int) {
-        // Async-signal-safe calls only: atomic loads/stores, tcsetattr, write, sigaction,
-        // sigemptyset, sigaddset, pthread_sigmask, raise.
-        if ECHO_RESTORE_ACTIVE.load(Ordering::Acquire)
-            && ECHO_STATE.load(Ordering::Acquire) == ECHO_STATE_READY
-        {
-            // SAFETY: `ECHO_STATE == ECHO_STATE_READY` guarantees `ECHO_SAVED_TERMIOS` was
-            // initialized before being published with `Release` ordering and is never mutated.
+        // Async-signal-safe calls only: atomic loads/stores, tcgetattr, tcsetattr, write,
+        // sigaction, sigemptyset, sigaddset, pthread_sigmask, raise.
+        if ECHO_RESTORE_ACTIVE.load(Ordering::Acquire) {
+            // SAFETY: `restore_stdin_echo_bit` only invokes POSIX async-signal-safe functions.
             unsafe {
-                let ptr = (*ECHO_SAVED_TERMIOS.0.get()).as_ptr();
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, ptr);
+                let _ = restore_stdin_echo_bit();
             }
         }
         if sig == libc::SIGINT {
@@ -415,7 +413,9 @@ mod unix_hidden_input {
         fn drop(&mut self) {
             if self.echo_disabled {
                 unsafe {
-                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
+                    if !restore_stdin_echo_bit() {
+                        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
+                    }
                 }
             }
             for (sig, prev) in [
@@ -441,27 +441,12 @@ mod unix_hidden_input {
             return HiddenLineRead::EofOrError;
         }
         let orig = unsafe { termios.assume_init() };
-        if ECHO_STATE
-            .compare_exchange(
-                ECHO_STATE_UNINIT,
-                ECHO_STATE_WRITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            // SAFETY: Exclusive write guaranteed by `UNINIT -> WRITING` CAS; readers only access
-            // `ECHO_SAVED_TERMIOS` after observing `ECHO_STATE_READY`.
-            unsafe {
-                (*ECHO_SAVED_TERMIOS.0.get()).write(orig);
-            }
-            ECHO_STATE.store(ECHO_STATE_READY, Ordering::Release);
-        }
+        let had_echo = (orig.c_lflag & libc::ECHO) != 0;
 
         let wake_read_fd = wake_pipe().map(|(read_fd, _)| read_fd).unwrap_or(-1);
         drain_wake_pipe(wake_read_fd);
         ECHO_SIGINT_RECEIVED.store(false, Ordering::Release);
-        ECHO_RESTORE_ACTIVE.store(true, Ordering::Release);
+        ECHO_RESTORE_ACTIVE.store(had_echo, Ordering::Release);
 
         // Install signal handlers before clearing `ECHO` so there is no window where a signal
         // can terminate the process while echo is disabled.
@@ -485,13 +470,15 @@ mod unix_hidden_input {
             return HiddenLineRead::Interrupted;
         }
 
-        let mut hidden = orig;
-        hidden.c_lflag &= !libc::ECHO;
-        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) } != 0 {
-            eprintln!("Error: unable to disable terminal echo for hidden PIN input.");
-            return HiddenLineRead::EofOrError;
+        if had_echo {
+            let mut hidden = orig;
+            hidden.c_lflag &= !libc::ECHO;
+            if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) } != 0 {
+                eprintln!("Error: unable to disable terminal echo for hidden PIN input.");
+                return HiddenLineRead::EofOrError;
+            }
+            guard.echo_disabled = true;
         }
-        guard.echo_disabled = true;
 
         let mut bytes = Vec::new();
         let nfds: libc::nfds_t = if wake_read_fd >= 0 { 2 } else { 1 };
