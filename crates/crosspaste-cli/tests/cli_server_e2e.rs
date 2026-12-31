@@ -1686,3 +1686,321 @@ fn devices_add_and_pair_address_cli_validation_and_old_daemon_handling() {
 
     v4_task.abort();
 }
+
+#[cfg(unix)]
+mod unix_pair_pty_tests {
+    use std::ffi::CStr;
+    use std::io::{Read, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use crosspaste_app::cli::CliEndpoint;
+    use crosspaste_app::cli::api::{
+        CLI_API_VERSION, CLI_ENDPOINT_FILE_NAME, CliMessageDto, CliPairCancelRequest,
+        CliPairSessionDto, CliStatusDto,
+    };
+
+    struct PtyPair {
+        master: std::fs::File,
+        slave: OwnedFd,
+    }
+
+    static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+
+    fn open_pty_pair() -> PtyPair {
+        use std::os::fd::AsRawFd;
+        let _guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let master_fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master_fd >= 0, "posix_openpt failed");
+            let master = std::fs::File::from_raw_fd(master_fd);
+            assert_eq!(libc::grantpt(master.as_raw_fd()), 0, "grantpt failed");
+            assert_eq!(libc::unlockpt(master.as_raw_fd()), 0, "unlockpt failed");
+            let slave_name = libc::ptsname(master.as_raw_fd());
+            assert!(!slave_name.is_null(), "ptsname failed");
+            let slave_fd = libc::open(
+                CStr::from_ptr(slave_name).as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY,
+            );
+            assert!(slave_fd >= 0, "open(slave) failed");
+            let slave = OwnedFd::from_raw_fd(slave_fd);
+
+            for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                assert!(flags >= 0);
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC), 0);
+            }
+            let mflags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+            assert!(mflags >= 0);
+            assert_eq!(
+                libc::fcntl(master.as_raw_fd(), libc::F_SETFL, mflags | libc::O_NONBLOCK),
+                0
+            );
+
+            // Ensure baseline TTY starts with ECHO and ISIG enabled.
+            let mut tio = std::mem::MaybeUninit::<libc::termios>::zeroed();
+            assert_eq!(libc::tcgetattr(slave.as_raw_fd(), tio.as_mut_ptr()), 0);
+            let mut tio = tio.assume_init();
+            tio.c_lflag |= libc::ECHO | libc::ICANON | libc::ISIG;
+            assert_eq!(libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &tio), 0);
+
+            PtyPair { master, slave }
+        }
+    }
+
+    fn tty_echo_enabled(pty: &PtyPair) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut tio = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        // On Linux, `tcgetattr(slave)` stays valid while the parent holds the slave FD open.
+        // On macOS/BSD, exiting the session leader revokes the slave vnode (`EIO`), while
+        // `tcgetattr(master)` still reads the PTY line discipline's final termios flags.
+        let rc = unsafe { libc::tcgetattr(pty.slave.as_raw_fd(), tio.as_mut_ptr()) };
+        if rc != 0 {
+            let master_rc = unsafe { libc::tcgetattr(pty.master.as_raw_fd(), tio.as_mut_ptr()) };
+            assert_eq!(
+                master_rc,
+                0,
+                "tcgetattr failed on both PTY slave and master: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let tio = unsafe { tio.assume_init() };
+        (tio.c_lflag & libc::ECHO) != 0
+    }
+
+    fn drain_master(master: &mut std::fs::File, out: &mut String) {
+        let mut buf = [0u8; 512];
+        loop {
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn spawn_pair_on_pty(dir: &std::path::Path, pty: &PtyPair) -> std::process::Child {
+        let bin = env!("CARGO_BIN_EXE_crosspaste");
+        let stdin_fd = pty.slave.try_clone().unwrap();
+        let stdout_fd = pty.slave.try_clone().unwrap();
+        let stderr_fd = pty.slave.try_clone().unwrap();
+
+        let mut cmd = Command::new(bin);
+        cmd.env("CROSSPASTE_USER_DATA_DIR", dir)
+            .env("NO_COLOR", "1")
+            .args(["pair", "--target", "peer-1"])
+            .stdin(Stdio::from(stdin_fd))
+            .stdout(Stdio::from(stdout_fd))
+            .stderr(Stdio::from(stderr_fd));
+        // SAFETY: `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe and establish the PTY
+        // slave on fd 0 as the child's controlling terminal so `0x03` delivers real `SIGINT`.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0 as libc::c_int) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().expect("spawn crosspaste pair on PTY")
+    }
+
+    fn start_mock_pair_daemon(
+        rt: &tokio::runtime::Runtime,
+        dir: &std::path::Path,
+        session_id: &'static str,
+    ) -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let cancelled = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancelled_for_route = cancelled.clone();
+        let (port, task) = rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let app = axum::Router::new()
+                .route(
+                    "/cli/status",
+                    axum::routing::get(|| async {
+                        axum::Json(CliStatusDto {
+                            app_version: "3.0.0".into(),
+                            app_instance_id: "pty-test-daemon".into(),
+                            api_version: CLI_API_VERSION,
+                            port: 13129,
+                            pasteboard_listening: false,
+                            device_count: 0,
+                            paste_count: 0,
+                        })
+                    }),
+                )
+                .route(
+                    "/cli/pair/initiate",
+                    axum::routing::post(move || async move {
+                        axum::Json(CliPairSessionDto {
+                            session_id: session_id.to_owned(),
+                            app_instance_id: "peer-1".into(),
+                            device_name: "Peer Device".into(),
+                            credential_type: "V3_PIN".into(),
+                            peer_fingerprint: Some("ABCD-1234".into()),
+                            pin_expires_at: None,
+                        })
+                    }),
+                )
+                .route(
+                    "/cli/pair/cancel",
+                    axum::routing::post(
+                        move |axum::Json(req): axum::Json<CliPairCancelRequest>| {
+                            let cancelled = cancelled_for_route.clone();
+                            async move {
+                                cancelled.lock().unwrap().push(req.session_id);
+                                axum::Json(CliMessageDto {
+                                    message: "Cancelled.".into(),
+                                })
+                            }
+                        },
+                    ),
+                );
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (port, task)
+        });
+        let endpoint = CliEndpoint {
+            pid: i64::from(std::process::id()),
+            socket_path: format!("tcp://127.0.0.1:{port}"),
+            api_version: CLI_API_VERSION,
+            app_instance_id: "pty-test-daemon".into(),
+            auth_token: None,
+        };
+        std::fs::write(
+            dir.join(CLI_ENDPOINT_FILE_NAME),
+            serde_json::to_string(&endpoint).unwrap(),
+        )
+        .unwrap();
+        (cancelled, task)
+    }
+
+    fn wait_for_hidden_pin_prompt(pty: &mut PtyPair, output: &mut String) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            drain_master(&mut pty.master, output);
+            if output.contains("Enter the PIN (input hidden, q to cancel):")
+                && !tty_echo_enabled(pty)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "timed out waiting for hidden PIN prompt with ECHO disabled; echo={}, output={output:?}",
+            tty_echo_enabled(pty)
+        );
+    }
+
+    fn wait_for_child_exit(
+        child: &mut std::process::Child,
+        pty: &mut PtyPair,
+        output: &mut String,
+    ) -> std::process::ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            drain_master(&mut pty.master, output);
+            if let Some(status) = child.try_wait().unwrap() {
+                drain_master(&mut pty.master, output);
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("timed out waiting for crosspaste pair to exit; output={output:?}");
+    }
+
+    #[test]
+    fn unix_pair_ctrl_c_restores_tty_echo_cancels_session_and_exits_130() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (cancelled, server_task) = start_mock_pair_daemon(&rt, dir.path(), "sess-pty-sigint");
+
+        let mut pty = open_pty_pair();
+        assert!(tty_echo_enabled(&pty));
+
+        let mut child = spawn_pair_on_pty(dir.path(), &pty);
+        let mut output = String::new();
+        wait_for_hidden_pin_prompt(&mut pty, &mut output);
+
+        // Send Ctrl+C (ETX) through the PTY master to deliver real kernel SIGINT.
+        pty.master.write_all(&[0x03]).unwrap();
+        let status = wait_for_child_exit(&mut child, &mut pty, &mut output);
+
+        assert_eq!(
+            status.code(),
+            Some(130),
+            "expected exit code 130 on Ctrl+C, got {status:?}; output={output:?}"
+        );
+        assert!(
+            tty_echo_enabled(&pty),
+            "TTY ECHO must be restored after Ctrl+C during hidden PIN input"
+        );
+        assert!(
+            output.contains("Pairing cancelled."),
+            "expected cancellation notice in output: {output:?}"
+        );
+        assert_eq!(
+            cancelled.lock().unwrap().as_slice(),
+            &["sess-pty-sigint".to_owned()],
+            "CLI must cancel the remote pairing session on Ctrl+C"
+        );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn unix_pair_sigterm_restores_tty_echo_and_reraises_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_cancelled, server_task) = start_mock_pair_daemon(&rt, dir.path(), "sess-pty-sigterm");
+
+        let mut pty = open_pty_pair();
+        assert!(tty_echo_enabled(&pty));
+
+        let mut child = spawn_pair_on_pty(dir.path(), &pty);
+        let mut output = String::new();
+        wait_for_hidden_pin_prompt(&mut pty, &mut output);
+
+        let pid = child.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let status = wait_for_child_exit(&mut child, &mut pty, &mut output);
+
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "expected SIGTERM termination status, got {status:?}; output={output:?}"
+        );
+        assert!(
+            tty_echo_enabled(&pty),
+            "TTY ECHO must be restored after SIGTERM during hidden PIN input"
+        );
+
+        server_task.abort();
+    }
+}
