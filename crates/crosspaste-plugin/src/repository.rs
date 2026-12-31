@@ -10,10 +10,13 @@ use crosspaste_storage::plugin::{PluginState, PluginStateDao};
 use tokio::sync::{Mutex, watch};
 
 use super::compatibility::{PluginEnvironment, PluginProblem, check_plugin_compatibility};
+use super::executor::is_symlink_or_reparse_point;
 use super::manifest::{PluginManifest, PluginPlatform};
 use super::requirements::{find_missing_executables, plugin_extra_path_dirs};
 
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
+/// Hard byte cap for reading `manifest.json` during background repository scanning.
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// Exact manifest properties the user reviewed and confirmed in the enable dialog.
 ///
@@ -266,7 +269,32 @@ fn scan_plugins(
         Ok(entries) => entries
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
+            .filter(|path| {
+                let Some(file_name) = path.file_name() else {
+                    return false;
+                };
+                let Ok(meta) = std::fs::symlink_metadata(path) else {
+                    return false;
+                };
+                if is_symlink_or_reparse_point(&meta) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Ignoring symbolic link or reparse point in plugins directory"
+                    );
+                    return false;
+                }
+                if !meta.is_dir() {
+                    return false;
+                }
+                if !is_valid_plugin_directory_name(file_name) {
+                    tracing::warn!(
+                        name = %file_name.to_string_lossy(),
+                        "Ignoring hidden or abnormal plugin directory"
+                    );
+                    return false;
+                }
+                true
+            })
             .collect(),
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -323,9 +351,18 @@ fn scan_plugins(
         .collect()
 }
 
+fn is_valid_plugin_directory_name(name: &std::ffi::OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    !text.is_empty() && !text.starts_with('.') && !text.chars().any(char::is_control)
+}
+
 fn read_manifest(directory: &Path) -> Result<PluginManifest, String> {
     let path = directory.join(MANIFEST_FILE_NAME);
-    let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let text =
+        crosspaste_core::file_utils::read_regular_file_to_string_bounded(&path, MAX_MANIFEST_BYTES)
+            .map_err(|error| error.to_string())?;
     serde_json::from_str(&text).map_err(|error| error.to_string())
 }
 
@@ -657,5 +694,125 @@ mod tests {
         );
         repo.reload().await;
         assert_eq!(repo.current_plugins()[0].missing_requirements, vec!["jq"]);
+    }
+
+    #[tokio::test]
+    async fn oversized_manifest_is_rejected_without_loading_into_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        let huge_dir = plugins_dir.join("huge");
+        std::fs::create_dir_all(&huge_dir).unwrap();
+        let oversized = " ".repeat((MAX_MANIFEST_BYTES as usize) + 16);
+        std::fs::write(huge_dir.join(MANIFEST_FILE_NAME), oversized).unwrap();
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let repo = make_repo(dir.path(), dao, Arc::new(|_| Vec::new()));
+        let plugins = repo.reload().await;
+        assert_eq!(plugins.len(), 1);
+        assert!(plugins[0].manifest.is_none());
+        assert!(matches!(
+            plugins[0].problem,
+            Some(PluginProblem::InvalidManifest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn scanner_ignores_hidden_and_abnormal_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        write_plugin(
+            &plugins_dir,
+            "good",
+            "com.example.good",
+            "1.0.0",
+            &[],
+            "macos",
+        );
+        write_plugin(
+            &plugins_dir,
+            ".git",
+            "com.example.git",
+            "1.0.0",
+            &[],
+            "macos",
+        );
+        #[cfg(unix)]
+        {
+            write_plugin(
+                &plugins_dir,
+                "bad\nname",
+                "com.example.ctrl",
+                "1.0.0",
+                &[],
+                "macos",
+            );
+        }
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let repo = make_repo(dir.path(), dao, Arc::new(|_| Vec::new()));
+        let plugins = repo.reload().await;
+        let names: Vec<String> = plugins.iter().map(LocalPlugin::directory_name).collect();
+        assert_eq!(names, vec!["good"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scanner_rejects_symlink_plugin_dirs_symlink_manifests_and_fifo_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        let outside = dir.path().join("outside-plugin");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_manifest = outside.join(MANIFEST_FILE_NAME);
+        std::fs::write(
+            &outside_manifest,
+            r#"{
+              "id": "com.example.outside", "version": "1.0.0", "name": { "en": "Outside" },
+              "pasteTypes": ["text"], "runtime": "process", "output": "notification",
+              "platforms": { "macos": { "command": ["/bin/sh", "run.sh"] } }
+            }"#,
+        )
+        .unwrap();
+
+        // Symlinked plugin directory must be ignored completely.
+        std::os::unix::fs::symlink(&outside, plugins_dir.join("linked-dir")).unwrap();
+
+        // Regular directory with symlinked manifest.json must fail manifest loading.
+        let link_manifest_dir = plugins_dir.join("linked-manifest");
+        std::fs::create_dir_all(&link_manifest_dir).unwrap();
+        std::os::unix::fs::symlink(
+            &outside_manifest,
+            link_manifest_dir.join(MANIFEST_FILE_NAME),
+        )
+        .unwrap();
+
+        // Regular directory with FIFO manifest.json must fail without blocking.
+        let fifo_dir = plugins_dir.join("fifo-manifest");
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(fifo_dir.join(MANIFEST_FILE_NAME))
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let repo = make_repo(dir.path(), dao, Arc::new(|_| Vec::new()));
+        let plugins = repo.reload().await;
+
+        let names: Vec<String> = plugins.iter().map(LocalPlugin::directory_name).collect();
+        assert_eq!(names, vec!["fifo-manifest", "linked-manifest"]);
+        for plugin in &plugins {
+            assert!(plugin.manifest.is_none());
+            assert!(matches!(
+                plugin.problem,
+                Some(PluginProblem::InvalidManifest(_))
+            ));
+        }
     }
 }

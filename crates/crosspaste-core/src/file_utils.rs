@@ -118,6 +118,80 @@ fn is_windows_device_namespace(path: &Path) -> bool {
     )
 }
 
+fn strip_trailing_path_separators(path: &Path) -> std::path::PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Reads a regular, non-symlink UTF-8 file up to `max_bytes`, rejecting symlinks, directories,
+/// FIFOs, device nodes, Windows device-namespace paths, and oversized files.
+pub fn read_regular_file_to_string_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
+    if is_windows_device_namespace(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Special files are not supported: {}", path.display()),
+        ));
+    }
+    let clean_path = strip_trailing_path_separators(path);
+    let metadata = fs::symlink_metadata(&clean_path)?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Symbolic links are not supported: {}", path.display()),
+        ));
+    }
+    if !file_type.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Special files are not supported: {}", path.display()),
+        ));
+    }
+    if metadata.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "File '{}' ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+                path.display(),
+                metadata.len()
+            ),
+        ));
+    }
+    let file = open_regular_file_no_follow(&clean_path)?;
+    let open_meta = file.metadata()?;
+    if !open_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Special files are not supported: {}", path.display()),
+        ));
+    }
+    if open_meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "File '{}' ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+                path.display(),
+                open_meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity((open_meta.len() as usize).min(64 * 1024));
+    let mut limited = io::Read::take(file, max_bytes.saturating_add(1));
+    io::Read::read_to_end(&mut limited, &mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "File '{}' exceeds maximum allowed size ({max_bytes} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(buf).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 /// Bounded, symlink-rejecting variant of [`get_file_info_tree`] for local-IPC/MCP inputs.
 ///
 /// Rejects symbolic links and special files (FIFOs, device nodes, sockets) both at the root and
@@ -136,10 +210,7 @@ pub fn get_file_info_tree_bounded(
     }
     // Strip trailing path separators so POSIX `lstat` does not dereference a trailing-slash
     // symlink (e.g. `/tmp/link_to_dir/`).
-    let root = match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => parent.join(name),
-        _ => path.to_path_buf(),
-    };
+    let root = strip_trailing_path_separators(path);
     let mut walk = BoundedTreeWalk {
         limits,
         entries: 0,
@@ -670,6 +741,57 @@ mod tests {
         assert!(open_regular_file_no_follow(&file_link).is_err());
         if let Ok(fifo_handle) = open_regular_file_no_follow(&fifo_path) {
             assert!(!fifo_handle.metadata().unwrap().file_type().is_file());
+        }
+    }
+
+    #[test]
+    fn read_regular_file_to_string_bounded_enforces_size_and_file_type_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("small.json");
+        fs::write(&file, "hello").unwrap();
+        assert_eq!(
+            read_regular_file_to_string_bounded(&file, 5).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            read_regular_file_to_string_bounded(&file, 4)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let subdir = dir.path().join("dir");
+        fs::create_dir(&subdir).unwrap();
+        assert_eq!(
+            read_regular_file_to_string_bounded(&subdir, 1024)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(
+                read_regular_file_to_string_bounded(&link, 1024)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+
+            let fifo = dir.path().join("pipe.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                read_regular_file_to_string_bounded(&fifo, 1024)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
         }
     }
 }

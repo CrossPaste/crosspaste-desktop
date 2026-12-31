@@ -71,6 +71,9 @@ pub fn find_missing_executables(
     requires
         .iter()
         .filter(|name| {
+            if !is_safe_requirement_entry(name) {
+                return true;
+            }
             let candidates: Vec<PathBuf> = if name.contains('/') || name.contains('\\') {
                 vec![PathBuf::from(name.as_str())]
             } else {
@@ -112,6 +115,45 @@ pub fn find_missing_executables(
         })
         .cloned()
         .collect()
+}
+
+/// Validates a `manifest.platforms.<os>.requires` entry before touching the filesystem so
+/// background scanning of disabled plugins cannot probe UNC/SMB shares, Win32 device paths,
+/// or CWD-relative traversal paths.
+fn is_safe_requirement_entry(name: &str) -> bool {
+    if name.is_empty()
+        || name.trim() != name
+        || name.chars().any(char::is_control)
+        || name == "."
+        || name == ".."
+        || name.starts_with("\\\\")
+        || name.starts_with("//")
+    {
+        return false;
+    }
+    if !name.contains('/') && !name.contains('\\') {
+        return !name.contains(':');
+    }
+    if name.ends_with(['/', '\\']) {
+        return false;
+    }
+    let path = Path::new(name);
+    if !path.is_absolute() {
+        return false;
+    }
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => return false,
+            std::path::Component::Prefix(prefix)
+                if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    // Reject `..` segments even across mixed separators on Unix.
+    !name.split(['/', '\\']).any(|segment| segment == "..")
 }
 
 fn is_executable_file(path: &Path, is_windows: bool) -> bool {
@@ -247,5 +289,37 @@ mod tests {
         let missing =
             find_missing_executables(&["工具".to_owned(), "不存在".to_owned()], &env, true, &[]);
         assert_eq!(missing, vec!["不存在"]);
+    }
+
+    #[test]
+    fn unsafe_requirement_entries_are_rejected_without_filesystem_probing() {
+        let dir = tempfile::tempdir().unwrap();
+        create_file(dir.path(), "tool", true);
+        let env = HashMap::from([("PATH".to_owned(), dir.path().to_string_lossy().into_owned())]);
+
+        let bad_entries: Vec<String> = [
+            "",
+            " ",
+            ".",
+            "..",
+            "../tool",
+            "./tool",
+            "bin/tool",
+            r"\\attacker.invalid\share\tool.exe",
+            "//attacker.invalid/share/tool",
+            r"\\.\pipe\crosspaste",
+            r"\\?\C:\Windows\System32\cmd.exe",
+            r"C:tool.exe",
+            r"\Windows\System32\cmd.exe",
+            "tool\0evil",
+            "tool\nevil",
+            "tool:ads",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let missing = find_missing_executables(&bad_entries, &env, cfg!(windows), &[]);
+        assert_eq!(missing, bad_entries);
     }
 }

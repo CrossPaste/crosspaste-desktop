@@ -58,9 +58,47 @@ pub fn is_valid_url(value: &str) -> bool {
     }
 }
 
+/// Strict `http://` / `https://` URL validator enforcing RFC 2396 character safety, explicit
+/// `http://` or `https://` scheme, non-empty authority (rejecting empty/backslash/dot hosts like
+/// `https:///etc/passwd` or `http://../x`), and valid host syntax.
+pub fn is_valid_http_url(value: &str) -> bool {
+    if value.is_empty() || !has_valid_syntax(value) {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    // Reject empty authority (`https:///path`, `http://`, `https://?q`, `https://#frag`) that
+    // WHATWG URL parsing would otherwise normalize by turning the first path segment into a host.
+    if rest.is_empty() || rest.starts_with(['/', '\\', '?', '#']) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with('@') || authority.starts_with(':') {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(value) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let normalized = domain.strip_suffix('.').unwrap_or(domain);
+            !normalized.is_empty() && !normalized.split('.').any(str::is_empty)
+        }
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => true,
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_valid_url;
+    use super::{is_valid_http_url, is_valid_url};
 
     /// The checks the `url` crate does not make: only the shipped protocols are URLs, and RFC
     /// 2396's character rules hold everywhere (the crate would percent-encode the offenders).
@@ -85,5 +123,58 @@ mod tests {
         assert!(is_valid_url("https://example.com/?q=[1]#top"));
         assert!(is_valid_url("file:///tmp/a.txt"));
         assert!(is_valid_url("mailto:someone@example.com"));
+    }
+
+    #[test]
+    fn strict_http_url_validator_accepts_only_well_formed_http_and_https_urls() {
+        for valid in [
+            "https://crosspaste.com",
+            "https://crosspaste.com/docs?q=a%20b#top",
+            "http://example.com",
+            "HTTP://example.com",
+            "http://localhost:3000/dashboard",
+            "http://127.0.0.1:8080/health",
+            "http://[::1]:8080/health",
+            "https://example.com./path",
+            "https://例子.中国/路径",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+        ] {
+            assert!(is_valid_http_url(valid), "expected valid: {valid:?}");
+        }
+
+        for rejected in [
+            "",
+            "crosspaste.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "ftp://example.com/a",
+            "mailto:a@b.com",
+            "smb://host/share",
+            "http:example.com",
+            "https://",
+            "https:///etc/passwd",
+            "https://?q=1",
+            "https://#frag",
+            "https://@example.com",
+            "https://:80/foo",
+            "https://../etc/passwd",
+            "https://./etc/passwd",
+            "https://a..b/path",
+            "https://.example.com/path",
+            "https://example.com/\nfoo",
+            "https://example.com/a\x00b",
+            "https://example.com/a\tb",
+            "https://example.com/a b",
+            "https://example.com\\..\\secret",
+            "https://example.com:65536/",
+            "https://example.com/%zz",
+            " https://example.com",
+        ] {
+            assert!(
+                !is_valid_http_url(rejected),
+                "expected rejected: {rejected:?}"
+            );
+        }
     }
 }
