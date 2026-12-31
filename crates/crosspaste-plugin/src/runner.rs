@@ -262,7 +262,11 @@ impl ProcessPluginRunner {
             return PluginExecutionOutcome::Cancelled;
         }
         if !result.stderr.trim().is_empty() {
-            tracing::info!(plugin_id, stderr = %result.stderr, "Plugin stderr");
+            tracing::debug!(
+                plugin_id,
+                stderr_bytes = result.stderr.len(),
+                "Plugin wrote to stderr"
+            );
         }
         match result.exit_code {
             None => {

@@ -5,45 +5,11 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
-use std::str::FromStr;
-
-use tracing::level_filters::LevelFilter;
-use tracing_subscriber::filter::Targets;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
-
-/// Initializes stderr tracing for foreground `--headless` runs invoked through `crosspaste-ffi`
-/// (macOS `CrossPaste --headless` and Windows thin `crosspaste-cli.exe --headless`) while keeping
-/// normal GUI runs quiet and avoiding `regex-automata` bloat.
-fn init_headless_tracing() {
-    let (targets, invalid) = match std::env::var("RUST_LOG") {
-        Ok(raw) => match Targets::from_str(&raw) {
-            Ok(targets) => (targets, None),
-            Err(err) => (Targets::new().with_default(LevelFilter::INFO), Some(err)),
-        },
-        Err(std::env::VarError::NotPresent) => {
-            (Targets::new().with_default(LevelFilter::INFO), None)
-        }
-        Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!("Warning: invalid non-UTF-8 RUST_LOG, falling back to info");
-            (Targets::new().with_default(LevelFilter::INFO), None)
-        }
-    };
-
-    let _ = tracing_subscriber::registry()
-        .with(targets)
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
-        .try_init();
-
-    if let Some(err) = invalid {
-        tracing::warn!("invalid RUST_LOG, falling back to info: {err}");
-    }
-}
 
 /// Runs the CrossPaste headless sync daemon in the foreground and returns its process exit code.
 #[uniffi::export]
 pub fn cli_run_headless() -> i32 {
-    init_headless_tracing();
+    crosspaste_ui_core::init_early_stderr_logging();
     crosspaste_ui_core::run_headless_exit_code()
 }
 
@@ -59,7 +25,7 @@ pub fn cli_run_send_file(paste_id: i64, peer_id: String) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn crosspaste_cli_run_headless() -> i32 {
     catch_unwind(|| {
-        init_headless_tracing();
+        crosspaste_ui_core::init_early_stderr_logging();
         crosspaste_ui_core::run_headless_exit_code()
     })
     .unwrap_or(crosspaste_ui_core::DIRECT_EXIT_ERROR)

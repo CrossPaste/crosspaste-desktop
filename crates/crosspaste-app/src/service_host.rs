@@ -139,6 +139,13 @@ pub struct ServiceHostOptions {
     /// `.dev-data` and ignores `storagePath`), and `true` in release builds. Tests may override
     /// this explicitly to exercise migration flows.
     pub allow_storage_migration: bool,
+    /// Whether startup should initialize/attach the global rolling file logger at
+    /// `<user_dir>/logs/crosspaste.log`, install the panic hook, and watch
+    /// `general.enableDebugMode` for live log-level switching.
+    ///
+    /// Defaults to `true` in [`Self::for_mode`]. Unit tests passing custom options set this to
+    /// `false` so isolated test hosts do not contend for the process-global subscriber.
+    pub init_logging: bool,
 }
 
 /// Environment variable that disables OS launch-at-login synchronization when set to `1`,
@@ -165,6 +172,7 @@ impl ServiceHostOptions {
             apply_launch_at_login: mode == LaunchMode::Gui && !auto_start_sync_disabled_by_env(),
             pasteboard: None,
             allow_storage_migration: !cfg!(debug_assertions),
+            init_logging: true,
         }
     }
 }
@@ -181,12 +189,14 @@ pub struct ServiceHost {
     first_launch: bool,
     apply_launch_at_login: bool,
     allow_storage_migration: bool,
+    owns_file_logger: bool,
     sync_state: SyncStartupState,
+    debug_mode_watcher: Option<tokio::task::AbortHandle>,
     // Ordered teardown in `shutdown_with_hook` / `Drop`:
     // 1. `app.shutdown().await` on `runtime`
     // 2. `drop(app)` (releases module-owned handles)
     // 3. `runtime.shutdown_timeout(...)` (drains remaining aborted tasks and closes SQLite)
-    // 4. `app_lock.release_lock()` (releases `app.lock` last)
+    // 4. flush/detach file logger & `app_lock.release_lock()` (releases `app.lock` last)
     app: Option<AppModule>,
     runtime: Option<Runtime>,
     app_lock: Option<AppLock>,
@@ -196,7 +206,17 @@ impl ServiceHost {
     /// Acquires `app.lock`, bootstraps identity/config/key-pair, opens the database, and starts
     /// all services for `mode`.
     pub fn start(mode: LaunchMode) -> Result<Self, ServiceHostError> {
-        let single = bootstrap::bootstrap_single_instance()?;
+        let single = match bootstrap::bootstrap_single_instance() {
+            Ok(single) => single,
+            Err(BootstrapError::AlreadyRunning { running_pid }) => {
+                return Err(ServiceHostError::AlreadyRunning { running_pid });
+            }
+            Err(BootstrapError::Io(error)) => {
+                let summary = format!("CrossPaste failed to bootstrap: {error}");
+                let _ = crate::logging::record_startup_failure(None, &summary);
+                return Err(ServiceHostError::Bootstrap(error));
+            }
+        };
         Self::start_with_single_instance(mode, single)
     }
 
@@ -236,14 +256,46 @@ impl ServiceHost {
         let user_dir = bootstrap.user_dir.clone();
         let data_dir = bootstrap.data_dir.clone();
         let app_instance_id = bootstrap.app_instance_id.clone();
+        let initial_debug_mode = bootstrap.config.general.enable_debug_mode;
+
+        let mut owns_file_logger = false;
+        let attached_log_path = if options.init_logging {
+            let mirror_stderr = mode == LaunchMode::Headless
+                || (cfg!(debug_assertions) && !cfg!(test))
+                || std::env::var_os("RUST_LOG").is_some();
+            match crate::logging::attach_file_logger(&user_dir, initial_debug_mode, mirror_stderr) {
+                Ok(path) => {
+                    owns_file_logger = true;
+                    Some(path)
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Warning: failed to initialize CrossPaste log file in {}: {error}",
+                        crate::paths::logs_dir(&user_dir).display()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let log_path_display = attached_log_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unattached>".to_owned());
 
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
+            os = std::env::consts::OS,
+            arch = std::env::consts::ARCH,
             ?mode,
             first_launch,
+            debug_mode = initial_debug_mode,
             app_instance_id = %app_instance_id,
             user_dir = %user_dir.display(),
             data_dir = %data_dir.display(),
+            log_path = %log_path_display,
             sign_public_key = STANDARD.encode(bootstrap.secure_key_pair.sign_public_key_bytes()),
             crypt_public_key = STANDARD.encode(bootstrap.secure_key_pair.crypt_public_key_bytes()),
             "CrossPaste service host starting"
@@ -252,8 +304,17 @@ impl ServiceHost {
         let runtime = match build_service_runtime() {
             Ok(runtime) => runtime,
             Err(error) => {
+                let err = ServiceHostError::Runtime(error);
+                tracing::error!("{err}");
+                if options.init_logging {
+                    let _ =
+                        crate::logging::record_startup_failure(Some(&user_dir), &err.to_string());
+                    if owns_file_logger {
+                        crate::logging::detach_file_logger();
+                    }
+                }
                 app_lock.release_lock();
-                return Err(ServiceHostError::Runtime(error));
+                return Err(err);
             }
         };
 
@@ -261,9 +322,18 @@ impl ServiceHost {
         let mut app = match AppModule::new_with_pasteboard(bootstrap, pasteboard) {
             Ok(app) => app,
             Err(source) => {
+                let err = ServiceHostError::Database { data_dir, source };
+                tracing::error!("{err}");
+                if options.init_logging {
+                    let _ =
+                        crate::logging::record_startup_failure(Some(&user_dir), &err.to_string());
+                    if owns_file_logger {
+                        crate::logging::detach_file_logger();
+                    }
+                }
                 runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
                 app_lock.release_lock();
-                return Err(ServiceHostError::Database { data_dir, source });
+                return Err(err);
             }
         };
 
@@ -279,13 +349,52 @@ impl ServiceHost {
         let sync_state = match runtime.block_on(app.start_with_mode(mode)) {
             Ok(sync_state) => sync_state,
             Err(error) => {
+                let err = ServiceHostError::Startup(error);
+                tracing::error!("{err}");
+                if options.init_logging {
+                    let _ =
+                        crate::logging::record_startup_failure(Some(&user_dir), &err.to_string());
+                }
                 runtime.block_on(app.shutdown());
                 drop(app);
                 runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+                if owns_file_logger {
+                    crate::logging::detach_file_logger();
+                }
                 app_lock.release_lock();
-                return Err(ServiceHostError::Startup(error));
+                return Err(err);
             }
         };
+
+        // Mirror Kotlin `DesktopCrossPasteLogger`: observe `config.general.enableDebugMode` and
+        // switch live log levels immediately without restarting when toggled via the About logo
+        // multi-tap or `crosspaste config set enableDebugMode ...`.
+        let debug_mode_watcher = if options.init_logging {
+            let mut rx = app.config_manager().subscribe();
+            let mut last_debug = rx.borrow().1.general.enable_debug_mode;
+            Some(
+                runtime
+                    .spawn(async move {
+                        while rx.changed().await.is_ok() {
+                            let next = rx.borrow_and_update().1.general.enable_debug_mode;
+                            if next != last_debug {
+                                last_debug = next;
+                                crate::logging::set_debug_mode(next);
+                            }
+                        }
+                    })
+                    .abort_handle(),
+            )
+        } else {
+            None
+        };
+
+        tracing::info!(
+            ?mode,
+            sync_state = ?sync_state,
+            debug_mode = initial_debug_mode,
+            "CrossPaste service host started"
+        );
 
         Ok(Self {
             mode,
@@ -295,7 +404,9 @@ impl ServiceHost {
             first_launch,
             apply_launch_at_login: options.apply_launch_at_login,
             allow_storage_migration: options.allow_storage_migration,
+            owns_file_logger,
             sync_state,
+            debug_mode_watcher,
             app: Some(app),
             runtime: Some(runtime),
             app_lock: Some(app_lock),
@@ -364,8 +475,17 @@ impl ServiceHost {
         let Some(mut app) = self.app.take() else {
             return Err("service host is already stopped".into());
         };
+        if let Some(watcher) = self.debug_mode_watcher.take() {
+            watcher.abort();
+        }
         let current_storage_root = app.effective_storage_root().to_path_buf();
         let config_manager = app.config_manager().clone();
+
+        tracing::info!(
+            origin = %current_storage_root.display(),
+            target = %target_path.display(),
+            "Stopping services for storage migration"
+        );
 
         if let Some(runtime) = self.runtime.as_ref() {
             runtime.block_on(app.shutdown());
@@ -381,7 +501,19 @@ impl ServiceHost {
             &target_path,
             &config_manager,
         );
+        match &migration_result {
+            Ok(()) => {
+                tracing::info!(target = %target_path.display(), "Storage migration completed")
+            }
+            Err(err) => {
+                tracing::error!(target = %target_path.display(), error = %err, "Storage migration failed")
+            }
+        }
 
+        if self.owns_file_logger {
+            self.owns_file_logger = false;
+            crate::logging::detach_file_logger();
+        }
         if let Some(mut app_lock) = self.app_lock.take() {
             app_lock.release_lock();
         }
@@ -400,6 +532,13 @@ impl ServiceHost {
     }
 
     fn shutdown_with_hook(&mut self, mut on_phase: impl FnMut(ShutdownPhase)) {
+        if let Some(watcher) = self.debug_mode_watcher.take() {
+            watcher.abort();
+        }
+        let had_active_host = self.app.is_some();
+        if had_active_host {
+            tracing::info!(mode = ?self.mode, "CrossPaste service host shutting down");
+        }
         if let Some(mut app) = self.app.take() {
             if let Some(runtime) = self.runtime.as_ref() {
                 runtime.block_on(app.shutdown());
@@ -411,6 +550,13 @@ impl ServiceHost {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
             on_phase(ShutdownPhase::RuntimeStopped);
+        }
+        if had_active_host {
+            tracing::info!(mode = ?self.mode, "CrossPaste service host stopped");
+        }
+        if self.owns_file_logger {
+            self.owns_file_logger = false;
+            crate::logging::detach_file_logger();
         }
         if let Some(mut app_lock) = self.app_lock.take() {
             app_lock.release_lock();
@@ -491,6 +637,7 @@ mod tests {
                 apply_launch_at_login: false,
                 pasteboard: None,
                 allow_storage_migration: !cfg!(debug_assertions),
+                init_logging: false,
             },
         )
     }
@@ -507,6 +654,7 @@ mod tests {
                 apply_launch_at_login: false,
                 pasteboard: None,
                 allow_storage_migration: !cfg!(debug_assertions),
+                init_logging: false,
             },
             |app| app.set_server_port_for_test(override_port),
         )

@@ -176,6 +176,14 @@ fn bootstrap_in(
         OneFilePersist::new(secure_store::encrypt_dir(&user_dir).join(TLS_IDENTITY_FILE_NAME));
     let tls_identity = secure_store::load_or_create_tls_identity(&tls_persist, protector.as_ref())?;
 
+    tracing::debug!(
+        app_instance_id = %app_instance_id,
+        user_dir = %user_dir.display(),
+        data_dir = %data_dir.display(),
+        debug_mode = app_config.general.enable_debug_mode,
+        "Bootstrap completed"
+    );
+
     Ok(Bootstrap {
         user_dir,
         data_dir,

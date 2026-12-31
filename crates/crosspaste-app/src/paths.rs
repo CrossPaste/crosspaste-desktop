@@ -139,6 +139,25 @@ pub fn data_dir(storage_root: &Path) -> PathBuf {
     storage_root.join("data")
 }
 
+/// Directory holding `crosspaste.log`, rotated daily archives, and `startup-failure.log`
+/// (Kotlin `AppFileType.LOG`).
+pub fn logs_dir(user_dir: &Path) -> PathBuf {
+    user_dir.join("logs")
+}
+
+/// Default log file path (`<user_dir>/logs/crosspaste.log`).
+pub fn default_log_file_path() -> io::Result<PathBuf> {
+    Ok(logs_dir(&user_dir()?).join(crate::logging::LOG_FILE_NAME))
+}
+
+/// Fallback log directory used when `user_dir()` itself cannot be resolved during a fatal
+/// pre-bootstrap startup failure (mirrors Kotlin `CrossPaste.startupFailureLogDir`).
+pub fn fallback_logs_dir() -> PathBuf {
+    home_dir()
+        .map(|home| home.join(".crosspaste").join("logs"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("crosspaste-logs"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

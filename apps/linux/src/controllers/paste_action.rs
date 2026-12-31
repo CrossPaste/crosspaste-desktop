@@ -213,6 +213,10 @@ impl PasteInjector for X11PasteInjector {
         if portal.press_and_release_x11_keycodes(keycodes) {
             Ok(())
         } else {
+            tracing::warn!(
+                keycode_count = keycodes.len(),
+                "RemoteDesktop portal rejected or failed to deliver synthetic paste keystroke"
+            );
             Err("RemoteDesktop portal rejected or failed to deliver keystroke".into())
         }
     }

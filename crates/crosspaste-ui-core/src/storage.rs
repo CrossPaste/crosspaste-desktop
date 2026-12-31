@@ -203,6 +203,12 @@ impl StorageTransferCoordinator {
             export_dir: PathBuf::from(request.export_dir),
         };
 
+        tracing::info!(
+            export_dir = %core_request.export_dir.display(),
+            only_tagged = core_request.only_tagged,
+            type_count = core_request.types.len(),
+            "Starting clipboard history export"
+        );
         let outcome = paste_service.export_pastes(&core_request, |progress| {
             if let Some(ref cb) = listener {
                 cb.on_progress(progress);
@@ -214,6 +220,7 @@ impl StorageTransferCoordinator {
                 file_name,
                 exported_count,
             } => {
+                tracing::info!(file_name = %file_name, exported_count, "Clipboard export succeeded");
                 let title = self.localization.translate("export_successful", &[]);
                 self.notifications.send(
                     title,
@@ -253,6 +260,7 @@ impl StorageTransferCoordinator {
                 Ok(ExportResult::Empty)
             }
             PasteExportOutcome::Failed { message } => {
+                tracing::warn!(error = %message, "Clipboard export failed");
                 let title = self.localization.translate("export_fail", &[]);
                 self.notifications.send(
                     title,
@@ -282,6 +290,7 @@ impl StorageTransferCoordinator {
         }
         let _guard = FlagReset(&self.import_running);
 
+        tracing::info!(archive_path, "Starting clipboard history import");
         let outcome =
             paste_service.import_pastes(PathBuf::from(archive_path).as_path(), |progress| {
                 if let Some(ref cb) = listener {
@@ -294,6 +303,7 @@ impl StorageTransferCoordinator {
                 success_count,
                 total_count,
             } => {
+                tracing::info!(success_count, total_count, "Clipboard import completed");
                 if success_count > 0 && success_count < total_count {
                     let title = self.localization.translate("import_partial", &[]);
                     self.notifications.send(
@@ -333,6 +343,7 @@ impl StorageTransferCoordinator {
                 })
             }
             PasteImportOutcome::Failed { message } => {
+                tracing::warn!(archive_path, error = %message, "Clipboard import failed");
                 let title = self.localization.translate("import_fail", &[]);
                 self.notifications.send(
                     title,

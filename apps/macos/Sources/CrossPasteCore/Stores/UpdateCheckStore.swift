@@ -185,6 +185,10 @@ public final class UpdateCheckStore: ObservableObject {
                 self.isChecking = false
 
                 guard let evaluation else {
+                    ShellLogger.warn(
+                        "UpdateCheckStore",
+                        "Update check failed to fetch valid metadata (userInitiated=\(userInitiated))"
+                    )
                     if userInitiated {
                         if let url = URL(string: endpoints.releasesUrl) {
                             NSWorkspace.shared.open(url)
@@ -195,11 +199,16 @@ public final class UpdateCheckStore: ObservableObject {
 
                 self.latestEvaluation = evaluation
                 if evaluation.hasUpdate {
+                    ShellLogger.info(
+                        "UpdateCheckStore",
+                        "Update available: current=\(currentVersion), latest=\(evaluation.latestVersion)"
+                    )
                     if userInitiated || self.dismissedVersion != evaluation.latestVersion {
                         self.showUpdateDialog = true
                         self.onRequestShowMainWindowForUpdate?()
                     }
                 } else if userInitiated {
+                    ShellLogger.info("UpdateCheckStore", "Application is up to date (\(currentVersion))")
                     let upToDateText = localeStore.t("no_new_version_available")
                     notificationStore.pushLocal(
                         title: upToDateText,
@@ -284,6 +293,10 @@ public final class UpdateCheckStore: ObservableObject {
             }
             return String(data: data, encoding: .utf8)
         } catch {
+            ShellLogger.debug(
+                "UpdateCheckStore",
+                "Failed fetching update metadata from \(urlString): \(error.localizedDescription)"
+            )
             return nil
         }
     }

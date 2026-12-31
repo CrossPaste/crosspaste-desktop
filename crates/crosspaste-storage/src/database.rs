@@ -270,13 +270,26 @@ impl Database {
         // Resolve relative paths without `fs::canonicalize` verbatim prefixes (`\\?\` on Windows)
         // so later working-directory changes cannot break lazy read-only opens.
         let abs_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        tracing::debug!(path = %abs_path.display(), max_readers, "Opening SQLite database");
         let conn = Connection::open_with_flags(
             &abs_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        Self::init(conn, Some(ReadPool::new(abs_path, max_readers.max(1))))
+        )
+        .inspect_err(|err| {
+            tracing::error!(path = %abs_path.display(), error = %err, "Failed to open SQLite database");
+        })?;
+        let db = Self::init(conn, Some(ReadPool::new(abs_path.clone(), max_readers.max(1))))
+            .inspect_err(|err| {
+                tracing::error!(path = %abs_path.display(), error = %err, "Failed to initialize SQLite database");
+            })?;
+        tracing::info!(
+            path = %abs_path.display(),
+            schema_version = schema::VERSION,
+            "SQLite database ready"
+        );
+        Ok(db)
     }
 
     /// A private in-memory database with the full schema (Kotlin `TestDriverFactory`).
@@ -378,6 +391,7 @@ impl Database {
         let _ = self
             .write_connection()
             .execute_batch("PRAGMA shrink_memory;");
+        tracing::debug!("Shrunk SQLite page-cache memory");
     }
 }
 
@@ -450,9 +464,15 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<()> {
     let tx = immediate(conn)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == 0 {
+        tracing::info!("Creating initial SQLite database schema");
         schema::create(&tx)?;
     }
     if version < schema::VERSION {
+        tracing::info!(
+            from_version = version,
+            to_version = schema::VERSION,
+            "Migrating SQLite database schema"
+        );
         schema::migrate(&tx, version, schema::VERSION)?;
         tx.pragma_update(None, "user_version", schema::VERSION)?;
     }

@@ -110,6 +110,7 @@ fn start_isolated_host_with_id(
             apply_launch_at_login: false,
             pasteboard,
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .expect("ServiceHost should start with CliServer")

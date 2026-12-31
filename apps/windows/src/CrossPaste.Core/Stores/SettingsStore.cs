@@ -215,11 +215,14 @@ public sealed class SettingsStore : IDisposable
         }
         catch (CrossPasteException ex)
         {
-            LastErrorMessage = FfiErrorFormatter.Describe(ex);
+            var message = FfiErrorFormatter.Describe(ex);
+            ShellLogger.Warn("SettingsStore", $"Failed to update settings: {message}");
+            LastErrorMessage = message;
             return false;
         }
         catch (Exception ex)
         {
+            ShellLogger.Warn("SettingsStore", $"Failed to update settings: {ex.Message}");
             LastErrorMessage = ex.Message;
             return false;
         }
@@ -258,10 +261,12 @@ public sealed class SettingsStore : IDisposable
             catch (CrossPasteException ex)
             {
                 error = FfiErrorFormatter.Describe(ex);
+                ShellLogger.Warn("SettingsStore", $"Async settings update failed: {error}");
             }
             catch (Exception ex)
             {
                 error = ex.Message;
+                ShellLogger.Warn("SettingsStore", $"Async settings update failed: {error}");
             }
 
             _dispatcher.TryEnqueue(() =>
@@ -416,11 +421,14 @@ public sealed class SettingsStore : IDisposable
         }
         catch (CrossPasteException ex)
         {
-            LastErrorMessage = FfiErrorFormatter.Describe(ex);
+            var message = FfiErrorFormatter.Describe(ex);
+            ShellLogger.Warn("SettingsStore", $"Failed to update settings: {message}");
+            LastErrorMessage = message;
             return false;
         }
         catch (Exception ex)
         {
+            ShellLogger.Warn("SettingsStore", $"Failed to update settings: {ex.Message}");
             LastErrorMessage = ex.Message;
             return false;
         }

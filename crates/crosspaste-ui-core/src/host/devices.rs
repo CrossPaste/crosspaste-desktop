@@ -54,18 +54,25 @@ impl AppHost {
     }
 
     pub fn pair_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        tracing::info!(
+            peer = app_instance_id,
+            "Initiating pairing with nearby device"
+        );
         self.devices_service()?.pair_nearby_device(app_instance_id)
     }
 
     pub fn block_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        tracing::info!(peer = app_instance_id, "Blocking nearby device");
         self.devices_service()?.block_nearby_device(app_instance_id)
     }
 
     pub fn unblock_device(&self, app_instance_id: &str) -> Result<bool, UiError> {
+        tracing::info!(peer = app_instance_id, "Unblocking device");
         self.devices_service()?.unblock_device(app_instance_id)
     }
 
     pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
+        tracing::info!(ip, port, "Adding device manually");
         self.devices_service()?.add_device_manually(ip, port)
     }
 
@@ -100,6 +107,7 @@ impl AppHost {
     }
 
     pub fn remove_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        tracing::info!(peer = app_instance_id, "Removing paired device");
         self.devices_service()?.remove_device(app_instance_id);
         Ok(())
     }

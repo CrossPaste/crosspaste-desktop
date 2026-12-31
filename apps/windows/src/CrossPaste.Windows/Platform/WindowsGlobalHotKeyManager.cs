@@ -169,9 +169,15 @@ internal sealed class WindowsGlobalHotKeyManager : IDisposable
             else
             {
                 _failedActions.Add(binding.Action);
+                ShellLogger.Warn(
+                    "WindowsGlobalHotKeyManager",
+                    $"Failed to register global hotkey for {binding.Action} (vk=0x{spec.Value.VirtualKey:X}, mod=0x{spec.Value.Modifiers:X})");
             }
         }
 
+        ShellLogger.Debug(
+            "WindowsGlobalHotKeyManager",
+            $"Synced Win32 hotkeys (registered={_registeredActions.Count}, failed={_failedActions.Count})");
         RegistrationStateChanged?.Invoke(_failedActions);
     }
 

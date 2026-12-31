@@ -268,6 +268,27 @@ impl std::fmt::Display for ResourceError {
     }
 }
 
+impl ResourceError {
+    /// Returns a URL-free error category suitable for persistent diagnostic logs.
+    pub fn log_kind(&self) -> &'static str {
+        match self {
+            Self::InvalidUrl(_) => "invalid_url",
+            Self::BlockedPrivateAddress(_) => "blocked_private_address",
+            Self::TooLarge { .. } => "too_large",
+            Self::HttpStatus(_) => "http_status",
+            Self::Transport(_) => "transport",
+        }
+    }
+
+    /// Returns the HTTP status code when this error represents a non-success HTTP response.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::HttpStatus(code) => Some(*code),
+            _ => None,
+        }
+    }
+}
+
 impl std::error::Error for ResourceError {}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

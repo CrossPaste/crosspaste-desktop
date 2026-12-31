@@ -28,7 +28,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sys-locale = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Omit `env-filter` (and `regex-automata`) across the workspace; `crosspaste-app::logging`
+# uses `tracing_subscriber::filter::Targets` + `reload::Layer` for `RUST_LOG` and runtime
+# `enableDebugMode` level switching.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std", "tracing-log"] }
 unic-langid = "0.9"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }

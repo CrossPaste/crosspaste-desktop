@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
@@ -91,7 +90,7 @@ public sealed class AppLifecycleController : IDisposable
                     }
                     catch (Exception ex)
                     {
-                        Trace.TraceWarning($"[AppLifecycleController] Discarded host shutdown failed: {ex.Message}");
+                        ShellLogger.Warn("AppLifecycleController", $"Discarded host shutdown failed: {ex.Message}");
                     }
                     finally
                     {
@@ -101,7 +100,7 @@ public sealed class AppLifecycleController : IDisposable
                         }
                         catch (Exception ex)
                         {
-                            Trace.TraceWarning($"[AppLifecycleController] Discarded host dispose failed: {ex.Message}");
+                            ShellLogger.Warn("AppLifecycleController", $"Discarded host dispose failed: {ex.Message}");
                         }
                     }
                     _dispatcher.TryEnqueue(() => onStateChanged(new HostLifecycleState.Stopped()));
@@ -127,6 +126,7 @@ public sealed class AppLifecycleController : IDisposable
                     _isStarting = false;
                 }
                 var message = FfiErrorFormatter.Describe(error);
+                ShellLogger.Error("AppLifecycleController", $"AppHost start failed: {message}");
                 _dispatcher.TryEnqueue(() => onStateChanged(new HostLifecycleState.Failed(message)));
             }
             catch (Exception ex)
@@ -135,6 +135,7 @@ public sealed class AppLifecycleController : IDisposable
                 {
                     _isStarting = false;
                 }
+                ShellLogger.Error("AppLifecycleController", $"Unexpected AppHost start error: {ex}");
                 _dispatcher.TryEnqueue(() => onStateChanged(new HostLifecycleState.Failed(ex.Message)));
             }
         });
@@ -179,7 +180,7 @@ public sealed class AppLifecycleController : IDisposable
                 }
                 catch (Exception ex)
                 {
-                    Trace.TraceWarning($"[AppLifecycleController] Stale host dispose failed during restart: {ex.Message}");
+                    ShellLogger.Warn("AppLifecycleController", $"Stale host dispose failed during restart: {ex.Message}");
                 }
             }
         }
@@ -214,7 +215,7 @@ public sealed class AppLifecycleController : IDisposable
             }
             catch (Exception ex)
             {
-                Trace.TraceWarning($"[AppLifecycleController] Host shutdown failed: {ex.Message}");
+                ShellLogger.Warn("AppLifecycleController", $"Host shutdown failed: {ex.Message}");
             }
             finally
             {
@@ -224,7 +225,7 @@ public sealed class AppLifecycleController : IDisposable
                 }
                 catch (Exception ex)
                 {
-                    Trace.TraceWarning($"[AppLifecycleController] Host dispose failed: {ex.Message}");
+                    ShellLogger.Warn("AppLifecycleController", $"Host dispose failed: {ex.Message}");
                 }
             }
         });
@@ -233,12 +234,12 @@ public sealed class AppLifecycleController : IDisposable
         {
             if (!shutdownTask.Wait(timeout ?? TimeSpan.FromSeconds(10)))
             {
-                Trace.TraceWarning("[AppLifecycleController] Host shutdown timed out.");
+                ShellLogger.Warn("AppLifecycleController", "Host shutdown timed out.");
             }
         }
         catch (Exception ex)
         {
-            Trace.TraceWarning($"[AppLifecycleController] Waiting for host shutdown failed: {ex.Message}");
+            ShellLogger.Warn("AppLifecycleController", $"Waiting for host shutdown failed: {ex.Message}");
         }
     }
 

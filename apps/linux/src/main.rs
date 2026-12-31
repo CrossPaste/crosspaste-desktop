@@ -1,7 +1,5 @@
 use std::process::ExitCode;
 
-use tracing_subscriber::EnvFilter;
-
 use crosspaste_linux::controllers::launch::LaunchOptions;
 use crosspaste_linux::controllers::session::SessionCapabilities;
 
@@ -65,9 +63,5 @@ fn try_run_direct_cli(raw_args: &[String]) -> Option<ExitCode> {
 }
 
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
+    crosspaste_ui_core::init_early_stderr_logging();
 }

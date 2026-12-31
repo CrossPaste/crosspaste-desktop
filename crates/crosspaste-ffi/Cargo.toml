@@ -23,8 +23,4 @@ bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
 crosspaste-ui-core = { path = "../crosspaste-ui-core" }
-tracing = { workspace = true }
-# Omit `env-filter` (and its `regex-automata` dep) to keep `crosspaste-ffi` small; `--headless`
-# uses `tracing_subscriber::filter::Targets` to parse `RUST_LOG` directives without regex.
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
 uniffi = "0.32"

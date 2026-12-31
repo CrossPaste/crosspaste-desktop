@@ -284,6 +284,8 @@ public sealed class UpdateCheckStore : IDisposable
             return false;
         }
 
+        ShellLogger.Warn("UpdateCheckStore", $"Previous portable update apply failed: {failureDetail}");
+
         _dispatcher.TryEnqueue(() =>
         {
             if (_disposed)
