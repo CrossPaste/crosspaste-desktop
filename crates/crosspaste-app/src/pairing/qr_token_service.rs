@@ -455,9 +455,16 @@ impl QrTokenService {
         }
         let generation = inner.generation;
         let now = tokio::time::Instant::now();
+        let grace = Duration::from_millis(self.grace_millis as u64);
+        // Accept `current_slot` through its grace deadline so scans arriving after
+        // `expires_at_mono` but before the background task finishes building and publishing the
+        // next slot do not hit a brief blackout gap before `previous` moves into `grace_slot`.
         if let Some(slot) = &inner.current_slot
             && slot.qr_token_id == *qr_token_id
-            && now <= slot.expires_at_mono
+            && slot
+                .expires_at_mono
+                .checked_add(grace)
+                .is_none_or(|until| now <= until)
         {
             return Some(slot.to_active_secret(generation));
         }
@@ -630,23 +637,31 @@ impl QrTokenService {
                     },
                 };
 
-                let now_mono = tokio::time::Instant::now();
-                let deadline = now_mono + lifetime;
                 let published = {
                     let mut inner = lock(&service.inner);
                     if !inner.active || inner.generation != generation {
                         None
                     } else {
+                        let now_mono = tokio::time::Instant::now();
+                        let deadline = now_mono + lifetime;
                         // Only normal timer rotations transition the previous unconsumed slot
-                        // into the short grace slot; consumed or failure-invalidated slots were
-                        // already cleared from `current_slot` before nudging.
+                        // into the short grace slot, and only if rotation completed before the
+                        // slot already aged past `expires_at_mono + grace` (so an expired slot
+                        // never resurrects after returning `None`). Consumed or
+                        // failure-invalidated slots were already cleared from `current_slot`
+                        // before nudging.
                         if let Some(mut previous) = inner.current_slot.take() {
+                            let still_within_grace = previous
+                                .expires_at_mono
+                                .checked_add(grace)
+                                .is_none_or(|until| now_mono <= until);
                             if service.grace_millis > 0
+                                && still_within_grace
                                 && !inner.revoked_qr_tokens.contains(&previous.qr_token_id)
                                 && inner.proof_failures.get(&previous.qr_token_id)
                                     < MAX_QR_SLOT_PROOF_FAILURES
                             {
-                                previous.grace_until_mono = Some(now_mono + grace);
+                                previous.grace_until_mono = now_mono.checked_add(grace);
                                 inner.grace_slot = Some(previous);
                             } else {
                                 inner.grace_slot = None;
@@ -671,15 +686,18 @@ impl QrTokenService {
                             grace_until_mono: None,
                             qr_uri,
                         });
-                        Some(QrTokenState {
-                            active: true,
-                            payload: Some(payload),
-                            expires_at,
-                        })
+                        Some((
+                            deadline,
+                            QrTokenState {
+                                active: true,
+                                payload: Some(payload),
+                                expires_at,
+                            },
+                        ))
                     }
                 };
 
-                let Some(next_state) = published else {
+                let Some((deadline, next_state)) = published else {
                     break;
                 };
                 service.state_tx.send_replace(next_state);
@@ -866,6 +884,25 @@ mod tests {
         })
         .await
         .expect("QR payload emitted")
+    }
+
+    async fn wait_for_qr_slot(
+        service: &QrTokenService,
+        rx: &mut watch::Receiver<QrTokenState>,
+        previous: Option<[u8; QR_TOKEN_ID_LEN]>,
+    ) -> ActiveQrSecret {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(slot) = service.current_qr_slot_for_test()
+                    && previous.is_none_or(|prev| slot.qr_token_id != prev)
+                {
+                    return slot;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("active QR slot")
     }
 
     #[tokio::test]
@@ -1231,12 +1268,12 @@ mod tests {
 
         let mut rx = service.subscribe();
         service.start(&Handle::current());
-        let _ = wait_for_payload(&mut rx).await;
-        let first = service.current_qr_slot_for_test().expect("first slot");
+        let first = wait_for_qr_slot(&service, &mut rx, None).await;
         assert!(service.is_qr_session_permitted(&first.qr_token_id, first.generation));
 
-        // Wait until the first slot naturally ages past both lifetime and grace window.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        // Wait until the first slot naturally rotates out and ages past its grace window.
+        let _rotated = wait_for_qr_slot(&service, &mut rx, Some(first.qr_token_id)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if service.lookup_qr_secret(&first.qr_token_id).is_none() {
                     break;
@@ -1259,7 +1296,7 @@ mod tests {
         );
 
         // Reaching MAX_QR_SLOT_PROOF_FAILURES revokes the current slot.
-        let current = service.current_qr_slot_for_test().expect("current slot");
+        let current = wait_for_qr_slot(&service, &mut rx, Some(first.qr_token_id)).await;
         assert!(service.is_qr_session_permitted(&current.qr_token_id, current.generation));
         assert!(!service.record_qr_proof_failure(&current.qr_token_id));
         assert!(!service.record_qr_proof_failure(&current.qr_token_id));
@@ -1267,18 +1304,7 @@ mod tests {
         assert!(!service.is_qr_session_permitted(&current.qr_token_id, current.generation));
 
         // Wait for fresh slot and verify single-winner `try_claim_qr_commit`.
-        let claimable = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Some(slot) = service.current_qr_slot_for_test()
-                    && slot.qr_token_id != current.qr_token_id
-                {
-                    return slot;
-                }
-                rx.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("rotated slot");
+        let claimable = wait_for_qr_slot(&service, &mut rx, Some(current.qr_token_id)).await;
         assert_eq!(
             service.try_claim_qr_commit(&claimable.qr_token_id, claimable.generation),
             Ok(())
@@ -1290,18 +1316,7 @@ mod tests {
 
         // `stop()` rejects with `Inactive`, and `stop()+start()` rejects old generation with
         // `SlotInvalidated` even though the service is active again.
-        let pre_stop = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Some(slot) = service.current_qr_slot_for_test()
-                    && slot.qr_token_id != claimable.qr_token_id
-                {
-                    return slot;
-                }
-                rx.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("pre-stop slot");
+        let pre_stop = wait_for_qr_slot(&service, &mut rx, Some(claimable.qr_token_id)).await;
         service.stop();
         assert_eq!(
             service.check_qr_session_permit(&pre_stop.qr_token_id, pre_stop.generation),
@@ -1309,10 +1324,7 @@ mod tests {
         );
 
         service.start(&Handle::current());
-        let _ = wait_for_payload(&mut rx).await;
-        let post_restart = service
-            .current_qr_slot_for_test()
-            .expect("post-restart slot");
+        let post_restart = wait_for_qr_slot(&service, &mut rx, None).await;
         assert_ne!(post_restart.generation, pre_stop.generation);
         assert_eq!(
             service.check_qr_session_permit(&pre_stop.qr_token_id, pre_stop.generation),
@@ -1378,8 +1390,7 @@ mod tests {
 
         let mut rx = service.subscribe();
         service.start(&Handle::current());
-        let _ = wait_for_payload(&mut rx).await;
-        let first = service.current_qr_slot_for_test().expect("first slot");
+        let first = wait_for_qr_slot(&service, &mut rx, None).await;
 
         // Record 2 proof failures while `first` is still active.
         assert!(
@@ -1390,7 +1401,8 @@ mod tests {
         );
 
         // Wait until natural rotation + natural grace expiry clears `grace_slot`.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        let _rotated = wait_for_qr_slot(&service, &mut rx, Some(first.qr_token_id)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if service.lookup_qr_secret(&first.qr_token_id).is_none() {
                     break;
@@ -1400,7 +1412,7 @@ mod tests {
         })
         .await
         .expect("first slot expired past grace");
-        let newer = service.current_qr_slot_for_test().expect("newer slot");
+        let newer = wait_for_qr_slot(&service, &mut rx, Some(first.qr_token_id)).await;
         assert_ne!(newer.qr_token_id, first.qr_token_id);
         assert!(service.is_qr_session_permitted(&first.qr_token_id, first.generation));
 
@@ -1415,8 +1427,7 @@ mod tests {
         // After `stop()` + `start()`, failures recorded against an older generation are ignored.
         service.stop();
         service.start(&Handle::current());
-        let _ = wait_for_payload(&mut rx).await;
-        let restarted = service.current_qr_slot_for_test().expect("restarted slot");
+        let restarted = wait_for_qr_slot(&service, &mut rx, None).await;
         assert_ne!(restarted.generation, newer.generation);
         assert!(
             !service
@@ -1425,5 +1436,72 @@ mod tests {
         assert!(service.is_qr_session_permitted(&restarted.qr_token_id, restarted.generation));
 
         service.stop();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lookup_qr_secret_keeps_current_slot_valid_during_mid_rotation_grace_and_never_resurrects()
+     {
+        let (service, port_tx) = test_service(500);
+        let service = Arc::new(
+            Arc::try_unwrap(service)
+                .ok()
+                .expect("unique Arc")
+                .with_grace_millis(80),
+        );
+        let mut rx = service.subscribe();
+        service.start(&Handle::current());
+        let slot1 = wait_for_qr_slot(&service, &mut rx, None).await;
+
+        // Park the next rotation inside `create_sync_info().await` so `slot1` remains in
+        // `current_slot` after its 500ms deadline expires.
+        port_tx.send(0).unwrap();
+        tokio::time::advance(Duration::from_millis(510)).await;
+        assert!(service.current_qr_slot_for_test().is_none());
+        // No blackout gap: `slot1` stays resolvable within `expires_at_mono + grace`.
+        assert!(service.lookup_qr_secret(&slot1.qr_token_id).is_some());
+
+        // Resume rotation within `slot1`'s grace window: `slot2` becomes active and `slot1`
+        // transitions smoothly into `grace_slot` for a full 80ms after `slot2` appears.
+        port_tx.send(54321).unwrap();
+        let slot2 = wait_for_qr_slot(&service, &mut rx, Some(slot1.qr_token_id)).await;
+        assert!(service.lookup_qr_secret(&slot1.qr_token_id).is_some());
+        tokio::time::advance(Duration::from_millis(70)).await;
+        assert!(service.lookup_qr_secret(&slot1.qr_token_id).is_some());
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!(service.lookup_qr_secret(&slot1.qr_token_id).is_none());
+
+        // Stall `slot2`'s rotation past `expires_at_mono + grace` (500ms + 80ms from `slot2`'s
+        // publication): once `lookup_qr_secret(&slot2)` returns `None`, completing the delayed
+        // rotation must NOT resurrect `slot2` into `grace_slot`.
+        port_tx.send(0).unwrap();
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(service.current_qr_slot_for_test().is_none());
+        assert!(service.lookup_qr_secret(&slot2.qr_token_id).is_none());
+
+        port_tx.send(54321).unwrap();
+        let slot3 = wait_for_qr_slot(&service, &mut rx, Some(slot2.qr_token_id)).await;
+        assert!(service.lookup_qr_secret(&slot2.qr_token_id).is_none());
+        assert!(service.lookup_qr_secret(&slot3.qr_token_id).is_some());
+        service.stop();
+
+        // With `grace_millis == 0`, expiry at `expires_at_mono` remains immediate.
+        let (no_grace, no_grace_port_tx) = test_service(500);
+        let no_grace = Arc::new(
+            Arc::try_unwrap(no_grace)
+                .ok()
+                .expect("unique Arc")
+                .with_grace_millis(0),
+        );
+        let mut no_grace_rx = no_grace.subscribe();
+        no_grace.start(&Handle::current());
+        let zero_grace_slot = wait_for_qr_slot(&no_grace, &mut no_grace_rx, None).await;
+        no_grace_port_tx.send(0).unwrap();
+        tokio::time::advance(Duration::from_millis(501)).await;
+        assert!(
+            no_grace
+                .lookup_qr_secret(&zero_grace_slot.qr_token_id)
+                .is_none()
+        );
+        no_grace.stop();
     }
 }

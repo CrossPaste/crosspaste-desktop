@@ -1164,7 +1164,7 @@ async fn wait_for_next_qr_slot(
     previous: Option<[u8; QR_TOKEN_ID_SIZE]>,
 ) -> crate::pairing::qr_token_service::ActiveQrSecret {
     let mut rx = qr_service.subscribe();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(slot) = qr_service.current_qr_slot_for_test()
                 && previous.is_none_or(|prev| slot.qr_token_id != prev)
@@ -1776,7 +1776,7 @@ async fn qr_concurrent_commits_allow_single_winner_and_idempotent_committing_ret
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qr_session_opened_before_grace_expiry_still_completes_proof_and_commit() {
-    let f = qr_acceptor_fixture(80, 40);
+    let f = qr_acceptor_fixture(200, 40);
     f.qr_service.start(&tokio::runtime::Handle::current());
 
     let slot = wait_for_next_qr_slot(&f.qr_service, None).await;
@@ -1791,7 +1791,8 @@ async fn qr_session_opened_before_grace_expiry_still_completes_proof_and_commit(
         peer.build_proof_and_commit(&intent, &offer, &slot.secret, &slot.qr_token_id);
 
     // Wait for natural rotation + natural 40ms grace expiry (no explicit revocation).
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let _rotated = wait_for_next_qr_slot(&f.qr_service, Some(slot.qr_token_id)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if f.qr_service.lookup_qr_secret(&slot.qr_token_id).is_none() {
                 break;
@@ -1948,7 +1949,8 @@ async fn qr_third_proof_failure_after_grace_slot_expiry_still_revokes_slot_and_c
     );
 
     // Wait for natural rotation + grace expiry so `grace_slot` is cleared by `lookup_qr_secret`.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let _rotated = wait_for_next_qr_slot(&f.qr_service, Some(slot1.qr_token_id)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if f.qr_service.lookup_qr_secret(&slot1.qr_token_id).is_none() {
                 break;
@@ -1958,7 +1960,7 @@ async fn qr_third_proof_failure_after_grace_slot_expiry_still_revokes_slot_and_c
     })
     .await
     .expect("slot1 expired past grace");
-    let newer_slot = f.qr_service.current_qr_slot_for_test().expect("newer slot");
+    let newer_slot = wait_for_next_qr_slot(&f.qr_service, Some(slot1.qr_token_id)).await;
     assert_ne!(newer_slot.qr_token_id, slot1.qr_token_id);
     assert!(
         f.qr_service
