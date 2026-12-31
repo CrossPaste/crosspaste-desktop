@@ -12,6 +12,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -1170,37 +1171,48 @@ class TestGitHubReleaseHelpers(unittest.TestCase):
             )
 
             # Overlapping --github-assets-dir with --release-dir, --manifest/staging tree (including
-            # sibling packages/), or cwd must fail closed even when --clean is passed, without
-            # deleting any existing files.
-            for forbidden_dir in (
-                release_dir,
-                out / "site-staging",
-                out / "site-staging" / "packages",
-                Path.cwd(),
+            # sibling packages/), or an isolated fake cwd / ancestor must fail closed even when
+            # --clean is passed, without ever invoking shutil.rmtree.
+            fake_cwd = tmp / "fake-workspace" / "repo"
+            fake_cwd.mkdir(parents=True)
+            fake_cwd_sentinel = fake_cwd / "sentinel.txt"
+            fake_cwd_sentinel.write_text("safe", encoding="utf-8")
+            with (
+                mock.patch.object(ar.Path, "cwd", return_value=fake_cwd),
+                mock.patch.object(ar.shutil, "rmtree") as mock_rmtree,
             ):
-                self.assertNotEqual(
-                    ar.main(
-                        [
-                            "verify-release-downloads",
-                            "--release-dir",
-                            str(release_dir),
-                            "--manifest",
-                            str(manifest_path),
-                            "--full-version",
-                            "3.0.0.1",
-                            "--channel",
-                            "production",
-                            "--exclude-store-packages",
-                            "--github-assets-dir",
-                            str(forbidden_dir),
-                            "--clean",
-                        ]
-                    ),
-                    0,
-                    f"Expected --github-assets-dir={forbidden_dir} to be rejected",
-                )
+                for forbidden_dir in (
+                    release_dir,
+                    out / "site-staging",
+                    out / "site-staging" / "packages",
+                    fake_cwd,
+                    fake_cwd.parent,
+                ):
+                    self.assertNotEqual(
+                        ar.main(
+                            [
+                                "verify-release-downloads",
+                                "--release-dir",
+                                str(release_dir),
+                                "--manifest",
+                                str(manifest_path),
+                                "--full-version",
+                                "3.0.0.1",
+                                "--channel",
+                                "production",
+                                "--exclude-store-packages",
+                                "--github-assets-dir",
+                                str(forbidden_dir),
+                                "--clean",
+                            ]
+                        ),
+                        0,
+                        f"Expected --github-assets-dir={forbidden_dir} to be rejected",
+                    )
+                mock_rmtree.assert_not_called()
             self.assertTrue(manifest_path.is_file())
             self.assertTrue((out / "site-staging" / "packages").is_dir())
+            self.assertTrue(fake_cwd_sentinel.is_file())
 
             # Pre-existing --github-assets-dir must fail closed unless --clean is passed.
             existing_dir = tmp / "existing-assets"
