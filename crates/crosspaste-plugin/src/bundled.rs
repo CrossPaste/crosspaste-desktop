@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 /// Lists the bundled plugin directories already copied once; the scanner ignores plain files.
 pub const INSTALLED_MARKER: &str = ".bundled";
+const MAX_BUNDLED_MARKER_BYTES: u64 = 64 * 1024;
 
 /// One file embedded inside a bundled sample plugin.
 pub struct BundledPluginFile {
@@ -60,15 +61,26 @@ impl BundledPluginInstaller {
 
     fn try_install(&self) -> std::io::Result<()> {
         let marker = self.plugins_dir.join(INSTALLED_MARKER);
-        let mut installed: BTreeSet<String> = if marker.exists() {
-            std::fs::read_to_string(&marker)?
+        let mut installed: BTreeSet<String> = match std::fs::symlink_metadata(&marker) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "bundled plugin marker must not be a symbolic link",
+                    ));
+                }
+                crosspaste_core::file_utils::read_regular_file_to_string_bounded(
+                    &marker,
+                    MAX_BUNDLED_MARKER_BYTES,
+                )?
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
                 .map(str::to_owned)
                 .collect()
-        } else {
-            BTreeSet::new()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(error) => return Err(error),
         };
 
         let pending: Vec<&BundledPlugin> = BUNDLED_PLUGINS
@@ -82,13 +94,21 @@ impl BundledPluginInstaller {
         std::fs::create_dir_all(&self.plugins_dir)?;
         for plugin in &pending {
             let target = self.plugins_dir.join(plugin.directory);
-            // A folder the user already has under this name is theirs; leave it alone.
-            if !target.exists() {
+            // A folder (or link) the user already has under this name is theirs; leave it alone.
+            if target.symlink_metadata().is_err() {
                 copy_plugin(plugin, &target)?;
             }
             installed.insert(plugin.directory.to_owned());
         }
 
+        if let Ok(meta) = std::fs::symlink_metadata(&marker)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bundled plugin marker must not be a symbolic link",
+            ));
+        }
         let marker_contents = installed.into_iter().collect::<Vec<_>>().join("\n");
         std::fs::write(&marker, marker_contents)?;
         Ok(())

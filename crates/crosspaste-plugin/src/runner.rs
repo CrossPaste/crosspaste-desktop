@@ -109,6 +109,7 @@ pub enum PluginFailureKind {
     OutputTooLarge,
     NoOutput,
     CopyFailed,
+    InvalidUrl(String),
     Message(String),
 }
 
@@ -364,10 +365,25 @@ impl ProcessPluginRunner {
                 plugin_name,
                 message: text,
             },
-            PluginOutput::OpenUrl => PluginExecutionOutcome::OpenUrl {
-                plugin_name,
-                url: text.trim().to_owned(),
-            },
+            PluginOutput::OpenUrl => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return PluginExecutionOutcome::Failed {
+                        plugin_name,
+                        kind: PluginFailureKind::NoOutput,
+                    };
+                }
+                match validate_open_url(trimmed) {
+                    Some(url) => PluginExecutionOutcome::OpenUrl { plugin_name, url },
+                    None => PluginExecutionOutcome::Failed {
+                        plugin_name,
+                        kind: PluginFailureKind::InvalidUrl(sanitize_error_preview(
+                            trimmed,
+                            MAX_ERROR_DETAIL_CHARS,
+                        )),
+                    },
+                }
+            }
         }
     }
 
@@ -380,6 +396,17 @@ impl ProcessPluginRunner {
         .await
         .map_err(|error| error.to_string())?
     }
+}
+
+/// Validates a URL returned by an `openUrl` plugin so only strictly well-formed `http://` and
+/// `https://` URLs with a valid non-empty host (and no control characters, embedded whitespace,
+/// backslashes, or abnormal authorities) ever cross the `crosspaste-plugin` boundary.
+pub fn validate_open_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    crosspaste_core::net::url_validity::is_valid_http_url(trimmed).then(|| trimmed.to_owned())
 }
 
 fn text_paste_item(text: String) -> PasteItem {
@@ -397,6 +424,13 @@ fn take_last_chars(text: &str, max_chars: usize) -> String {
     } else {
         text.chars().skip(total - max_chars).collect()
     }
+}
+
+fn sanitize_error_preview(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
 }
 
 #[cfg(test)]
@@ -739,6 +773,96 @@ mod tests {
                     url: "https://crosspaste.com".to_owned(),
                 }
             );
+        }
+
+        #[tokio::test]
+        async fn open_url_rejects_disallowed_schemes_controls_and_abnormal_paths() {
+            let dir = tempfile::tempdir().unwrap();
+            let (runner, _) = setup_runner(dir.path().to_path_buf());
+            let context = PluginRunContext {
+                language: "en".to_owned(),
+                cli_binary_path: None,
+            };
+
+            // Whitespace-only output is treated as `NoOutput`, not an empty `OpenUrl`.
+            let blank = test_plugin(
+                dir.path().to_path_buf(),
+                vec!["/bin/sh".into(), "-c".into(), "printf '   \\t\\n'".into()],
+                "openUrl",
+            );
+            assert_eq!(
+                runner.run(&blank, &test_paste_data(), None, &context).await,
+                PluginExecutionOutcome::Failed {
+                    plugin_name: "Upper".to_owned(),
+                    kind: PluginFailureKind::NoOutput,
+                }
+            );
+
+            for bad_script in [
+                "printf 'file:///etc/passwd\\n'",
+                "printf 'javascript:alert(1)\\n'",
+                "printf 'smb://attacker/share/payload\\n'",
+                "printf 'ftp://example.com/pub\\n'",
+                "printf 'mailto:user@example.com\\n'",
+                "printf 'crosspaste.com\\n'",
+                "printf '../notes.txt\\n'",
+                "printf 'https:///etc/passwd\\n'",
+                "printf 'http://../etc/passwd\\n'",
+                "printf 'https://example.com/a b\\n'",
+                "printf 'https://example.com/\\nfoo\\n'",
+                "printf 'https://example.com/a\\000b\\n'",
+                "printf 'https://example.com\\\\..\\\\secret\\n'",
+            ] {
+                let plugin = test_plugin(
+                    dir.path().to_path_buf(),
+                    vec!["/bin/sh".into(), "-c".into(), bad_script.into()],
+                    "openUrl",
+                );
+                let outcome = runner
+                    .run(&plugin, &test_paste_data(), None, &context)
+                    .await;
+                assert!(
+                    matches!(
+                        outcome,
+                        PluginExecutionOutcome::Failed {
+                            kind: PluginFailureKind::InvalidUrl(_),
+                            ..
+                        }
+                    ),
+                    "script={bad_script}, outcome={outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_open_url_enforces_strict_http_and_https_contract() {
+        assert_eq!(
+            validate_open_url("  https://crosspaste.com/docs?q=a%20b#top \n").as_deref(),
+            Some("https://crosspaste.com/docs?q=a%20b#top")
+        );
+        assert_eq!(
+            validate_open_url("http://127.0.0.1:8080/health").as_deref(),
+            Some("http://127.0.0.1:8080/health")
+        );
+        for bad in [
+            "",
+            "   ",
+            "crosspaste.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>",
+            "smb://host/share",
+            "https:///etc/passwd",
+            "http://",
+            "https://../etc/passwd",
+            "https://example.com/\nfoo",
+            "https://example.com/a\x00b",
+            "https://example.com/a b",
+            "https://example.com\\..\\x",
+            "../notes.txt",
+        ] {
+            assert_eq!(validate_open_url(bad), None, "input={bad:?}");
         }
     }
 }
