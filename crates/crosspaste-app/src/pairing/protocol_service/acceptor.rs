@@ -801,68 +801,121 @@ impl PairingProtocolV3Service {
             self.cleanup_runtime(session_id);
             return Err(PairingIdentityInvalid);
         }
-        let mut canonical_ack = None;
-        let mut persistence_failed = false;
-        let completed = self
-            .session_store
-            .complete_trust(session_id, async |_| {
-                match self.receipt_cache.lookup(session_id, peer, commit_mac_hex) {
-                    Lookup::Hit(cached) => {
-                        canonical_ack = Some(cached);
-                        true
-                    }
-                    Lookup::Conflict => false,
-                    Lookup::Miss => {
-                        let persist_result = match session.peer_tls_spki_sha256 {
-                            Some(peer_spki) => self
-                                .secure_store
-                                .save_crypt_public_key_with_tls_pin(
-                                    peer,
-                                    &session.peer_crypt_public_key,
-                                    &peer_spki,
-                                    MAX_TRANSPORT_VERSION,
-                                )
-                                .map(drop),
-                            None => self
-                                .secure_store
-                                .save_crypt_public_key(peer, &session.peer_crypt_public_key),
-                        };
-                        if let Err(e) = persist_result {
-                            tracing::error!(
-                                "pairing v3 key persistence failed session={}: {e}",
-                                short_id(session_id)
-                            );
-                            persistence_failed = true;
-                            return false;
+        // Detach the critical section (session gate lock -> SQLite key persistence -> receipt
+        // cache recording -> `Trusted` transition -> QR token consumption) into an independent
+        // task so cancelling the HTTP request mid-write cannot leave the key saved without the
+        // receipt and `Trusted` transition.
+        let session_store = self.session_store.clone();
+        let receipt_cache = self.receipt_cache.clone();
+        let secure_store = self.secure_store.clone();
+        let qr_token_service = self.qr_token_service.clone();
+        let session_id_owned = session_id.to_owned();
+        let peer_owned = peer.to_owned();
+        let commit_mac_owned = commit_mac_hex.to_owned();
+        let peer_key = session.peer_crypt_public_key.clone();
+        let peer_spki = session.peer_tls_spki_sha256;
+        let session_mode = session.mode;
+        let qr_token_id = session.qr_token_id;
+        let commit_task = tokio::spawn(async move {
+            let mut canonical_ack = None;
+            let mut persistence_failed = false;
+            let completed = session_store
+                .complete_trust(&session_id_owned, async |_| {
+                    match receipt_cache.lookup(&session_id_owned, &peer_owned, &commit_mac_owned) {
+                        Lookup::Hit(cached) => {
+                            canonical_ack = Some(cached);
+                            true
                         }
-                        match self.receipt_cache.record_or_lookup(
-                            session_id,
-                            peer,
-                            commit_mac_hex,
-                            &ack,
-                        ) {
-                            Record::Inserted(recorded) | Record::Hit(recorded) => {
-                                canonical_ack = Some(recorded);
-                                true
+                        Lookup::Conflict => false,
+                        Lookup::Miss => {
+                            let secure_store = secure_store.clone();
+                            let peer_id = peer_owned.clone();
+                            let peer_key = peer_key.clone();
+                            let persist_result =
+                                tokio::task::spawn_blocking(move || match peer_spki {
+                                    Some(spki) => secure_store
+                                        .save_crypt_public_key_with_tls_pin(
+                                            &peer_id,
+                                            &peer_key,
+                                            &spki,
+                                            MAX_TRANSPORT_VERSION,
+                                        )
+                                        .map(drop),
+                                    None => secure_store.save_crypt_public_key(&peer_id, &peer_key),
+                                })
+                                .await;
+                            match persist_result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    tracing::error!(
+                                        "pairing v3 key persistence failed session={}: {e}",
+                                        short_id(&session_id_owned)
+                                    );
+                                    persistence_failed = true;
+                                    return false;
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        "pairing v3 key persistence worker failed session={}: {e}",
+                                        short_id(&session_id_owned)
+                                    );
+                                    persistence_failed = true;
+                                    return false;
+                                }
                             }
-                            Record::Conflict => false,
+                            match receipt_cache.record_or_lookup(
+                                &session_id_owned,
+                                &peer_owned,
+                                &commit_mac_owned,
+                                &ack,
+                            ) {
+                                Record::Inserted(recorded) | Record::Hit(recorded) => {
+                                    canonical_ack = Some(recorded);
+                                    true
+                                }
+                                Record::Conflict => false,
+                            }
                         }
                     }
+                })
+                .await;
+            let mut cancelled_qr_sessions = Vec::new();
+            if matches!(completed, PairingSessionTransitionResult::Success(_))
+                && session_mode == PairingMode::Qr
+                && let Some(qr_token_id) = qr_token_id
+            {
+                if let Some(qr_service) = &qr_token_service {
+                    qr_service.consume_and_rotate(&qr_token_id);
                 }
-            })
-            .await;
+                cancelled_qr_sessions = session_store
+                    .cancel_qr_sessions_for_token(&qr_token_id)
+                    .await;
+            }
+            (
+                completed,
+                canonical_ack,
+                persistence_failed,
+                cancelled_qr_sessions,
+            )
+        });
+        let (completed, canonical_ack, persistence_failed, cancelled_qr_sessions) =
+            match commit_task.await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    tracing::error!(
+                        "pairing v3 commit task failed session={}: {e}",
+                        short_id(session_id)
+                    );
+                    return Err(PairingInvalidState);
+                }
+            };
         if persistence_failed {
             return Err(PairingInvalidState);
         }
         if let PairingSessionTransitionResult::Success(_) = completed {
             self.cleanup_runtime(session_id);
-            if session.mode == PairingMode::Qr
-                && let Some(qr_token_id) = session.qr_token_id
-            {
-                if let Some(qr_service) = &self.qr_token_service {
-                    qr_service.consume_and_rotate(&qr_token_id);
-                }
-                self.cancel_qr_sessions_for_token(&qr_token_id).await;
+            for cancelled_id in cancelled_qr_sessions {
+                self.cleanup_runtime(&cancelled_id);
             }
             tracing::info!(
                 "pairing v3 session completed session={}",

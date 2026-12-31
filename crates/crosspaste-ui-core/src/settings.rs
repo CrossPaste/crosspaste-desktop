@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crosspaste_app::app_startup::update_launch_at_login_atomically;
+use crosspaste_app::app_startup::{
+    reconcile_launch_at_login_from_os_with_state, update_launch_at_login_atomically,
+};
 use crosspaste_app::config::{
     AppConfig, ConfigManager, PastePanelButtonSize as ConfigButtonSize, ProxyType,
     ThemeMode as ConfigThemeMode,
@@ -387,6 +389,18 @@ impl SettingsService {
         let (cfg_rev, cfg) = self.config_manager.current_with_revision();
         let (state_rev, state) = self.state_manager.current_with_revision();
         self.build_snapshot(&cfg, &state, combine_revisions(cfg_rev, state_rev))
+    }
+
+    /// Reconciles `enable_auto_start_up` against the live OS login-item / StartupTask state
+    /// without invoking `register()`/`unregister()`, returning the latest snapshot.
+    pub fn refresh_launch_at_login(&self) -> SettingsSnapshot {
+        if self.apply_launch_at_login {
+            let _ = reconcile_launch_at_login_from_os_with_state(
+                &self.config_manager,
+                &self.state_manager,
+            );
+        }
+        self.current_snapshot()
     }
 
     pub fn update(&self, patch: SettingsPatch) -> Result<SettingsSnapshot, UiError> {
@@ -785,6 +799,18 @@ impl SettingsService {
                 apply_non_auto_start_config,
             )
             .map_err(|e| UiError::InvalidInput(format!("failed to persist settings: {e}")))?;
+            if outcome.effective_enabled.is_some()
+                && self
+                    .state_manager
+                    .current()
+                    .platform
+                    .macos
+                    .pending_login_item_registration
+            {
+                let _ = self.state_manager.update(|st| {
+                    st.platform.macos.pending_login_item_registration = false;
+                });
+            }
             if let Some(reason) = outcome.rejection_message() {
                 return Err(UiError::InvalidInput(reason));
             }

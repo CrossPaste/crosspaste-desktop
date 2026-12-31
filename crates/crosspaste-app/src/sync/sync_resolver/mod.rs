@@ -438,16 +438,34 @@ impl SyncResolver {
                 self.refresh_sync_info(app_instance_id, host_info_list);
             }
             SyncEvent::UpdateAllowSend { allow_send, .. } => {
-                self.sync_device_manager
-                    .update_allow_send(&info, *allow_send)?;
+                let mgr = self.sync_device_manager.clone();
+                let info_for_update = info.clone();
+                let allow_send = *allow_send;
+                tokio::task::spawn_blocking(move || {
+                    mgr.update_allow_send(&info_for_update, allow_send)
+                })
+                .await
+                .map_err(|e| blocking_join_error("update_allow_send worker failed", e))??;
             }
             SyncEvent::UpdateAllowReceive { allow_receive, .. } => {
-                self.sync_device_manager
-                    .update_allow_receive(&info, *allow_receive)?;
+                let mgr = self.sync_device_manager.clone();
+                let info_for_update = info.clone();
+                let allow_receive = *allow_receive;
+                tokio::task::spawn_blocking(move || {
+                    mgr.update_allow_receive(&info_for_update, allow_receive)
+                })
+                .await
+                .map_err(|e| blocking_join_error("update_allow_receive worker failed", e))??;
             }
             SyncEvent::UpdateNoteName { note_name, .. } => {
-                self.sync_device_manager
-                    .update_note_name(&info, note_name.clone())?;
+                let mgr = self.sync_device_manager.clone();
+                let info_for_update = info.clone();
+                let note_name = note_name.clone();
+                tokio::task::spawn_blocking(move || {
+                    mgr.update_note_name(&info_for_update, note_name)
+                })
+                .await
+                .map_err(|e| blocking_join_error("update_note_name worker failed", e))??;
             }
             // `completion` is dropped with the event, after this returns.
             SyncEvent::NotifyExit { .. } => {

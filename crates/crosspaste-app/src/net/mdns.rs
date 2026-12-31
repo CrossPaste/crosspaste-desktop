@@ -444,7 +444,7 @@ async fn wait_network_change(rx: &mut watch::Receiver<u64>, open: bool) -> bool 
 
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_discovery(
-    interfaces: &NetworkInterfaceService,
+    interfaces: &Arc<NetworkInterfaceService>,
     sync_info: &SyncInfoFactory,
     presence: &mut Presence,
     active: &mut Option<ActiveDiscovery>,
@@ -454,7 +454,18 @@ async fn reconcile_discovery(
     search_deadline: &mut Option<tokio::time::Instant>,
     force_rebuild: bool,
 ) -> bool {
-    let mut selected = interfaces.resolve_network_interfaces();
+    let interfaces_for_resolve = interfaces.clone();
+    let mut selected = match tokio::task::spawn_blocking(move || {
+        interfaces_for_resolve.resolve_network_interfaces()
+    })
+    .await
+    {
+        Ok(selected) => selected,
+        Err(error) => {
+            tracing::warn!(%error, "Network interface resolution task failed");
+            return false;
+        }
+    };
     selected.sort_unstable_by(|a, b| (&a.name, &a.host_address).cmp(&(&b.name, &b.host_address)));
     if !force_rebuild
         && active

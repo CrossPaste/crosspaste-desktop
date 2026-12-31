@@ -465,6 +465,11 @@ impl AppHost {
     where
         F: FnOnce() + Send + 'static,
     {
+        let _storage_guard = match self.storage_lifecycle_lock.try_read() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
         let guard = match self.service_host.try_read() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),

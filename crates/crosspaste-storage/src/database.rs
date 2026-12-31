@@ -173,6 +173,9 @@ impl DerefMut for WriteConnection<'_> {
 
 impl Drop for WriteConnection<'_> {
     fn drop(&mut self) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
         if self.hooks.committed_dirty.swap(false, Ordering::AcqRel) {
             self.paste_changes
                 .send_modify(|rev| *rev = rev.wrapping_add(1));
@@ -252,13 +255,33 @@ impl Drop for ReadConnection<'_> {
 }
 
 pub struct Database {
-    /// Declared BEFORE `writer` so all pooled read-only connections are closed first on `Drop`.
-    /// That leaves `writer` as the sole remaining read-write connection when it closes, allowing
-    /// SQLite to perform a clean final WAL checkpoint and unlink `-wal`/`-shm`.
+    /// Declared BEFORE `writer` (and explicitly taken first in `Drop::drop`) so all pooled
+    /// read-only connections are closed first. That leaves `writer` as the sole remaining
+    /// read-write connection when it closes, allowing SQLite to perform a clean final WAL
+    /// checkpoint and unlink `-wal`/`-shm`.
     read_pool: Option<ReadPool>,
     writer: Mutex<Connection>,
     paste_change_hooks: Arc<PasteChangeHooks>,
     paste_changes: watch::Sender<u64>,
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        // Close every pooled read-only connection before closing `writer` so SQLite's final WAL
+        // checkpoint can run cleanly when `writer` closes.
+        drop(self.read_pool.take());
+        // Roll back any dangling transaction and detach hooks before `sqlite3_close()` runs: in
+        // `rusqlite 0.44`, boxed hook closures are owned via `sqlite3_set_clientdata`, which
+        // SQLite frees during `sqlite3Close` BEFORE `sqlite3RollbackAll` invokes `rollback_hook`,
+        // causing a use-after-free SIGSEGV if a connection drops with an open transaction.
+        let conn = self.writer.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+        let _ = conn.update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+        let _ = conn.commit_hook(None::<fn() -> bool>);
+        let _ = conn.rollback_hook(None::<fn()>);
+    }
 }
 
 impl Database {
@@ -438,9 +461,9 @@ fn apply_read_pragmas(conn: &Connection) -> Result<()> {
 
 /// The pragmas Kotlin sets through sqlite-jdbc's connection properties.
 fn apply_pragmas(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "busy_timeout", 10_000)?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.pragma_update(None, "busy_timeout", 10_000)?;
     // Cap SQLite's page cache at 1 MiB (down from the 2 MiB default) so background cleanup scans
     // do not retain multi-megabyte idle heap buffers in the desktop resident footprint.
     conn.pragma_update(None, "cache_size", -1024)?;
@@ -990,5 +1013,31 @@ mod tests {
             .query_row("SELECT name FROM TagEntity", [], |row| row.get(0))
             .unwrap();
         assert_eq!(tag, "persisted");
+    }
+
+    #[test]
+    fn dropping_database_with_uncommitted_transaction_rolls_back_without_crashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_NAME);
+        {
+            let db = Database::open(&path).unwrap();
+            let writer = db.write_connection();
+            writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            writer
+                .execute(
+                    "INSERT INTO TagEntity(name, color, sortOrder) VALUES ('uncommitted', 1, 1)",
+                    [],
+                )
+                .unwrap();
+            // Drop `writer` and `db` without committing: must roll back cleanly without
+            // triggering a `rusqlite 0.44` rollback_hook use-after-free during `sqlite3_close`.
+        }
+        let reopened = Database::open(&path).unwrap();
+        let count: i64 = reopened
+            .read_connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM TagEntity", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

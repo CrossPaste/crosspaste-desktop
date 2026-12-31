@@ -567,38 +567,70 @@ impl PairingProtocolV3Service {
             self.cleanup_runtime(session_id);
             return PairingV3PinResult::Refused(PairingIdentityInvalid);
         }
-        let mut persistence_failed = false;
-        let completed = self
-            .session_store
-            .complete_trust(session_id, async |_| {
-                let persist_result = match session.peer_tls_spki_sha256 {
-                    Some(peer_spki) => self
-                        .secure_store
-                        .save_crypt_public_key_with_tls_pin(
-                            &session.peer_app_instance_id,
-                            &session.peer_crypt_public_key,
-                            &peer_spki,
-                            MAX_TRANSPORT_VERSION,
-                        )
-                        .map(drop),
-                    None => self.secure_store.save_crypt_public_key(
-                        &session.peer_app_instance_id,
-                        &session.peer_crypt_public_key,
-                    ),
-                };
-                match persist_result {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::error!(
-                            "pairing v3 key persistence failed session={}: {e}",
-                            short_id(session_id)
-                        );
-                        persistence_failed = true;
-                        false
+        // Detach the critical section (session gate lock -> SQLite key persistence -> `Trusted`
+        // transition) into an independent task so cancelling the outer caller future mid-write
+        // cannot persist a key while leaving the session stuck in `Committing`.
+        let session_store = self.session_store.clone();
+        let secure_store = self.secure_store.clone();
+        let session_id_owned = session_id.to_owned();
+        let peer_id = session.peer_app_instance_id.clone();
+        let peer_key = session.peer_crypt_public_key.clone();
+        let peer_spki = session.peer_tls_spki_sha256;
+        let commit_task = tokio::spawn(async move {
+            let mut persistence_failed = false;
+            let completed = session_store
+                .complete_trust(&session_id_owned, async |_| {
+                    let secure_store = secure_store.clone();
+                    let peer_id = peer_id.clone();
+                    let peer_key = peer_key.clone();
+                    let persist_result = tokio::task::spawn_blocking(move || match peer_spki {
+                        Some(spki) => secure_store
+                            .save_crypt_public_key_with_tls_pin(
+                                &peer_id,
+                                &peer_key,
+                                &spki,
+                                MAX_TRANSPORT_VERSION,
+                            )
+                            .map(drop),
+                        None => secure_store.save_crypt_public_key(&peer_id, &peer_key),
+                    })
+                    .await;
+                    match persist_result {
+                        Ok(Ok(())) => true,
+                        Ok(Err(e)) => {
+                            tracing::error!(
+                                "pairing v3 key persistence failed session={}: {e}",
+                                short_id(&session_id_owned)
+                            );
+                            persistence_failed = true;
+                            false
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "pairing v3 key persistence worker failed session={}: {e}",
+                                short_id(&session_id_owned)
+                            );
+                            persistence_failed = true;
+                            false
+                        }
                     }
-                }
-            })
-            .await;
+                })
+                .await;
+            (completed, persistence_failed)
+        });
+        let (completed, persistence_failed) = match commit_task.await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::error!(
+                    "pairing v3 commit task failed session={}: {e}",
+                    short_id(session_id)
+                );
+                return PairingV3PinResult::NetworkError {
+                    failure: ClientApiError::UnknownError,
+                    commit_pending: true,
+                };
+            }
+        };
         if persistence_failed {
             return PairingV3PinResult::NetworkError {
                 failure: ClientApiError::UnknownError,

@@ -248,6 +248,7 @@ impl PasteSyncService {
         seen: impl Iterator<Item = &'a str>,
     ) -> Result<(), Code> {
         let max_non_file_bytes = self.live_max_non_file_bytes();
+        crate::sync::paste_receive::strip_unsyncable_file_companions(&mut paste);
         crosspaste_core::paste::native_formats::sanitize_native_formats_in_paste_with_non_file_limit(
             &mut paste,
             max_non_file_bytes,

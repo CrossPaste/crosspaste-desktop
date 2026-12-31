@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 pub use crate::persist::SyncedBackupUpdateError;
-use crate::persist::{AtomicJsonFile, LoadOutcome};
+use crate::persist::{AtomicJsonFile, LoadOrResetOutcome};
 
 pub use self::migration::{load_or_migrate_owner, load_readonly, migrate_legacy_value};
 pub use self::schema::{
@@ -115,10 +115,14 @@ impl JsonConfigStore {
 
 impl ConfigStore for JsonConfigStore {
     fn load(&self) -> io::Result<AppConfig> {
-        match self.file.load_or_recover(decode_app_config_value) {
-            Ok(LoadOutcome::Loaded(cfg)) => Ok(cfg),
-            Ok(LoadOutcome::Missing) => Ok(AppConfig::default()),
-            Ok(LoadOutcome::RecoveredFromBackup {
+        match self.file.load_or_recover_or_reset(
+            decode_app_config_value,
+            AppConfig::default,
+            encode_app_config_value,
+        ) {
+            Ok(LoadOrResetOutcome::Loaded(cfg)) => Ok(cfg),
+            Ok(LoadOrResetOutcome::Missing) => Ok(AppConfig::default()),
+            Ok(LoadOrResetOutcome::RecoveredFromBackup {
                 value,
                 corrupt_backup,
                 reason,
@@ -133,7 +137,8 @@ impl ConfigStore for JsonConfigStore {
                 );
                 Ok(value)
             }
-            Ok(LoadOutcome::CorruptNoBackup {
+            Ok(LoadOrResetOutcome::ResetToDefault {
+                value,
                 corrupt_backup,
                 reason,
             }) => {
@@ -145,13 +150,7 @@ impl ConfigStore for JsonConfigStore {
                         .map(|p| p.display().to_string())
                         .unwrap_or_default()
                 );
-                let defaults = AppConfig::default();
-                if let Err(save_err) = self.save(&defaults) {
-                    tracing::error!(
-                        "failed to write clean app config after quarantine ({save_err})"
-                    );
-                }
-                Ok(defaults)
+                Ok(value)
             }
             Err(e) => {
                 tracing::error!(

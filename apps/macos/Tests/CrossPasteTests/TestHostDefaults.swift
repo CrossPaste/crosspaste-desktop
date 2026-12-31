@@ -27,4 +27,7 @@ extension AppHostProtocol {
     public func dismissNetworkWarning() throws {}
     public func openNetworkSettings() throws {}
     public func releaseIdleMemory() {}
+    public func refreshLaunchAtLogin() throws -> SettingsSnapshot {
+        try currentSettings()
+    }
 }

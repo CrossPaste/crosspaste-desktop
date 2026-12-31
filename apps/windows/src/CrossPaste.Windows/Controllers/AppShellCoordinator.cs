@@ -1089,9 +1089,10 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
             {
                 _ = host.ConsumeDroppedContent(payload);
             }
-            catch
+            catch (Exception ex)
             {
                 // Ignore drop ingestion errors while host is transitioning or shutting down.
+                ShellLogger.Warn("AppShellCoordinator", $"Dropped content ingestion failed: {ex.Message}");
             }
         });
     }

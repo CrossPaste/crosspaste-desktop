@@ -17,6 +17,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -26,12 +27,36 @@ use tokio::runtime::{Handle, Runtime};
 use crate::app_lock::AppLock;
 pub use crate::app_module::LaunchMode;
 use crate::app_module::{AppModule, SyncStartupState};
-use crate::app_startup::sync_launch_at_login_on_startup;
+use crate::app_startup::sync_launch_at_login_on_startup_with_state;
 use crate::bootstrap::{self, BootstrapError, SingleInstanceBootstrap};
 
 /// Maximum time [`ServiceHost::shutdown`] waits for background runtime threads after
 /// [`AppModule::shutdown`] has already stopped every managed service.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time [`ServiceHost::shutdown_and_migrate`] waits after Tokio runtime shutdown for any
+/// detached blocking worker to drop its last `Arc<Database>` before aborting migration.
+const DATABASE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const DATABASE_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+fn take_exclusive_database(
+    mut db: Arc<crosspaste_storage::Database>,
+    timeout: Duration,
+) -> Result<crosspaste_storage::Database, Arc<crosspaste_storage::Database>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match Arc::try_unwrap(db) {
+            Ok(owned) => return Ok(owned),
+            Err(shared) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(shared);
+                }
+                db = shared;
+                std::thread::sleep(DATABASE_DRAIN_POLL_INTERVAL.min(deadline - now));
+            }
+        }
+    }
+}
 
 /// Lower and upper bounds for the background Tokio worker pool.
 ///
@@ -341,7 +366,22 @@ impl ServiceHost {
         // Sync launch-at-login before starting services and publishing `cli-endpoint.json`,
         // reading the latest committed config under the shared launch-at-login sync lock.
         if options.apply_launch_at_login {
-            sync_launch_at_login_on_startup(app.config_manager(), first_launch);
+            sync_launch_at_login_on_startup_with_state(
+                app.config_manager(),
+                app.state_manager(),
+                first_launch,
+            );
+        } else if first_launch
+            && cfg!(target_os = "macos")
+            && !cfg!(debug_assertions)
+            && !auto_start_sync_disabled_by_env()
+            && app.config_manager().current().general.enable_auto_start_up
+        {
+            // Headless first launch created `app.lock` without running GUI login-item registration;
+            // remember to attempt initial registration on the first interactive GUI launch.
+            let _ = app.state_manager().update(|st| {
+                st.platform.macos.pending_login_item_registration = true;
+            });
         }
 
         app.cli_server()
@@ -480,6 +520,10 @@ impl ServiceHost {
         }
         let current_storage_root = app.effective_storage_root().to_path_buf();
         let config_manager = app.config_manager().clone();
+        // Retain a strong reference so this thread—rather than a background worker—becomes the
+        // sole owner via `Arc::try_unwrap` and synchronously completes `Database::drop` (closing
+        // all pooled readers + final writer WAL checkpoint) before `migrate_storage` copies files.
+        let owned_db_handle = app.database().clone();
 
         tracing::info!(
             origin = %current_storage_root.display(),
@@ -495,20 +539,44 @@ impl ServiceHost {
             runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
 
-        // Run migration while `app.lock` is still held and SQLite is completely closed.
-        let migration_result = crate::storage_migration::migrate_storage(
-            &current_storage_root,
-            &target_path,
-            &config_manager,
-        );
-        match &migration_result {
-            Ok(()) => {
-                tracing::info!(target = %target_path.display(), "Storage migration completed")
+        let migration_result = match take_exclusive_database(
+            owned_db_handle,
+            DATABASE_DRAIN_TIMEOUT,
+        ) {
+            Err(shared_db) => {
+                let active_external_refs = Arc::strong_count(&shared_db).saturating_sub(1);
+                tracing::error!(
+                    active_external_refs,
+                    target = %target_path.display(),
+                    "Database still has active references after runtime shutdown; aborting storage migration to protect data integrity"
+                );
+                drop(shared_db);
+                Err(
+                    "Database is still in use by background tasks; aborted storage migration. Please try again."
+                        .into(),
+                )
             }
-            Err(err) => {
-                tracing::error!(target = %target_path.display(), error = %err, "Storage migration failed")
+            Ok(exclusive_db) => {
+                // Synchronously close the read pool and writer connection on this thread so the
+                // final SQLite WAL checkpoint and `-wal`/`-shm` cleanup finish before copying.
+                drop(exclusive_db);
+                // Run migration while `app.lock` is still held and SQLite is completely closed.
+                let result = crate::storage_migration::migrate_storage(
+                    &current_storage_root,
+                    &target_path,
+                    &config_manager,
+                );
+                match &result {
+                    Ok(()) => {
+                        tracing::info!(target = %target_path.display(), "Storage migration completed")
+                    }
+                    Err(err) => {
+                        tracing::error!(target = %target_path.display(), error = %err, "Storage migration failed")
+                    }
+                }
+                result
             }
-        }
+        };
 
         if self.owns_file_logger {
             self.owns_file_logger = false;
@@ -988,5 +1056,142 @@ mod tests {
                 "expected falsy value: {falsy:?}"
             );
         }
+    }
+
+    #[test]
+    fn shutdown_and_migrate_aborts_if_database_arc_is_still_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let single = single_instance_for(dir.path(), test_config(0));
+
+        let mut host = ServiceHost::start_with_options(
+            LaunchMode::Gui,
+            single,
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+                pasteboard: None,
+                allow_storage_migration: true,
+                init_logging: false,
+            },
+        )
+        .unwrap();
+
+        // Simulate an un-drained background task still holding an `Arc<Database>` across shutdown.
+        let leaked_db = host.app().unwrap().database().clone();
+        let err = host.shutdown_and_migrate(target.clone()).unwrap_err();
+        assert!(
+            err.contains("Database is still in use"),
+            "expected drain-abort error, got: {err}"
+        );
+        assert!(
+            dir.path().join(DB_NAME).exists(),
+            "origin database must stay intact when migration aborts"
+        );
+        assert!(
+            !target.join(DB_NAME).exists(),
+            "target directory must not receive partial copy when migration aborts"
+        );
+        drop(leaked_db);
+    }
+
+    #[test]
+    fn shutdown_and_migrate_waits_for_delayed_external_db_release_and_checkpoints_wal_before_copy()
+    {
+        let origin_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let data_dir = origin_dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut app_lock = AppLock::new(origin_dir.path());
+        let state = app_lock.acquire_lock();
+        assert!(state.acquired_lock);
+        let bootstrap = Bootstrap {
+            user_dir: origin_dir.path().to_path_buf(),
+            data_dir: data_dir.clone(),
+            app_instance_id: "host-test".into(),
+            secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
+            config: test_config(0),
+            state: AppState::default(),
+        };
+        let single = SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch);
+
+        let mut host = ServiceHost::start_with_options(
+            LaunchMode::Gui,
+            single,
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+                pasteboard: None,
+                allow_storage_migration: true,
+                init_logging: false,
+            },
+        )
+        .unwrap();
+
+        let external_db = host.app().unwrap().database().clone();
+        // Pin a read snapshot so subsequent committed writes stay in `-wal` until `external_db`
+        // releases the reader and `Database::drop` runs the final WAL checkpoint.
+        let mut pinned_reader = external_db.read_connection().unwrap();
+        let pinned_tx = pinned_reader.read_transaction().unwrap();
+        let marker_count: i64 = pinned_tx
+            .query_row("SELECT COUNT(*) FROM TagEntity", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(marker_count, 0);
+
+        // Commit a substantial WAL payload (multiple megabytes so final checkpoint takes real I/O)
+        // plus sentinel rows that MUST survive migration.
+        {
+            let writer = external_db.write_connection();
+            writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            let blob = "x".repeat(64 * 1024);
+            for idx in 1..=64_i64 {
+                let name = format!("tag-{idx}-{blob}");
+                writer
+                    .execute(
+                        "INSERT INTO TagEntity (id, name, color, sortOrder) VALUES (?1, ?2, 0, ?1)",
+                        (&idx, &name),
+                    )
+                    .unwrap();
+            }
+            writer.execute_batch("COMMIT;").unwrap();
+        }
+        assert!(
+            data_dir.join(format!("{DB_NAME}-wal")).exists(),
+            "committed writes must reside in WAL while read snapshot is pinned"
+        );
+        drop(pinned_tx);
+        drop(pinned_reader);
+
+        // Release the external `Arc<Database>` asynchronously while migration is waiting, so
+        // `take_exclusive_database` must take ownership via `Arc::try_unwrap` and synchronously
+        // finish `Database::drop` + WAL checkpoint before copying files.
+        let releaser = std::thread::spawn(move || {
+            let mut reader_hold = external_db.read_connection().unwrap();
+            let tx_hold = reader_hold.read_transaction().unwrap();
+            let _: i64 = tx_hold
+                .query_row("SELECT COUNT(*) FROM TagEntity", [], |row| row.get(0))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            drop(tx_hold);
+            drop(reader_hold);
+            drop(external_db);
+        });
+
+        host.shutdown_and_migrate(target_dir.path().to_path_buf())
+            .expect("migration must succeed after delayed external DB release");
+        releaser.join().unwrap();
+
+        let migrated_db =
+            crosspaste_storage::Database::open(&target_dir.path().join("data").join(DB_NAME))
+                .unwrap();
+        let migrated_count: i64 = migrated_db
+            .read_connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM TagEntity", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            migrated_count, 64,
+            "all WAL-committed rows must be checkpointed into the migrated database"
+        );
     }
 }

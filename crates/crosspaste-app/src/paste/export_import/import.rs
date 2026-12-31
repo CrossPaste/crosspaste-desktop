@@ -243,6 +243,10 @@ fn import_single_paste<R: io::Read + io::Seek>(
         error!(index, %err, "Rejected unsafe import record paths");
         return ImportSingleOutcome::Skipped;
     }
+    crosspaste_core::paste::native_formats::sanitize_native_formats_in_paste(
+        &mut paste_data,
+        crosspaste_core::paste::native_formats::MAX_NATIVE_FORMATS_TOTAL_BYTES,
+    );
 
     let has_files = paste_data
         .appear_items()

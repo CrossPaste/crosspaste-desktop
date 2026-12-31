@@ -1213,3 +1213,174 @@ fn linux_persistent_executable_prefers_validated_appimage_path() {
     let content = fs::read_to_string(svc.desktop_file_path()).unwrap();
     assert!(content.contains("--appimage-extract-and-run --minimize"));
 }
+
+#[test]
+fn sync_launch_at_login_with_state_retries_after_first_launch_failure_and_clears_on_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_mgr = ConfigManager::for_user_dir(dir.path(), AppConfig::default());
+    let state_mgr =
+        crate::state::StateManager::for_user_dir(dir.path(), crate::state::AppState::default());
+
+    // Launch #1 (brand-new first launch, e.g. from DMG/Translocation): registration fails with no
+    // authoritative OS state -> preserve `enable_auto_start_up = true` and persist pending retry.
+    let mut launch1_initial_flag = None;
+    let outcome1 = sync_launch_at_login_on_startup_with_state_using(
+        &cfg_mgr,
+        &state_mgr,
+        true,
+        |enabled, attempt_initial| {
+            launch1_initial_flag = Some(attempt_initial);
+            LaunchAtLoginSyncOutcome::failed(enabled, None, "translocated app bundle")
+        },
+    );
+    assert_eq!(launch1_initial_flag, Some(true));
+    assert_eq!(outcome1.effective_enabled, None);
+    assert!(cfg_mgr.current().general.enable_auto_start_up);
+    assert!(
+        state_mgr
+            .current()
+            .platform
+            .macos
+            .pending_login_item_registration
+    );
+
+    // Launch #2 (`is_first_launch = false`, after moving to `/Applications`): pending retry flag
+    // re-enables initial registration attempt; once OS confirms `Enabled`, retry flag clears.
+    let mut launch2_initial_flag = None;
+    let outcome2 = sync_launch_at_login_on_startup_with_state_using(
+        &cfg_mgr,
+        &state_mgr,
+        false,
+        |_, attempt_initial| {
+            launch2_initial_flag = Some(attempt_initial);
+            LaunchAtLoginSyncOutcome::applied(true)
+        },
+    );
+    assert_eq!(launch2_initial_flag, Some(true));
+    assert_eq!(outcome2.effective_enabled, Some(true));
+    assert!(cfg_mgr.current().general.enable_auto_start_up);
+    assert!(
+        !state_mgr
+            .current()
+            .platform
+            .macos
+            .pending_login_item_registration
+    );
+
+    // Launch #3 (routine startup): `attempt_initial_enable` is now `false` so manual disable in
+    // System Settings is respected.
+    let mut launch3_initial_flag = None;
+    let _ = sync_launch_at_login_on_startup_with_state_using(
+        &cfg_mgr,
+        &state_mgr,
+        false,
+        |_, attempt_initial| {
+            launch3_initial_flag = Some(attempt_initial);
+            LaunchAtLoginSyncOutcome::applied(false)
+        },
+    );
+    assert_eq!(launch3_initial_flag, Some(false));
+    assert!(!cfg_mgr.current().general.enable_auto_start_up);
+    assert!(
+        !state_mgr
+            .current()
+            .platform
+            .macos
+            .pending_login_item_registration
+    );
+}
+
+#[test]
+fn reconcile_launch_at_login_from_os_updates_config_on_drift_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_mgr = ConfigManager::for_user_dir(dir.path(), AppConfig::default());
+    assert!(cfg_mgr.current().general.enable_auto_start_up);
+
+    // OS query unavailable -> no config mutation.
+    assert_eq!(
+        reconcile_launch_at_login_from_os_with(&cfg_mgr, || None),
+        None
+    );
+    assert!(cfg_mgr.current().general.enable_auto_start_up);
+
+    // User disabled login item in System Settings -> config reconciles to `false`.
+    assert_eq!(
+        reconcile_launch_at_login_from_os_with(&cfg_mgr, || Some(false)),
+        Some(false)
+    );
+    assert!(!cfg_mgr.current().general.enable_auto_start_up);
+
+    // User later approved/enabled login item in System Settings -> config reconciles to `true`.
+    assert_eq!(
+        reconcile_launch_at_login_from_os_with(&cfg_mgr, || Some(true)),
+        Some(true)
+    );
+    assert!(cfg_mgr.current().general.enable_auto_start_up);
+}
+
+#[test]
+fn reconcile_launch_at_login_with_state_preserves_pending_first_launch_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_mgr = ConfigManager::for_user_dir(dir.path(), AppConfig::default());
+    let state_mgr =
+        crate::state::StateManager::for_user_dir(dir.path(), crate::state::AppState::default());
+
+    // Simulate failed brand-new first launch (e.g. from DMG / App Translocation).
+    let outcome = sync_launch_at_login_on_startup_with_state_using(
+        &cfg_mgr,
+        &state_mgr,
+        true,
+        |enabled, attempt_initial| {
+            assert!(attempt_initial);
+            LaunchAtLoginSyncOutcome::failed(enabled, None, "translocated app bundle")
+        },
+    );
+    assert_eq!(outcome.effective_enabled, None);
+    assert!(cfg_mgr.current().general.enable_auto_start_up);
+    assert!(
+        state_mgr
+            .current()
+            .platform
+            .macos
+            .pending_login_item_registration
+    );
+
+    // Opening Settings / refocusing the app before moving to `/Applications` triggers a read-only
+    // OS refresh returning `false` (`NotRegistered`): must preserve both `enable_auto_start_up`
+    // and `pending_login_item_registration` so the next launch still retries registration.
+    assert_eq!(
+        reconcile_launch_at_login_from_os_with_state_using(&cfg_mgr, &state_mgr, || Some(false)),
+        Some(false)
+    );
+    assert!(cfg_mgr.current().general.enable_auto_start_up);
+    assert!(
+        state_mgr
+            .current()
+            .platform
+            .macos
+            .pending_login_item_registration
+    );
+
+    // If the user manually enables CrossPaste in System Settings (`Some(true)`), clear the
+    // pending retry flag while keeping `enable_auto_start_up = true`.
+    assert_eq!(
+        reconcile_launch_at_login_from_os_with_state_using(&cfg_mgr, &state_mgr, || Some(true)),
+        Some(true)
+    );
+    assert!(cfg_mgr.current().general.enable_auto_start_up);
+    assert!(
+        !state_mgr
+            .current()
+            .platform
+            .macos
+            .pending_login_item_registration
+    );
+
+    // Once no retry is pending, a subsequent System Settings disable (`Some(false)`) reconciles
+    // `enable_auto_start_up` back to `false` as usual.
+    assert_eq!(
+        reconcile_launch_at_login_from_os_with_state_using(&cfg_mgr, &state_mgr, || Some(false)),
+        Some(false)
+    );
+    assert!(!cfg_mgr.current().general.enable_auto_start_up);
+}

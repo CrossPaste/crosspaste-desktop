@@ -30,6 +30,16 @@ impl AppHost {
         Ok(self.settings.current_snapshot())
     }
 
+    /// Reconciles `enable_auto_start_up` with the live OS login-item / StartupTask state
+    /// (read-only OS probe; never calls `register()` / `unregister()`) and returns the latest
+    /// settings snapshot.
+    pub fn refresh_launch_at_login(&self) -> Result<SettingsSnapshot, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.settings.refresh_launch_at_login())
+    }
+
     /// Applies a partial settings update through the abstracted [`ConfigManager`] / [`ConfigStore`]
     /// and notifies all settings subscribers.
     ///
