@@ -222,14 +222,10 @@ public final class UpdateCheckStore: ObservableObject {
     }
 
     public nonisolated static func hasValidManualProxy(_ settings: SettingsSnapshot) -> Bool {
-        let host = settings.proxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty,
-              let port = Int(settings.proxyPort.trimmingCharacters(in: .whitespacesAndNewlines)),
-              port > 0, port <= 65535
-        else {
-            return false
-        }
-        return true
+        CrossPasteFFI.validateManualProxy(
+            rawHost: settings.proxyHost,
+            rawPort: settings.proxyPort
+        ) != nil
     }
 
     /// Builds an ephemeral `URLSession` honoring manual HTTP/SOCKS proxy settings.
@@ -239,25 +235,29 @@ public final class UpdateCheckStore: ObservableObject {
         config.timeoutIntervalForResource = 15
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
 
-        if settings.useManualProxy {
-            let host = settings.proxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !host.isEmpty, let port = Int(settings.proxyPort.trimmingCharacters(in: .whitespacesAndNewlines)), port > 0, port <= 65535 {
-                if settings.proxyType.uppercased() == "SOCKS" {
-                    config.connectionProxyDictionary = [
-                        kCFNetworkProxiesSOCKSEnable as String: true,
-                        kCFNetworkProxiesSOCKSProxy as String: host,
-                        kCFNetworkProxiesSOCKSPort as String: port,
-                    ]
-                } else {
-                    config.connectionProxyDictionary = [
-                        kCFNetworkProxiesHTTPEnable as String: true,
-                        kCFNetworkProxiesHTTPProxy as String: host,
-                        kCFNetworkProxiesHTTPPort as String: port,
-                        kCFNetworkProxiesHTTPSEnable as String: true,
-                        kCFNetworkProxiesHTTPSProxy as String: host,
-                        kCFNetworkProxiesHTTPSPort as String: port,
-                    ]
-                }
+        if settings.useManualProxy,
+           let validated = CrossPasteFFI.validateManualProxy(
+               rawHost: settings.proxyHost,
+               rawPort: settings.proxyPort
+           )
+        {
+            let host = validated.host
+            let port = Int(validated.portNum)
+            if CrossPasteFFI.normalizeProxyType(raw: settings.proxyType) == "SOCKS" {
+                config.connectionProxyDictionary = [
+                    kCFNetworkProxiesSOCKSEnable as String: true,
+                    kCFNetworkProxiesSOCKSProxy as String: host,
+                    kCFNetworkProxiesSOCKSPort as String: port,
+                ]
+            } else {
+                config.connectionProxyDictionary = [
+                    kCFNetworkProxiesHTTPEnable as String: true,
+                    kCFNetworkProxiesHTTPProxy as String: host,
+                    kCFNetworkProxiesHTTPPort as String: port,
+                    kCFNetworkProxiesHTTPSEnable as String: true,
+                    kCFNetworkProxiesHTTPSProxy as String: host,
+                    kCFNetworkProxiesHTTPSPort as String: port,
+                ]
             }
         }
         return URLSession(configuration: config)

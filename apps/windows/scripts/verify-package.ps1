@@ -665,6 +665,9 @@ if ($TestInstallerLifecycle) {
             "DWriteCore.dll",
             "Microsoft.Windows.Widgets.dll",
             "Microsoft.Windows.AI.MachineLearning.dll",
+            "Microsoft.Windows.Vision.winmd",
+            "Microsoft.Windows.SemanticSearch.winmd",
+            "WindowsAppRuntime.png",
             "WindowsAppSdk.AppxDeploymentExtensions.Desktop.dll",
             "workloads.json",
             "NpuDetect\NPUDetect.dll"
