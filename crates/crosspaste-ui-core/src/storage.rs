@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crosspaste_app::clean::CLEAN_TIME_OPTIONS;
+use crosspaste_app::clean::{
+    CLEAN_TIME_OPTIONS, TEXT_RETENTION_OPTIONS, text_retention_options_for_value,
+};
 use crosspaste_app::paste::export_import::{
     PasteExportOutcome, PasteExportRequest, PasteImportOutcome,
 };
@@ -36,6 +38,42 @@ pub fn clean_time_options() -> Vec<CleanTimeOptionViewModel> {
         .map(|opt| CleanTimeOptionViewModel {
             index: opt.index,
             days: opt.days,
+            quantity: opt.quantity,
+            unit_key: opt.unit_key.to_owned(),
+        })
+        .collect()
+}
+
+/// One retention-period option for text expiration cleanup (`0` = Forever / disabled).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextRetentionOptionViewModel {
+    pub minutes: i32,
+    pub quantity: i32,
+    pub unit_key: String,
+}
+
+/// Returns all standard text retention presets (`Forever`, 1–30 minutes, 1 hour, 1 day, 1 week,
+/// 1 month, 1 year) in ascending duration order.
+pub fn text_retention_options() -> Vec<TextRetentionOptionViewModel> {
+    TEXT_RETENTION_OPTIONS
+        .iter()
+        .map(|opt| TextRetentionOptionViewModel {
+            minutes: opt.minutes,
+            quantity: opt.quantity,
+            unit_key: opt.unit_key.to_owned(),
+        })
+        .collect()
+}
+
+/// Returns [`text_retention_options`] plus a sorted synthetic entry when `selected_minutes` is a
+/// positive custom CLI-configured value not present in the standard preset list.
+pub fn text_retention_options_for_selection(
+    selected_minutes: i32,
+) -> Vec<TextRetentionOptionViewModel> {
+    text_retention_options_for_value(selected_minutes)
+        .into_iter()
+        .map(|opt| TextRetentionOptionViewModel {
+            minutes: opt.minutes,
             quantity: opt.quantity,
             unit_key: opt.unit_key.to_owned(),
         })

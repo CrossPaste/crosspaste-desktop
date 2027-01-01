@@ -52,6 +52,11 @@ public final class StorageStore: ObservableObject {
     ]
 
     public let cleanTimeOptions: [CleanTimeOptionViewModel] = CrossPasteFFI.cleanTimeOptions()
+    public let textRetentionOptions: [TextRetentionOptionViewModel] = CrossPasteFFI.textRetentionOptions()
+
+    public func textRetentionOptions(for selectedMinutes: Int32) -> [TextRetentionOptionViewModel] {
+        CrossPasteFFI.textRetentionOptionsForSelection(selectedMinutes: selectedMinutes)
+    }
 
     private var host: AppHostProtocol?
     private var migrationProgressTask: Task<Void, Never>?

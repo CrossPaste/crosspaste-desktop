@@ -324,6 +324,18 @@ impl Pasteboard for LinuxPasteboard {
         written.map(|raw| offset.saturating_add(raw))
     }
 
+    fn clear_if_unchanged(&self, expected_change_count: i64) -> Option<i64> {
+        self.maybe_fallback_to_x11();
+        let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
+        let offset = guard.change_count_offset;
+        let expected_raw = expected_change_count.checked_sub(offset)?;
+        let cleared = match &guard.backend {
+            Backend::Wayland(w) => w.clear_if_unchanged(expected_raw),
+            Backend::X11(x) => x.clear_if_unchanged(expected_raw),
+        };
+        cleared.map(|raw| offset.saturating_add(raw))
+    }
+
     fn subscribe_changes(
         &self,
         on_change: Box<dyn Fn() + Send + Sync>,

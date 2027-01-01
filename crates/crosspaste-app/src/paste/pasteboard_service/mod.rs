@@ -419,6 +419,73 @@ impl PasteboardService {
         None
     }
 
+    /// Clears the OS system clipboard ONLY if its live content still corresponds to one of
+    /// `expired_paste_ids` (matching the tracked `change_count` or resynced Wayland own-write
+    /// origin). Never touches the clipboard when the user has already copied newer content.
+    pub async fn clear_if_matches_paste_ids(&self, expired_paste_ids: &[i64]) -> bool {
+        if expired_paste_ids.is_empty() {
+            return false;
+        }
+        // Fast path: avoid acquiring `write_lock` or probing the OS clipboard when the active
+        // tracked paste ID is not among the expired rows.
+        let maybe_matches = {
+            let current = *crate::concurrency::lock(&self.current_paste);
+            let last_own = *crate::concurrency::lock(&self.last_own_write);
+            current.is_some_and(|(_, id)| expired_paste_ids.contains(&id))
+                || matches!(last_own, Some((_, Some(id))) if expired_paste_ids.contains(&id))
+        };
+        if !maybe_matches {
+            return false;
+        }
+
+        let _guard = self.write_lock.lock().await;
+        let current = *crate::concurrency::lock(&self.current_paste);
+        let last_own = *crate::concurrency::lock(&self.last_own_write);
+
+        let direct_match = current.filter(|(_, id)| expired_paste_ids.contains(id));
+        let resync_match = match last_own {
+            Some((write_count, Some(id))) if expired_paste_ids.contains(&id) => {
+                Some((write_count, id))
+            }
+            _ => None,
+        };
+        if direct_match.is_none() && resync_match.is_none() {
+            return false;
+        }
+
+        let cleared = blocking(&self.pasteboard, move |p| {
+            if let Some((expected_count, paste_id)) = direct_match
+                && let Some(new_count) = p.clear_if_unchanged(expected_count)
+            {
+                return Some((new_count, paste_id));
+            }
+            if let Some((write_count, paste_id)) = resync_match {
+                let live = p.change_count();
+                if p.own_write_origin_change_count(live) == Some(write_count)
+                    && let Some(new_count) = p.clear_if_unchanged(live)
+                {
+                    return Some((new_count, paste_id));
+                }
+            }
+            None
+        })
+        .await;
+
+        if let Some((new_change_count, paste_id)) = cleared {
+            self.change_count.store(new_change_count, Ordering::Relaxed);
+            *crate::concurrency::lock(&self.owner_change_count) = None;
+            *crate::concurrency::lock(&self.current_paste) = None;
+            *crate::concurrency::lock(&self.last_own_write) = None;
+            info!(
+                paste_id,
+                "Cleared system clipboard for expired text history item"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     /// Writes a single [`PasteItem`] to the clipboard (Kotlin `tryWritePasteboard(pasteItem)`).
     /// Returns `true` when the clipboard was updated.
     #[allow(dead_code)] // Retained for callers that write standalone items without a paste ID.

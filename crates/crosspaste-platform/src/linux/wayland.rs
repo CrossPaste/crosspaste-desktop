@@ -128,6 +128,10 @@ enum Command {
         local_only: bool,
         reply: mpsc::SyncSender<Option<i64>>,
     },
+    ClearSelection {
+        expected_change_count: i64,
+        reply: mpsc::SyncSender<Option<i64>>,
+    },
     Shutdown,
 }
 
@@ -310,6 +314,18 @@ impl WaylandBackend {
         self.send_command(Command::WriteSelection {
             payloads,
             local_only,
+            reply: reply_tx,
+        })?;
+        reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
+    }
+
+    pub(crate) fn clear_if_unchanged(&self, expected_change_count: i64) -> Option<i64> {
+        if !self.is_alive() {
+            return None;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.send_command(Command::ClearSelection {
+            expected_change_count,
             reply: reply_tx,
         })?;
         reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
@@ -710,6 +726,7 @@ struct WaylandState {
     active_send_threads: Arc<AtomicUsize>,
 
     initial_roundtrip_done: bool,
+    pending_own_clear: bool,
     finished: bool,
 }
 
@@ -741,6 +758,7 @@ impl WaylandState {
             next_echo_seq: 0,
             active_send_threads: Arc::new(AtomicUsize::new(0)),
             initial_roundtrip_done: false,
+            pending_own_clear: false,
             finished: false,
         }
     }
@@ -792,6 +810,11 @@ impl WaylandState {
         }
 
         let Some(offer) = new_offer else {
+            if self.pending_own_clear {
+                self.pending_own_clear = false;
+                debug!("Wayland selection echoed our own clear; keeping current change_count");
+                return;
+            }
             self.echo_tracker.on_selection_cleared();
             let notify = {
                 let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -812,6 +835,8 @@ impl WaylandState {
             }
             return;
         };
+
+        self.pending_own_clear = false;
 
         let offer_id = offer.id();
         let raw_mime_types = self.pending_offers.remove(&offer_id).unwrap_or_default();
@@ -1023,6 +1048,7 @@ impl WaylandState {
             return None;
         }
 
+        self.pending_own_clear = false;
         self.active_sources.insert(
             source_id.clone(),
             StoredSource {
@@ -1049,6 +1075,39 @@ impl WaylandState {
             new_count,
         );
         Some(new_count)
+    }
+
+    fn handle_clear_selection(&mut self, expected_change_count: i64) -> Option<i64> {
+        let matches = {
+            let guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            guard.change_count == expected_change_count
+                || guard.own_write_origin_change_count == Some(expected_change_count)
+        };
+        if !matches {
+            return None;
+        }
+        match &self.device {
+            Some(ActiveDevice::Ext(dev)) => dev.set_selection(None),
+            Some(ActiveDevice::Wlr(dev)) => dev.set_selection(None),
+            None => return None,
+        }
+        if let Err(e) = self.conn.flush() {
+            warn!("Failed to flush Wayland selection clear: {e}");
+            return None;
+        }
+        if let Some(old) = self.current_offer.take() {
+            old.destroy();
+        }
+        self.echo_tracker.on_selection_cleared();
+        self.pending_own_clear = true;
+        let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        guard.change_count += 1;
+        guard.own_write_origin_change_count = None;
+        guard.mime_types.clear();
+        guard.from_crosspaste = false;
+        guard.concealed = false;
+        guard.active_app = None;
+        Some(guard.change_count)
     }
 
     fn teardown(&mut self) {
@@ -1318,6 +1377,13 @@ fn run_event_loop(
                     reply,
                 } => {
                     let result = state.handle_write_selection(payloads, local_only);
+                    let _ = reply.send(result);
+                }
+                Command::ClearSelection {
+                    expected_change_count,
+                    reply,
+                } => {
+                    let result = state.handle_clear_selection(expected_change_count);
                     let _ = reply.send(result);
                 }
                 Command::Shutdown => break 'outer,

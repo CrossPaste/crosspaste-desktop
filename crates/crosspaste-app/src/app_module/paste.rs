@@ -125,7 +125,8 @@ impl PasteSubsystem {
             storage.paste_dao.clone(),
             storage.task_dao.clone(),
             storage.config_manager.clone(),
-        );
+        )
+        .with_pasteboard_service(pasteboard_service.clone());
         let paste_service = Arc::new(PasteService::new(
             app_info.app_instance_id.clone(),
             storage.paste_dao.clone(),

@@ -458,6 +458,10 @@ impl Pasteboard for WindowsPasteboard {
         self.write_internal(contents, local_only, supplement_ansi_text)
     }
 
+    fn clear_if_unchanged(&self, expected_change_count: i64) -> Option<i64> {
+        self.clear_if_unchanged_internal(expected_change_count)
+    }
+
     fn subscribe_changes(
         &self,
         on_change: Box<dyn Fn() + Send + Sync>,
@@ -634,6 +638,42 @@ impl WindowsPasteboard {
         // `GetClipboardOwner()` that no concurrent writer hijacked the clipboard before trusting
         // the post-close sequence number; if another app already took over, return `pre_close_seq`
         // so the capture loop never misattributes the external copy as our own write.
+        let pre_close_seq = i64::from(unsafe { GetClipboardSequenceNumber() });
+        drop(guard);
+
+        let post_seq_before_check = i64::from(unsafe { GetClipboardSequenceNumber() });
+        let still_owner = unsafe { GetClipboardOwner() }.ok() == Some(owner_window.hwnd);
+        let post_seq_after_check = i64::from(unsafe { GetClipboardSequenceNumber() });
+        drop(owner_window);
+
+        let seq = if still_owner && post_seq_before_check == post_seq_after_check {
+            post_seq_before_check
+        } else {
+            pre_close_seq
+        };
+        Some(seq)
+    }
+
+    fn clear_if_unchanged_internal(&self, expected_change_count: i64) -> Option<i64> {
+        if self.change_count() != expected_change_count {
+            return None;
+        }
+        let owner_window = TempMessageWindow::new()?;
+        let guard = ClipboardGuard::open(Some(owner_window.hwnd))?;
+
+        // Re-check sequence number while holding the Win32 clipboard lock so an external copy
+        // landing between the fast-path check and OpenClipboard is never wiped.
+        let locked_seq = i64::from(unsafe { GetClipboardSequenceNumber() });
+        if locked_seq != expected_change_count {
+            return None;
+        }
+
+        // SAFETY: Clipboard is open with `owner_window.hwnd` as owner.
+        if unsafe { EmptyClipboard() }.is_err() {
+            warn!("EmptyClipboard failed during expiration clear");
+            return None;
+        }
+
         let pre_close_seq = i64::from(unsafe { GetClipboardSequenceNumber() });
         drop(guard);
 
@@ -1934,5 +1974,33 @@ mod tests {
             mixed.contents.representations,
             vec![Representation::Text("ok".into())]
         );
+    }
+
+    #[test]
+    fn clear_if_unchanged_clears_only_when_sequence_matches() {
+        let _lock = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pb = WindowsPasteboard::system();
+        let seq = pb
+            .write(
+                &PasteboardContents {
+                    representations: vec![Representation::Text("win-2fa-482910".into())],
+                },
+                true,
+            )
+            .expect("write should succeed");
+
+        assert_eq!(pb.clear_if_unchanged(seq - 1), None);
+        assert_eq!(
+            pb.read().unwrap().representations,
+            vec![Representation::Text("win-2fa-482910".into())]
+        );
+
+        let cleared_seq = pb
+            .clear_if_unchanged(seq)
+            .expect("matching sequence number should clear clipboard");
+        assert_ne!(cleared_seq, seq);
+        assert!(pb.read().is_none());
     }
 }

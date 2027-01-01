@@ -150,6 +150,10 @@ enum Command {
         local_only: bool,
         reply: mpsc::SyncSender<Option<i64>>,
     },
+    ClearSelection {
+        expected_change_count: i64,
+        reply: mpsc::SyncSender<Option<i64>>,
+    },
     ReadOwnPayloads {
         reply: mpsc::SyncSender<Option<SharedMimePayloads>>,
     },
@@ -450,6 +454,18 @@ impl X11Backend {
         reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
     }
 
+    pub(crate) fn clear_if_unchanged(&self, expected_change_count: i64) -> Option<i64> {
+        if !self.is_alive() {
+            return None;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.send_command(Command::ClearSelection {
+            expected_change_count,
+            reply: reply_tx,
+        })?;
+        reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
+    }
+
     pub(crate) fn subscribe_changes(
         &self,
         on_change: Box<dyn Fn() + Send + Sync>,
@@ -513,6 +529,7 @@ fn run_x11_loop(
         })
     };
     let mut last_poll_at = Instant::now();
+    let mut pending_own_clear = false;
     let x11_fd = conn.stream().as_raw_fd();
     let max_direct_bytes = conn
         .maximum_request_bytes()
@@ -528,6 +545,7 @@ fn run_x11_loop(
                     local_only,
                     reply,
                 } => {
+                    pending_own_clear = false;
                     let result = handle_write_selection(
                         &conn,
                         owner_window,
@@ -545,6 +563,29 @@ fn run_x11_loop(
                     {
                         polled.owner = owner_window;
                         polled.timestamp = Some(ownership_timestamp);
+                    }
+                    let _ = reply.send(result);
+                }
+                Command::ClearSelection {
+                    expected_change_count,
+                    reply,
+                } => {
+                    let result = handle_clear_selection(
+                        &conn,
+                        owner_window,
+                        &atoms,
+                        &meta,
+                        expected_change_count,
+                        &mut owned_by_atom,
+                        &mut owned_order,
+                        &mut deferred_events,
+                    );
+                    if result.is_some() {
+                        pending_own_clear = xfixes_active;
+                        if let Some(polled) = last_polled_identity.as_mut() {
+                            polled.owner = x11rb::NONE;
+                            polled.timestamp = None;
+                        }
                     }
                     let _ = reply.send(result);
                 }
@@ -582,6 +623,7 @@ fn run_x11_loop(
                 ownership_timestamp,
                 &mut outgoing_incrs,
                 max_direct_bytes,
+                &mut pending_own_clear,
                 event,
             );
         }
@@ -600,6 +642,7 @@ fn run_x11_loop(
                         ownership_timestamp,
                         &mut outgoing_incrs,
                         max_direct_bytes,
+                        &mut pending_own_clear,
                         event,
                     );
                 }
@@ -698,6 +741,7 @@ fn run_x11_loop(
                         ownership_timestamp,
                         &mut outgoing_incrs,
                         max_direct_bytes,
+                        &mut pending_own_clear,
                         event,
                     );
                 }
@@ -897,6 +941,67 @@ fn handle_write_selection(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn handle_clear_selection(
+    conn: &RustConnection,
+    owner_window: Window,
+    atoms: &X11Atoms,
+    meta: &Arc<Mutex<X11SnapshotMeta>>,
+    expected_change_count: i64,
+    owned_by_atom: &mut HashMap<Atom, Arc<Vec<u8>>>,
+    owned_order: &mut Vec<(String, Atom, Arc<Vec<u8>>)>,
+    deferred_events: &mut VecDeque<Event>,
+) -> Option<i64> {
+    if meta.lock().unwrap_or_else(|e| e.into_inner()).change_count != expected_change_count {
+        return None;
+    }
+
+    let ts = acquire_server_timestamp(
+        conn,
+        owner_window,
+        atoms.server_timestamp_prop,
+        deferred_events,
+    );
+
+    // Abort if an external clipboard change arrived while waiting for the server timestamp.
+    let saw_external_change = deferred_events.iter().any(|ev| {
+        matches!(
+            ev,
+            Event::XfixesSelectionNotify(n)
+                if n.selection == atoms.clipboard && n.owner != owner_window
+        )
+    });
+    if saw_external_change {
+        return None;
+    }
+
+    conn.set_selection_owner(x11rb::NONE, atoms.clipboard, ts)
+        .ok()?;
+    let current_owner = conn
+        .get_selection_owner(atoms.clipboard)
+        .ok()?
+        .reply()
+        .ok()?
+        .owner;
+    if current_owner != x11rb::NONE {
+        warn!("Failed to clear X11 CLIPBOARD selection ownership");
+        return None;
+    }
+
+    owned_by_atom.clear();
+    owned_order.clear();
+
+    let mut guard = meta.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.change_count != expected_change_count {
+        return None;
+    }
+    guard.change_count += 1;
+    guard.own_written = false;
+    guard.own_local_only = false;
+    guard.active_app = None;
+    Some(guard.change_count)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_x11_event(
     conn: &RustConnection,
     owner_window: Window,
@@ -909,6 +1014,7 @@ fn handle_x11_event(
     ownership_timestamp: u32,
     outgoing_incrs: &mut HashMap<(Window, Atom), OutgoingIncr>,
     max_direct_bytes: usize,
+    pending_own_clear: &mut bool,
     event: Event,
 ) {
     match event {
@@ -917,6 +1023,12 @@ fn handle_x11_event(
                 debug!("XFixesSelectionNotify echoed our own CLIPBOARD ownership");
                 return;
             }
+            if ev.owner == x11rb::NONE && *pending_own_clear {
+                *pending_own_clear = false;
+                debug!("XFixesSelectionNotify echoed our own CLIPBOARD clear");
+                return;
+            }
+            *pending_own_clear = false;
             record_external_clipboard_change(ev.owner, meta, subscribers, active_app_resolver);
         }
         Event::SelectionClear(ev) if ev.selection == atoms.clipboard => {

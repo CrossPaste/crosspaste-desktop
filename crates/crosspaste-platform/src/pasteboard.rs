@@ -285,6 +285,13 @@ pub trait Pasteboard: Send + Sync {
         self.write(contents, local_only)
     }
 
+    /// Clears the system clipboard ONLY if its live change counter still equals
+    /// `expected_change_count`, returning the new change counter on success or `None` if the
+    /// clipboard has already changed or clearing failed / is unsupported.
+    fn clear_if_unchanged(&self, _expected_change_count: i64) -> Option<i64> {
+        None
+    }
+
     /// Subscribes to real-time OS clipboard change notifications (for example, Windows
     /// `AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`) when the platform supports push
     /// delivery.
@@ -402,6 +409,10 @@ impl Pasteboard for NamedPasteboard {
     ) -> Option<i64> {
         self.0
             .write_with_options(contents, local_only, supplement_ansi_text)
+    }
+
+    fn clear_if_unchanged(&self, expected_change_count: i64) -> Option<i64> {
+        self.0.clear_if_unchanged(expected_change_count)
     }
 
     fn subscribe_changes(

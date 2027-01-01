@@ -754,6 +754,17 @@ impl Pasteboard for MacosPasteboard {
             Some(pasteboard.changeCount() as i64)
         })
     }
+
+    fn clear_if_unchanged(&self, expected_change_count: i64) -> Option<i64> {
+        autoreleasepool(|_| {
+            let pasteboard = self.pasteboard();
+            if pasteboard.changeCount() as i64 != expected_change_count {
+                return None;
+            }
+            pasteboard.clearContents();
+            Some(pasteboard.changeCount() as i64)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1466,6 +1477,29 @@ mod tests {
                 contents.representations,
                 vec![Representation::Text("caption".into())]
             );
+        });
+    }
+
+    #[test]
+    fn clear_if_unchanged_clears_only_when_change_count_matches() {
+        with_pasteboard(|pasteboard| {
+            let count1 = pasteboard
+                .set_items(&[vec![entry(UTF8_TEXT, b"2fa-482910")]])
+                .unwrap();
+            // Mismatched expected count must leave clipboard intact.
+            assert_eq!(pasteboard.clear_if_unchanged(count1 - 1), None);
+            assert_eq!(
+                pasteboard.read().unwrap().representations,
+                vec![Representation::Text("2fa-482910".into())]
+            );
+
+            // Matching expected count clears clipboard and advances change_count.
+            let cleared_count = pasteboard
+                .clear_if_unchanged(count1)
+                .expect("matching change_count should clear pasteboard");
+            assert_ne!(cleared_count, count1);
+            assert_eq!(pasteboard.change_count(), cleared_count);
+            assert!(pasteboard.read().is_none());
         });
     }
 }

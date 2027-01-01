@@ -119,6 +119,8 @@ public sealed class SettingsStore : IDisposable
         EnableExpirationCleanup: true,
         ImageCleanTimeIndex: 6,
         FileCleanTimeIndex: 6,
+        TextRetentionMinutes: 0,
+        ClearSystemClipboardOnExpire: false,
         EnableThresholdCleanup: true,
         MaxStorageMib: 2048,
         CleanupPercentage: 20,
@@ -683,6 +685,8 @@ public sealed class SettingsStore : IDisposable
             EnableExpirationCleanup = patch.EnableExpirationCleanup ?? _snapshot.EnableExpirationCleanup,
             ImageCleanTimeIndex = patch.ImageCleanTimeIndex ?? _snapshot.ImageCleanTimeIndex,
             FileCleanTimeIndex = patch.FileCleanTimeIndex ?? _snapshot.FileCleanTimeIndex,
+            TextRetentionMinutes = patch.TextRetentionMinutes ?? _snapshot.TextRetentionMinutes,
+            ClearSystemClipboardOnExpire = patch.ClearSystemClipboardOnExpire ?? _snapshot.ClearSystemClipboardOnExpire,
             EnableThresholdCleanup = patch.EnableThresholdCleanup ?? _snapshot.EnableThresholdCleanup,
             MaxStorageMib = patch.MaxStorageMib ?? _snapshot.MaxStorageMib,
             CleanupPercentage = patch.CleanupPercentage ?? _snapshot.CleanupPercentage,
@@ -768,6 +772,8 @@ public sealed class SettingsStore : IDisposable
             && a.EnableExpirationCleanup == b.EnableExpirationCleanup
             && a.ImageCleanTimeIndex == b.ImageCleanTimeIndex
             && a.FileCleanTimeIndex == b.FileCleanTimeIndex
+            && a.TextRetentionMinutes == b.TextRetentionMinutes
+            && a.ClearSystemClipboardOnExpire == b.ClearSystemClipboardOnExpire
             && a.EnableThresholdCleanup == b.EnableThresholdCleanup
             && a.MaxStorageMib == b.MaxStorageMib
             && a.CleanupPercentage == b.CleanupPercentage

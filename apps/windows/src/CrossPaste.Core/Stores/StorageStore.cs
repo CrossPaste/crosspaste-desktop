@@ -60,6 +60,22 @@ public sealed class StorageStore : IDisposable
         new(Index: 15, Days: 365, Quantity: 1, UnitKey: "year"),
     ];
 
+    private static readonly TextRetentionOptionViewModel[] FallbackTextRetentionOptions =
+    [
+        new(Minutes: 0, Quantity: 0, UnitKey: "forever"),
+        new(Minutes: 1, Quantity: 1, UnitKey: "minute"),
+        new(Minutes: 2, Quantity: 2, UnitKey: "minute"),
+        new(Minutes: 5, Quantity: 5, UnitKey: "minute"),
+        new(Minutes: 10, Quantity: 10, UnitKey: "minute"),
+        new(Minutes: 15, Quantity: 15, UnitKey: "minute"),
+        new(Minutes: 30, Quantity: 30, UnitKey: "minute"),
+        new(Minutes: 60, Quantity: 1, UnitKey: "hour"),
+        new(Minutes: 1440, Quantity: 1, UnitKey: "day"),
+        new(Minutes: 10080, Quantity: 1, UnitKey: "week"),
+        new(Minutes: 43200, Quantity: 1, UnitKey: "month"),
+        new(Minutes: 525600, Quantity: 1, UnitKey: "year"),
+    ];
+
     private readonly IUiDispatcher _dispatcher;
     private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
     private readonly HashSet<PasteKind> _exportSelectedKinds = new(ExportableKinds);
@@ -102,6 +118,7 @@ public sealed class StorageStore : IDisposable
         _dispatcher = dispatcher;
         _delayAsync = delayAsync ?? ((delay, ct) => Task.Delay(delay, ct));
         CleanTimeOptions = LoadCleanTimeOptions();
+        TextRetentionOptions = LoadTextRetentionOptions();
     }
 
     public event Action? StateChanged;
@@ -115,6 +132,7 @@ public sealed class StorageStore : IDisposable
     public Func<bool>? CanStartMigration { get; set; }
 
     public IReadOnlyList<CleanTimeOptionViewModel> CleanTimeOptions { get; }
+    public IReadOnlyList<TextRetentionOptionViewModel> TextRetentionOptions { get; }
 
     public StorageStatisticsViewModel? Statistics => _statistics;
     public bool TaggedOnlyStatistics => _taggedOnlyStatistics;
@@ -858,6 +876,53 @@ public sealed class StorageStore : IDisposable
         catch (DllNotFoundException)
         {
             return (CleanTimeOptionViewModel[])FallbackCleanTimeOptions.Clone();
+        }
+    }
+
+    public static TextRetentionOptionViewModel[] LoadTextRetentionOptions()
+    {
+        try
+        {
+            return CrosspasteFfiMethods.TextRetentionOptions();
+        }
+        catch (DllNotFoundException)
+        {
+            return (TextRetentionOptionViewModel[])FallbackTextRetentionOptions.Clone();
+        }
+    }
+
+    public static TextRetentionOptionViewModel[] LoadTextRetentionOptionsForSelection(int selectedMinutes)
+    {
+        try
+        {
+            return CrosspasteFfiMethods.TextRetentionOptionsForSelection(selectedMinutes);
+        }
+        catch (DllNotFoundException)
+        {
+            var clamped = Math.Clamp(selectedMinutes, 0, 525_600);
+            var list = new List<TextRetentionOptionViewModel>(FallbackTextRetentionOptions);
+            if (clamped > 0 && !list.Any(o => o.Minutes == clamped))
+            {
+                var custom = clamped switch
+                {
+                    var m when m % 525_600 == 0 => new TextRetentionOptionViewModel(m, m / 525_600, "year"),
+                    var m when m % 43_200 == 0 => new TextRetentionOptionViewModel(m, m / 43_200, "month"),
+                    var m when m % 10_080 == 0 => new TextRetentionOptionViewModel(m, m / 10_080, "week"),
+                    var m when m % 1_440 == 0 => new TextRetentionOptionViewModel(m, m / 1_440, "day"),
+                    var m when m % 60 == 0 => new TextRetentionOptionViewModel(m, m / 60, "hour"),
+                    var m => new TextRetentionOptionViewModel(m, m, "minute"),
+                };
+                var insertIdx = list.FindIndex(o => o.Minutes > clamped);
+                if (insertIdx < 0)
+                {
+                    list.Add(custom);
+                }
+                else
+                {
+                    list.Insert(insertIdx, custom);
+                }
+            }
+            return list.ToArray();
         }
     }
 
