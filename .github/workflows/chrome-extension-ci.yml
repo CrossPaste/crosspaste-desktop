@@ -9,6 +9,7 @@ on:
       - "crates/crosspaste-ui-core/i18n/**"
       - "crates/crosspaste-core/tests/fixtures/kotlin_golden.json"
       - "crates/crosspaste-core/tests/fixtures/kotlin_file_hash_golden.json"
+      - "crates/crosspaste-crypto/tests/fixtures/cloud-envelope-vectors.json"
       - ".github/workflows/chrome-extension-ci.yml"
   pull_request:
     paths:
@@ -17,6 +18,7 @@ on:
       - "crates/crosspaste-ui-core/i18n/**"
       - "crates/crosspaste-core/tests/fixtures/kotlin_golden.json"
       - "crates/crosspaste-core/tests/fixtures/kotlin_file_hash_golden.json"
+      - "crates/crosspaste-crypto/tests/fixtures/cloud-envelope-vectors.json"
       - ".github/workflows/chrome-extension-ci.yml"
 
 jobs:

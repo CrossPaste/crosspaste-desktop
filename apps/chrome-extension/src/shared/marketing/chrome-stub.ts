@@ -1,4 +1,5 @@
 import { getMarketingPastes, invalidateMarketingCache } from "./marketing-fixtures";
+import { createInitialSessionState, toSessionSnapshot } from "@/shared/cloud";
 
 type Listener = (msg: Record<string, unknown>, sender?: unknown, sendResponse?: (r: unknown) => void) => void | boolean;
 
@@ -47,6 +48,8 @@ async function handleSendMessage(message: Record<string, unknown>): Promise<unkn
       return { success: true };
     case "GET_DESKTOP_STATUS":
       return { desktopConnected: false };
+    case "CLOUD_GET_SESSION":
+      return { session: toSessionSnapshot(createInitialSessionState()) };
     case "LOCAL_COPY":
     case "LOCAL_COPY_WRITTEN":
     case "LOCAL_COPY_CANCELLED":

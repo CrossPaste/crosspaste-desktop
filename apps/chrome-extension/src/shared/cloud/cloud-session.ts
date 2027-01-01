@@ -1,0 +1,1270 @@
+/**
+ * MV3 persistent `CloudSession` state machine for the CrossPaste Chrome extension.
+ *
+ * Design invariants:
+ * - Zero reliance on long-lived Service Worker memory: every session state
+ *   (`LoggedOut` / `SignedInNoPlan` / `Ready` / `Revoked`), JWT + expiration,
+ *   entitlement/quota, resend cooldown, and clock-skew offset persists in
+ *   `chrome.storage.local` (with JWT and per-account content keys stored under
+ *   isolated keys).
+ * - Single-flight `POST /v1/auth/device-token` refresh with proactive lead window
+ *   (120s), automatic single retry on `clock_skew` using `serverTime`, and terminal
+ *   `Revoked` cleanup on `device_revoked` / `device_unknown`.
+ * - Session epoch pinning ensures late responses from a previous session can never
+ *   clobber a sign-out or newer sign-in.
+ * - Never logs or broadcasts JWTs, verification codes, or content key material.
+ */
+
+import {
+  HttpCloudAuthClient,
+  type CloudAuthClient,
+} from "./auth-client";
+import {
+  ChromeStorageCloudContentKeyStore,
+  type CloudContentKeyStore,
+} from "./content-key-store";
+import {
+  CloudDeviceIdentityProvider,
+  CloudDeviceKey,
+} from "./device-identity";
+import {
+  EMAIL_CODE_RESEND_COOLDOWN_SECONDS,
+  isValidEmail,
+  isValidEmailCode,
+  normalizeEmail,
+  sanitizeEmailCode,
+} from "./rules";
+import {
+  ChromeStorageCloudSessionStore,
+  toSessionSnapshot,
+  type CloudSessionStore,
+  type PersistedAccessTokenRecord,
+  type PersistedCloudSessionState,
+} from "./session-store";
+import {
+  CloudFailureCode,
+  EMPTY_CLOUD_ENTITLEMENT,
+  EMPTY_CLOUD_QUOTA,
+  cloudFailed,
+  cloudOk,
+  cloudSignedOut,
+  deriveSignedInStatus,
+  extractDisplayEmail,
+  isRateLimitedFailure,
+  isUnauthorizedFailure,
+  normalizeCloudPlan,
+  parseCloudContentKey,
+  type AccessToken,
+  type CloudAccount,
+  type CloudContentKey,
+  type CloudDeviceList,
+  type CloudEntitlement,
+  type CloudPlan,
+  type CloudResult,
+  type CloudSessionSnapshot,
+  type EmailCodeStartResponse,
+} from "./types";
+
+export const TOKEN_REFRESH_LEAD_SECONDS = 120;
+
+interface PinnedSession {
+  readonly epoch: number;
+  readonly accountId: string;
+  readonly deviceId: string;
+}
+
+interface InFlightTokenRefresh {
+  readonly sessionEpoch: number;
+  readonly deviceId: string;
+  networkStarted: boolean;
+  readonly promise: Promise<CloudResult<AccessToken>>;
+}
+
+interface InFlightContentKeyFetch {
+  readonly sessionEpoch: number;
+  readonly accountId: string;
+  readonly expectedKeyId: string | null;
+  readonly promise: Promise<CloudResult<CloudContentKey>>;
+}
+
+export interface CloudSessionOptions {
+  readonly client?: CloudAuthClient;
+  readonly identityProvider?: CloudDeviceIdentityProvider;
+  readonly sessionStore?: CloudSessionStore;
+  readonly contentKeyStore?: CloudContentKeyStore;
+  readonly clockMs?: () => number;
+  readonly onSnapshotChanged?: (snapshot: CloudSessionSnapshot) => void;
+}
+
+function isActiveStatus(
+  status: PersistedCloudSessionState["status"],
+): status is "SignedInNoPlan" | "Ready" {
+  return status === "SignedInNoPlan" || status === "Ready";
+}
+
+function isTokenFreshAt(
+  token: PersistedAccessTokenRecord,
+  nowSecs: number,
+): boolean {
+  return (
+    nowSecs >= token.issuedAtSecs &&
+    nowSecs < token.expiresAtSecs - TOKEN_REFRESH_LEAD_SECONDS
+  );
+}
+
+function isTokenUnexpiredAt(
+  token: PersistedAccessTokenRecord,
+  nowSecs: number,
+): boolean {
+  return nowSecs >= token.issuedAtSecs && nowSecs < token.expiresAtSecs;
+}
+
+function matchesPinned(
+  state: PersistedCloudSessionState,
+  pinned: PinnedSession,
+): boolean {
+  return (
+    isActiveStatus(state.status) &&
+    state.sessionEpoch === pinned.epoch &&
+    state.accountId === pinned.accountId &&
+    state.deviceId === pinned.deviceId
+  );
+}
+
+function tokenMatchesState(
+  token: PersistedAccessTokenRecord,
+  state: PersistedCloudSessionState,
+): boolean {
+  return (
+    token.sessionEpoch === state.sessionEpoch &&
+    token.accountId === state.accountId &&
+    token.deviceId === state.deviceId
+  );
+}
+
+export class CloudSession {
+  private readonly client: CloudAuthClient;
+  private readonly identityProvider: CloudDeviceIdentityProvider;
+  private readonly sessionStore: CloudSessionStore;
+  private readonly contentKeyStore: CloudContentKeyStore;
+  private readonly clockMs: () => number;
+  private readonly onSnapshotChanged?: (snapshot: CloudSessionSnapshot) => void;
+
+  /** Serializes read-modify-write state transitions within the current SW wake cycle. */
+  private stateQueue: Promise<void> = Promise.resolve();
+  private inFlightRefresh: InFlightTokenRefresh | null = null;
+  private inFlightContentKey: InFlightContentKeyFetch | null = null;
+  private pendingSignOutRevoke: Promise<void> | null = null;
+  private signInGeneration = 0;
+
+  constructor(options: CloudSessionOptions = {}) {
+    this.client = options.client ?? new HttpCloudAuthClient();
+    this.identityProvider =
+      options.identityProvider ?? new CloudDeviceIdentityProvider();
+    this.sessionStore =
+      options.sessionStore ?? new ChromeStorageCloudSessionStore();
+    this.contentKeyStore =
+      options.contentKeyStore ?? new ChromeStorageCloudContentKeyStore();
+    this.clockMs = options.clockMs ?? Date.now;
+    this.onSnapshotChanged = options.onSnapshotChanged;
+  }
+
+  /** Serializes state store read-modify-write operations so concurrent transitions cannot clobber each other. */
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.stateQueue.then(fn, fn);
+    this.stateQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private emitSnapshot(state: PersistedCloudSessionState): CloudSessionSnapshot {
+    const snapshot = toSessionSnapshot(state);
+    this.onSnapshotChanged?.(snapshot);
+    return snapshot;
+  }
+
+  /**
+   * Restores persisted session state upon Service Worker wakeup, validates the
+   * persisted device signing key fingerprint, and broadcasts the sanitized snapshot.
+   */
+  async restoreOnWakeup(): Promise<CloudSessionSnapshot> {
+    const state = await this.loadCheckedState();
+    return this.emitSnapshot(state);
+  }
+
+  /** Returns the latest sanitized snapshot directly from persistent storage. */
+  async getSnapshot(): Promise<CloudSessionSnapshot> {
+    const state = await this.loadCheckedState();
+    return toSessionSnapshot(state);
+  }
+
+  /**
+   * Loads persisted state and clears it cleanly to `LoggedOut` if the local ECDSA
+   * signing key was regenerated or erased since sign-in.
+   */
+  private async loadCheckedState(): Promise<PersistedCloudSessionState> {
+    const state = await this.sessionStore.loadState();
+    if (!isActiveStatus(state.status) || !state.keyFingerprint) {
+      return state;
+    }
+    const existingKey = await this.identityProvider.loadExistingDeviceKey();
+    if (existingKey && existingKey.fingerprint() === state.keyFingerprint) {
+      return state;
+    }
+    // Local signing key is missing or rotated -> clear stale session & content key.
+    return this.runSerialized(async () => {
+      const latest = await this.sessionStore.loadState();
+      if (!isActiveStatus(latest.status) || !latest.keyFingerprint) {
+        return latest;
+      }
+      const keyNow = await this.identityProvider.loadExistingDeviceKey();
+      if (keyNow && keyNow.fingerprint() === latest.keyFingerprint) {
+        return latest;
+      }
+      console.warn(
+        "[CloudSession] Device signing key missing or rotated; clearing local cloud session",
+      );
+      const staleAccountId = latest.accountId;
+      await this.sessionStore.clearToken();
+      if (staleAccountId) {
+        await this.contentKeyStore.delete(staleAccountId);
+      }
+      const cleared: PersistedCloudSessionState = {
+        schemaVersion: 1,
+        status: "LoggedOut",
+        sessionEpoch: latest.sessionEpoch + 1,
+        accountId: null,
+        deviceId: null,
+        keyFingerprint: null,
+        email: null,
+        entitlement: {
+          ...EMPTY_CLOUD_ENTITLEMENT,
+          quota: { ...EMPTY_CLOUD_QUOTA },
+        },
+        canDeleteAccount: false,
+        lastCheckedAt: null,
+        revokedReason: null,
+        revokedAt: null,
+        resendCooldownUntil: latest.resendCooldownUntil,
+        resendCooldownEmail: latest.resendCooldownEmail,
+        clockOffsetSeconds: latest.clockOffsetSeconds,
+      };
+      await this.sessionStore.saveState(cleared);
+      this.emitSnapshot(cleared);
+      return cleared;
+    });
+  }
+
+  private async currentPinnedSession(): Promise<PinnedSession | null> {
+    const state = await this.loadCheckedState();
+    if (!isActiveStatus(state.status) || !state.accountId || !state.deviceId) {
+      return null;
+    }
+    return {
+      epoch: state.sessionEpoch,
+      accountId: state.accountId,
+      deviceId: state.deviceId,
+    };
+  }
+
+  // ─── Email Code Sign-In Flow ────────────────────────────────────────────
+
+  /** Reserves a monotonic sign-in attempt ID so stale responses can be discarded. */
+  beginSignInAttempt(): number {
+    this.signInGeneration += 1;
+    return this.signInGeneration;
+  }
+
+  /** Invalidates any in-flight `verifyEmailCode` request. */
+  cancelPendingSignIn(): void {
+    this.signInGeneration += 1;
+  }
+
+  /**
+   * Requests a 6-digit email verification code via `POST /v1/auth/code/start`,
+   * normalizing the email, enforcing persisted 60s resend cooldowns, and mapping
+   * HTTP 429 `Retry-After` responses.
+   */
+  async startEmailCode(
+    rawEmail: string,
+  ): Promise<CloudResult<EmailCodeStartResponse>> {
+    const normalized = normalizeEmail(rawEmail);
+    if (!isValidEmail(normalized)) {
+      return cloudFailed({
+        status: 400,
+        code: CloudFailureCode.INVALID_REQUEST,
+        message: "invalid email address",
+      });
+    }
+
+    const nowMs = this.clockMs();
+    const state = await this.sessionStore.loadState();
+    if (
+      state.resendCooldownEmail === normalized &&
+      state.resendCooldownUntil !== null &&
+      nowMs < state.resendCooldownUntil
+    ) {
+      const remainingSeconds = Math.max(
+        1,
+        Math.ceil((state.resendCooldownUntil - nowMs) / 1000),
+      );
+      return cloudFailed({
+        status: 429,
+        code: CloudFailureCode.RATE_LIMITED,
+        message: "please wait before requesting another code",
+        retryAfterSeconds: remainingSeconds,
+      });
+    }
+
+    const result = await this.client.startEmailCode(normalized);
+    if (result.ok) {
+      const cooldownSeconds =
+        result.value.retryAfterSeconds > 0
+          ? result.value.retryAfterSeconds
+          : EMAIL_CODE_RESEND_COOLDOWN_SECONDS;
+      const cooldownUntil = this.clockMs() + cooldownSeconds * 1000;
+      await this.runSerialized(async () => {
+        const latest = await this.sessionStore.loadState();
+        const updated: PersistedCloudSessionState = {
+          ...latest,
+          resendCooldownEmail: normalized,
+          resendCooldownUntil: cooldownUntil,
+        };
+        await this.sessionStore.saveState(updated);
+        this.emitSnapshot(updated);
+      });
+      return result;
+    }
+
+    if (result.kind === "failed" && isRateLimitedFailure(result.failure)) {
+      const retryAfterSeconds =
+        result.failure.retryAfterSeconds !== null &&
+        result.failure.retryAfterSeconds > 0
+          ? result.failure.retryAfterSeconds
+          : EMAIL_CODE_RESEND_COOLDOWN_SECONDS;
+      const cooldownUntil = this.clockMs() + retryAfterSeconds * 1000;
+      await this.runSerialized(async () => {
+        const latest = await this.sessionStore.loadState();
+        const updated: PersistedCloudSessionState = {
+          ...latest,
+          resendCooldownEmail: normalized,
+          resendCooldownUntil: cooldownUntil,
+        };
+        await this.sessionStore.saveState(updated);
+        this.emitSnapshot(updated);
+      });
+      return cloudFailed({
+        ...result.failure,
+        status: result.failure.status ?? 429,
+        code: CloudFailureCode.RATE_LIMITED,
+        retryAfterSeconds,
+      });
+    }
+
+    return result;
+  }
+
+  /**
+   * Verifies a 6-digit email login code via `POST /v1/auth/code/verify` (with fixed
+   * `device.platform = "extension"`), persists the session & JWT, fetches and stores
+   * the account's 32B AES-256-GCM content key, and hydrates `/v1/account`.
+   */
+  async verifyEmailCode(
+    email: string,
+    challengeId: string,
+    code: string,
+    reservedAttempt?: number,
+  ): Promise<CloudResult<CloudSessionSnapshot>> {
+    const sanitizedCode = sanitizeEmailCode(code);
+    const trimmedChallengeId = challengeId.trim();
+    if (!isValidEmailCode(sanitizedCode) || trimmedChallengeId.length === 0) {
+      return cloudFailed({
+        status: 400,
+        code: CloudFailureCode.INVALID_REQUEST,
+        message: "invalid verification code",
+      });
+    }
+
+    const attempt = reservedAttempt ?? this.beginSignInAttempt();
+    if (attempt === 0 || this.signInGeneration !== attempt) {
+      return cloudFailed({ code: CloudFailureCode.STALE_SIGN_IN });
+    }
+
+    // Serialize behind any in-flight sign-out DELETE so the server never reuses
+    // a device row only for the stale DELETE to revoke it right afterward.
+    if (this.pendingSignOutRevoke) {
+      await this.pendingSignOutRevoke;
+    }
+    if (this.signInGeneration !== attempt) {
+      return cloudFailed({ code: CloudFailureCode.STALE_SIGN_IN });
+    }
+
+    const normalizedEmail = normalizeEmail(email);
+    const { device, deviceKey } =
+      await this.identityProvider.buildDeviceRegistration();
+    if (this.signInGeneration !== attempt) {
+      return cloudFailed({ code: CloudFailureCode.STALE_SIGN_IN });
+    }
+
+    const verified = await this.client.verifyEmailCode({
+      challengeId: trimmedChallengeId,
+      code: sanitizedCode,
+      device,
+    });
+    if (!verified.ok) {
+      return verified;
+    }
+
+    const auth = verified.value;
+    const nowMs = this.clockMs();
+    const nowSecs = Math.floor(nowMs / 1000);
+
+    const committed = await this.runSerialized(async () => {
+      if (this.signInGeneration !== attempt) {
+        return null;
+      }
+      const prev = await this.sessionStore.loadState();
+      const nextEpoch = prev.sessionEpoch + 1;
+      const prevAccountId = prev.accountId;
+
+      if (prevAccountId && prevAccountId !== auth.accountId) {
+        await this.contentKeyStore.delete(prevAccountId);
+      }
+
+      const entitlement: CloudEntitlement = {
+        plan: auth.token.plan,
+        entitlementEndsAt: null,
+        entitlementResolved: true,
+        quota: auth.token.quota,
+        usedBytes: 0,
+      };
+      const nextState: PersistedCloudSessionState = {
+        schemaVersion: 1,
+        status: deriveSignedInStatus(auth.token.plan),
+        sessionEpoch: nextEpoch,
+        accountId: auth.accountId,
+        deviceId: auth.deviceId,
+        keyFingerprint: deviceKey.fingerprint(),
+        email: normalizedEmail.length > 0 ? normalizedEmail : null,
+        entitlement,
+        canDeleteAccount: false,
+        lastCheckedAt: nowMs,
+        revokedReason: null,
+        revokedAt: null,
+        resendCooldownUntil: null,
+        resendCooldownEmail: null,
+        clockOffsetSeconds: prev.clockOffsetSeconds,
+      };
+      const tokenRecord: PersistedAccessTokenRecord = {
+        schemaVersion: 1,
+        sessionEpoch: nextEpoch,
+        accountId: auth.accountId,
+        deviceId: auth.deviceId,
+        accessToken: auth.token.accessToken,
+        issuedAtSecs: nowSecs,
+        expiresAtSecs: nowSecs + Math.max(0, auth.token.expiresIn),
+      };
+
+      await this.sessionStore.saveToken(tokenRecord);
+      await this.sessionStore.saveState(nextState);
+      this.inFlightRefresh = null;
+      this.inFlightContentKey = null;
+      this.emitSnapshot(nextState);
+      return {
+        epoch: nextEpoch,
+        accountId: auth.accountId,
+        deviceId: auth.deviceId,
+        state: nextState,
+      };
+    });
+
+    if (!committed) {
+      return cloudFailed({ code: CloudFailureCode.STALE_SIGN_IN });
+    }
+
+    const pinned: PinnedSession = {
+      epoch: committed.epoch,
+      accountId: committed.accountId,
+      deviceId: committed.deviceId,
+    };
+
+    // Immediately pull & persist the 32B AES-256-GCM account content key and
+    // hydrate full account metadata while the Service Worker is active.
+    const [keyRes, acctRes] = await Promise.all([
+      this.fetchAndPersistContentKeyPinned(pinned, null),
+      this.refreshAccountPinned(pinned),
+    ]);
+
+    if (!keyRes.ok && keyRes.kind === "signed_out") {
+      return keyRes;
+    }
+    if (!acctRes.ok && acctRes.kind === "signed_out") {
+      return acctRes;
+    }
+
+    return cloudOk(await this.getSnapshot());
+  }
+
+  // ─── Token Renewal (Single-Flight + Clock-Skew + Revocation) ────────────
+
+  /**
+   * Returns a valid access token from persistent storage or coalesces concurrent
+   * callers onto a single in-flight `POST /v1/auth/device-token` exchange.
+   */
+  async getValidAccessToken(
+    forceRefresh = false,
+  ): Promise<CloudResult<AccessToken>> {
+    return this.getValidAccessTokenFor(forceRefresh, null, null);
+  }
+
+  /** Forces a fresh `POST /v1/auth/device-token` exchange (e.g. after plan change). */
+  async forceRefreshAccessToken(): Promise<CloudResult<AccessToken>> {
+    return this.getValidAccessTokenFor(true, null, null);
+  }
+
+  private async getValidAccessTokenFor(
+    forceRefresh: boolean,
+    expected: PinnedSession | null,
+    staleAccessToken: string | null,
+  ): Promise<CloudResult<AccessToken>> {
+    while (true) {
+      const state = await this.loadCheckedState();
+      if (!isActiveStatus(state.status) || !state.accountId || !state.deviceId) {
+        return cloudSignedOut(expected ? "session_changed" : "no_session");
+      }
+      if (expected && !matchesPinned(state, expected)) {
+        return cloudSignedOut("session_changed");
+      }
+
+      const nowSecs = Math.floor(this.clockMs() / 1000);
+      const persistedToken = await this.sessionStore.loadToken();
+      const hasFreshToken =
+        persistedToken !== null &&
+        tokenMatchesState(persistedToken, state) &&
+        isTokenFreshAt(persistedToken, nowSecs);
+      // Reuse a fresh persisted token unless explicitly forced AND either no
+      // stale-token comparator was supplied or storage still holds that stale token.
+      if (
+        hasFreshToken &&
+        (!forceRefresh ||
+          (staleAccessToken !== null &&
+            persistedToken.accessToken !== staleAccessToken))
+      ) {
+        return cloudOk({
+          accessToken: persistedToken.accessToken,
+          expiresIn: Math.max(0, persistedToken.expiresAtSecs - nowSecs),
+          plan: state.entitlement.plan,
+          quota: state.entitlement.quota,
+        });
+      }
+
+      const currentInFlight = this.inFlightRefresh;
+      if (
+        currentInFlight &&
+        currentInFlight.sessionEpoch === state.sessionEpoch &&
+        currentInFlight.deviceId === state.deviceId
+      ) {
+        if (
+          !forceRefresh ||
+          staleAccessToken !== null ||
+          !currentInFlight.networkStarted
+        ) {
+          const awaited = await currentInFlight.promise;
+          if (
+            staleAccessToken !== null &&
+            awaited.ok &&
+            awaited.value.accessToken === staleAccessToken
+          ) {
+            continue;
+          }
+          return awaited;
+        }
+        const awaited = await currentInFlight.promise;
+        if (!awaited.ok && awaited.kind === "signed_out") {
+          return awaited;
+        }
+        continue;
+      }
+
+      const pinned: PinnedSession = {
+        epoch: state.sessionEpoch,
+        accountId: state.accountId,
+        deviceId: state.deviceId,
+      };
+      const entry: InFlightTokenRefresh = {
+        sessionEpoch: pinned.epoch,
+        deviceId: pinned.deviceId,
+        networkStarted: false,
+        promise: Promise.resolve(cloudFailed({})),
+      };
+
+      const refreshPromise = this.executeDeviceTokenRefresh(
+        pinned,
+        state.clockOffsetSeconds,
+        entry,
+      ).finally(() => {
+        if (this.inFlightRefresh === entry) {
+          this.inFlightRefresh = null;
+        }
+      });
+      (entry as { promise: Promise<CloudResult<AccessToken>> }).promise =
+        refreshPromise;
+      this.inFlightRefresh = entry;
+
+      return refreshPromise;
+    }
+  }
+
+  private async executeDeviceTokenRefresh(
+    pinned: PinnedSession,
+    initialClockOffset: number,
+    entry: InFlightTokenRefresh,
+  ): Promise<CloudResult<AccessToken>> {
+    const deviceKey = await this.identityProvider.loadExistingDeviceKey();
+    if (!deviceKey) {
+      await this.loadCheckedState();
+      return cloudSignedOut("key_missing");
+    }
+
+    entry.networkStarted = true;
+    let clockOffset = initialClockOffset;
+    let result = await this.postDeviceToken(
+      deviceKey,
+      pinned.deviceId,
+      clockOffset,
+    );
+
+    if (!result.ok && result.kind === "clock_skew") {
+      const serverTime = result.serverTime;
+      clockOffset = serverTime - Math.floor(this.clockMs() / 1000);
+      await this.persistClockOffset(clockOffset);
+      const latest = await this.sessionStore.loadState();
+      if (!matchesPinned(latest, pinned)) {
+        return cloudSignedOut("session_changed");
+      }
+      result = await this.postDeviceToken(
+        deviceKey,
+        pinned.deviceId,
+        clockOffset,
+      );
+    }
+
+    if (result.ok) {
+      const token = result.value;
+      const nowMs = this.clockMs();
+      const nowSecs = Math.floor(nowMs / 1000);
+      await this.runSerialized(async () => {
+        const latest = await this.sessionStore.loadState();
+        if (!matchesPinned(latest, pinned)) {
+          return;
+        }
+        const preservedEndsAt =
+          token.plan === latest.entitlement.plan &&
+          token.plan !== "none" &&
+          token.plan !== "cloud_lifetime"
+            ? latest.entitlement.entitlementEndsAt
+            : null;
+        const nextEntitlement: CloudEntitlement = {
+          plan: token.plan,
+          entitlementEndsAt: preservedEndsAt,
+          entitlementResolved: true,
+          quota: token.quota,
+          usedBytes: latest.entitlement.usedBytes,
+        };
+        const nextState: PersistedCloudSessionState = {
+          ...latest,
+          status: deriveSignedInStatus(token.plan),
+          entitlement: nextEntitlement,
+          lastCheckedAt: nowMs,
+          clockOffsetSeconds: clockOffset,
+        };
+        const tokenRecord: PersistedAccessTokenRecord = {
+          schemaVersion: 1,
+          sessionEpoch: pinned.epoch,
+          accountId: pinned.accountId,
+          deviceId: pinned.deviceId,
+          accessToken: token.accessToken,
+          issuedAtSecs: nowSecs,
+          expiresAtSecs: nowSecs + Math.max(0, token.expiresIn),
+        };
+        await this.sessionStore.saveToken(tokenRecord);
+        await this.sessionStore.saveState(nextState);
+        this.emitSnapshot(nextState);
+      });
+      return result;
+    }
+
+    if (result.kind === "signed_out") {
+      console.warn(
+        `[CloudSession] Terminal device-token rejection (${result.code}); revoking local session`,
+      );
+      await this.transitionToRevoked(pinned, result.code);
+      return result;
+    }
+
+    if (result.kind === "clock_skew") {
+      console.error(
+        "[CloudSession] device-token still reported clock_skew after retry",
+      );
+      return result;
+    }
+
+    return result;
+  }
+
+  private async postDeviceToken(
+    deviceKey: CloudDeviceKey,
+    deviceId: string,
+    clockOffsetSeconds: number,
+  ): Promise<CloudResult<AccessToken>> {
+    const timestamp =
+      Math.floor(this.clockMs() / 1000) + clockOffsetSeconds;
+    const nonce = CloudDeviceKey.randomNonce();
+    const signature = await deviceKey.signProof(deviceId, timestamp, nonce);
+    return this.client.deviceToken({
+      deviceId,
+      timestamp,
+      nonce,
+      signature,
+    });
+  }
+
+  private async persistClockOffset(offsetSeconds: number): Promise<void> {
+    await this.runSerialized(async () => {
+      const latest = await this.sessionStore.loadState();
+      if (latest.clockOffsetSeconds === offsetSeconds) return;
+      await this.sessionStore.saveState({
+        ...latest,
+        clockOffsetSeconds: offsetSeconds,
+      });
+    });
+  }
+
+  // ─── Authenticated Wrapper (with 401 Single Retry) ──────────────────────
+
+  /**
+   * Executes an authenticated cloud API operation with a valid JWT pinned to the
+   * current session epoch, retrying once on HTTP 401 after a forced single-flight
+   * `device-token` renewal.
+   */
+  async withAccessToken<T>(
+    op: (accessToken: string) => Promise<CloudResult<T>>,
+  ): Promise<CloudResult<T>> {
+    const pinned = await this.currentPinnedSession();
+    if (!pinned) {
+      return cloudSignedOut("no_session");
+    }
+    return this.withAccessTokenPinned(pinned, op);
+  }
+
+  private async withAccessTokenPinned<T>(
+    pinned: PinnedSession,
+    op: (accessToken: string) => Promise<CloudResult<T>>,
+  ): Promise<CloudResult<T>> {
+    const firstToken = await this.getValidAccessTokenFor(false, pinned, null);
+    if (!firstToken.ok) {
+      return firstToken;
+    }
+
+    const firstResult = await op(firstToken.value.accessToken);
+    if (
+      firstResult.ok ||
+      firstResult.kind !== "failed" ||
+      !isUnauthorizedFailure(firstResult.failure)
+    ) {
+      return firstResult;
+    }
+
+    const refreshed = await this.getValidAccessTokenFor(
+      true,
+      pinned,
+      firstToken.value.accessToken,
+    );
+    if (!refreshed.ok) {
+      return refreshed;
+    }
+
+    const latest = await this.sessionStore.loadState();
+    if (!matchesPinned(latest, pinned)) {
+      return cloudSignedOut("session_changed");
+    }
+
+    return op(refreshed.value.accessToken);
+  }
+
+  // ─── Content Key Resolution ─────────────────────────────────────────────
+
+  /**
+   * Loads the active account's 32-byte AES-256-GCM content key from local storage;
+   * fetches and persists it from `GET /v1/account/content-key` when absent, corrupt,
+   * or mismatched with `expectedKeyId`. Coalesces concurrent fetches.
+   */
+  async getContentKey(
+    expectedKeyId?: string,
+  ): Promise<CloudResult<CloudContentKey>> {
+    const pinned = await this.currentPinnedSession();
+    if (!pinned) {
+      return cloudSignedOut("no_session");
+    }
+    const normalizedExpected = expectedKeyId?.trim() || null;
+    const cached = await this.contentKeyStore.load(pinned.accountId);
+    if (
+      cached &&
+      (normalizedExpected === null || cached.keyId === normalizedExpected)
+    ) {
+      return cloudOk(cached);
+    }
+    return this.fetchAndPersistContentKeyPinned(pinned, normalizedExpected);
+  }
+
+  private async fetchAndPersistContentKeyPinned(
+    pinned: PinnedSession,
+    expectedKeyId: string | null,
+  ): Promise<CloudResult<CloudContentKey>> {
+    const existing = this.inFlightContentKey;
+    if (
+      existing &&
+      existing.sessionEpoch === pinned.epoch &&
+      existing.accountId === pinned.accountId &&
+      existing.expectedKeyId === expectedKeyId
+    ) {
+      return existing.promise;
+    }
+
+    const promise = this.executeContentKeyFetch(pinned, expectedKeyId).finally(
+      () => {
+        if (this.inFlightContentKey?.promise === promise) {
+          this.inFlightContentKey = null;
+        }
+      },
+    );
+    this.inFlightContentKey = {
+      sessionEpoch: pinned.epoch,
+      accountId: pinned.accountId,
+      expectedKeyId,
+      promise,
+    };
+    return promise;
+  }
+
+  private async executeContentKeyFetch(
+    pinned: PinnedSession,
+    expectedKeyId: string | null,
+  ): Promise<CloudResult<CloudContentKey>> {
+    const fetched = await this.withAccessTokenPinned(pinned, (jwt) =>
+      this.client.getContentKey(jwt),
+    );
+    if (!fetched.ok) {
+      return fetched;
+    }
+
+    const parsed = parseCloudContentKey(fetched.value);
+    if (!parsed) {
+      console.error(
+        `[CloudSession] Invalid content key payload for keyId=${fetched.value.keyId}`,
+      );
+      return cloudFailed({
+        status: 200,
+        code: CloudFailureCode.BAD_RESPONSE,
+        message: "invalid cloud content key payload",
+      });
+    }
+
+    // Re-check pinned session epoch under serialization so a racing sign-out /
+    // revocation never has its deleted key written back to storage.
+    const stillActive = await this.runSerialized(async () => {
+      const latest = await this.sessionStore.loadState();
+      if (!matchesPinned(latest, pinned)) {
+        return false;
+      }
+      await this.contentKeyStore.save(pinned.accountId, parsed);
+      return true;
+    });
+
+    if (!stillActive) {
+      return cloudSignedOut("session_changed");
+    }
+
+    if (expectedKeyId !== null && parsed.keyId !== expectedKeyId) {
+      console.warn(
+        `[CloudSession] Server returned keyId=${parsed.keyId} instead of expected=${expectedKeyId}`,
+      );
+      return cloudFailed({
+        status: 200,
+        code: CloudFailureCode.CONTENT_KEY_ID_MISMATCH,
+        message: `expected content key '${expectedKeyId}', server returned '${parsed.keyId}'`,
+      });
+    }
+
+    return cloudOk(parsed);
+  }
+
+  // ─── Account & Device Management ────────────────────────────────────────
+
+  /** Re-reads `GET /v1/account` and persists updated email, entitlement, and quota usage. */
+  async refreshAccount(): Promise<CloudResult<CloudAccount>> {
+    const pinned = await this.currentPinnedSession();
+    if (!pinned) {
+      return cloudSignedOut("no_session");
+    }
+    return this.refreshAccountPinned(pinned);
+  }
+
+  private async refreshAccountPinned(
+    pinned: PinnedSession,
+  ): Promise<CloudResult<CloudAccount>> {
+    const result = await this.withAccessTokenPinned(pinned, (jwt) =>
+      this.client.getAccount(jwt),
+    );
+    if (!result.ok) {
+      return result;
+    }
+
+    const account = result.value;
+    await this.runSerialized(async () => {
+      const latest = await this.sessionStore.loadState();
+      if (!matchesPinned(latest, pinned)) return;
+
+      const updatedEmail = extractDisplayEmail(account) ?? latest.email;
+      const planChanged =
+        latest.entitlement.plan !== account.plan ||
+        latest.entitlement.quota.storageBytes !== account.quota.storageBytes ||
+        latest.entitlement.quota.maxItemBytes !== account.quota.maxItemBytes ||
+        latest.entitlement.quota.retentionDays !== account.quota.retentionDays;
+
+      const nextState: PersistedCloudSessionState = {
+        ...latest,
+        status: deriveSignedInStatus(account.plan),
+        email: updatedEmail,
+        entitlement: {
+          plan: account.plan,
+          entitlementEndsAt: account.entitlementEndsAt,
+          entitlementResolved: true,
+          quota: account.quota,
+          usedBytes: account.usedBytes,
+        },
+        canDeleteAccount: account.canDeleteAccount,
+      };
+      await this.sessionStore.saveState(nextState);
+
+      // Invalidate cached JWT if plan/quota changed so the next call obtains updated JWT claims.
+      if (planChanged) {
+        await this.sessionStore.clearToken();
+      }
+      this.emitSnapshot(nextState);
+    });
+
+    return result;
+  }
+
+  /** Lists active devices via `GET /v1/devices`. */
+  async refreshDevices(): Promise<CloudResult<CloudDeviceList>> {
+    return this.withAccessToken((jwt) => this.client.getDevices(jwt));
+  }
+
+  /**
+   * Revokes a device via `DELETE /v1/devices/{id}`; HTTP 404 counts as already removed.
+   * Removing the current device immediately clears local credentials and transitions to `LoggedOut`.
+   */
+  async removeDevice(deviceId: string): Promise<CloudResult<void>> {
+    const pinned = await this.currentPinnedSession();
+    if (!pinned) {
+      return cloudSignedOut("no_session");
+    }
+    const result = await this.withAccessTokenPinned(pinned, (jwt) =>
+      this.client.removeDevice(jwt, deviceId),
+    );
+    const gone =
+      result.ok ||
+      (result.kind === "failed" && result.failure.status === 404);
+    if (!gone) {
+      return result;
+    }
+    if (deviceId === pinned.deviceId) {
+      await this.clearToLoggedOut(pinned);
+    }
+    return cloudOk(undefined);
+  }
+
+  // ─── Sign-Out, Revocation & External Signal Hooks ───────────────────────
+
+  /**
+   * Clears all local session credentials, JWT, and per-account content key immediately,
+   * transitions to `LoggedOut`, and best-effort revokes this device on the server.
+   */
+  async signOut(): Promise<CloudSessionSnapshot> {
+    this.signInGeneration += 1;
+
+    const cleanup = await this.runSerialized(async () => {
+      const latest = await this.sessionStore.loadState();
+      const prevToken = await this.sessionStore.loadToken();
+      const nowSecs = Math.floor(this.clockMs() / 1000);
+      const reusableJwt =
+        prevToken &&
+        tokenMatchesState(prevToken, latest) &&
+        isTokenUnexpiredAt(prevToken, nowSecs)
+          ? prevToken.accessToken
+          : null;
+      const revokeTarget =
+        isActiveStatus(latest.status) && latest.deviceId
+          ? {
+              deviceId: latest.deviceId,
+              clockOffsetSeconds: latest.clockOffsetSeconds,
+              reusableJwt,
+            }
+          : null;
+      const signedOutAccountId = latest.accountId;
+
+      await this.sessionStore.clearToken();
+      if (signedOutAccountId) {
+        await this.contentKeyStore.delete(signedOutAccountId);
+      }
+
+      const loggedOut: PersistedCloudSessionState = {
+        schemaVersion: 1,
+        status: "LoggedOut",
+        sessionEpoch: latest.sessionEpoch + 1,
+        accountId: null,
+        deviceId: null,
+        keyFingerprint: null,
+        email: null,
+        entitlement: {
+          ...EMPTY_CLOUD_ENTITLEMENT,
+          quota: { ...EMPTY_CLOUD_QUOTA },
+        },
+        canDeleteAccount: false,
+        lastCheckedAt: null,
+        revokedReason: null,
+        revokedAt: null,
+        resendCooldownUntil: null,
+        resendCooldownEmail: null,
+        clockOffsetSeconds: latest.clockOffsetSeconds,
+      };
+      await this.sessionStore.saveState(loggedOut);
+      this.inFlightRefresh = null;
+      this.inFlightContentKey = null;
+      const snapshot = this.emitSnapshot(loggedOut);
+      return { snapshot, revokeTarget };
+    });
+
+    if (cleanup.revokeTarget) {
+      const prevRevoke = this.pendingSignOutRevoke;
+      const target = cleanup.revokeTarget;
+      const revokeTask = (async () => {
+        if (prevRevoke) await prevRevoke;
+        await this.revokeOnServerBestEffort(
+          target.deviceId,
+          target.clockOffsetSeconds,
+          target.reusableJwt,
+        );
+      })().finally(() => {
+        if (this.pendingSignOutRevoke === revokeTask) {
+          this.pendingSignOutRevoke = null;
+        }
+      });
+      this.pendingSignOutRevoke = revokeTask;
+      await revokeTask;
+    }
+
+    return cleanup.snapshot;
+  }
+
+  /** Transitions `Revoked` -> `LoggedOut` after the user acknowledges the revocation notice. */
+  async dismissRevoked(): Promise<CloudSessionSnapshot> {
+    return this.runSerialized(async () => {
+      const latest = await this.sessionStore.loadState();
+      if (latest.status !== "Revoked") {
+        return toSessionSnapshot(latest);
+      }
+      const nextState: PersistedCloudSessionState = {
+        ...latest,
+        status: "LoggedOut",
+        revokedReason: null,
+        revokedAt: null,
+      };
+      await this.sessionStore.saveState(nextState);
+      return this.emitSnapshot(nextState);
+    });
+  }
+
+  /**
+   * Handles an external terminal revocation signal (such as AccountHub WS close code 4001)
+   * by wiping credentials and entering `Revoked`.
+   */
+  async handleExternalDeviceRevoked(
+    reason = "device_revoked",
+  ): Promise<CloudSessionSnapshot> {
+    const pinned = await this.currentPinnedSession();
+    if (!pinned) {
+      return this.getSnapshot();
+    }
+    return this.transitionToRevoked(pinned, reason);
+  }
+
+  /**
+   * Handles a `402 subscription_required` signal from sync endpoints by downgrading
+   * `Ready` -> `SignedInNoPlan` and invalidating cached JWT claims.
+   */
+  async markSubscriptionRequired(): Promise<CloudSessionSnapshot> {
+    return this.runSerialized(async () => {
+      const latest = await this.sessionStore.loadState();
+      if (!isActiveStatus(latest.status)) {
+        return toSessionSnapshot(latest);
+      }
+      const nextState: PersistedCloudSessionState = {
+        ...latest,
+        status: "SignedInNoPlan",
+        entitlement: {
+          ...latest.entitlement,
+          plan: "none",
+          entitlementEndsAt: null,
+          entitlementResolved: true,
+        },
+      };
+      await this.sessionStore.clearToken();
+      await this.sessionStore.saveState(nextState);
+      return this.emitSnapshot(nextState);
+    });
+  }
+
+  /**
+   * Handles a real-time plan change push (`{"type":"plan"}`) by updating persisted
+   * entitlement status and forcing a fresh JWT + account refresh.
+   */
+  async handleExternalPlanChanged(
+    rawPlan: string | CloudPlan,
+  ): Promise<CloudResult<AccessToken>> {
+    const plan = normalizeCloudPlan(rawPlan);
+    await this.runSerialized(async () => {
+      const latest = await this.sessionStore.loadState();
+      if (!isActiveStatus(latest.status)) return;
+      const nextState: PersistedCloudSessionState = {
+        ...latest,
+        status: deriveSignedInStatus(plan),
+        entitlement: {
+          ...latest.entitlement,
+          plan,
+          entitlementEndsAt:
+            plan === "none" || plan === "cloud_lifetime"
+              ? null
+              : latest.entitlement.entitlementEndsAt,
+          entitlementResolved: true,
+        },
+      };
+      await this.sessionStore.clearToken();
+      await this.sessionStore.saveState(nextState);
+      this.emitSnapshot(nextState);
+    });
+    return this.forceRefreshAccessToken();
+  }
+
+  private async transitionToRevoked(
+    pinned: PinnedSession,
+    code: string,
+  ): Promise<CloudSessionSnapshot> {
+    this.signInGeneration += 1;
+    return this.runSerialized(async () => {
+      const latest = await this.sessionStore.loadState();
+      if (!matchesPinned(latest, pinned)) {
+        return toSessionSnapshot(latest);
+      }
+      await this.sessionStore.clearToken();
+      await this.contentKeyStore.delete(pinned.accountId);
+
+      const revokedState: PersistedCloudSessionState = {
+        schemaVersion: 1,
+        status: "Revoked",
+        sessionEpoch: latest.sessionEpoch + 1,
+        accountId: null,
+        deviceId: null,
+        keyFingerprint: null,
+        email: null,
+        entitlement: {
+          ...EMPTY_CLOUD_ENTITLEMENT,
+          quota: { ...EMPTY_CLOUD_QUOTA },
+        },
+        canDeleteAccount: false,
+        lastCheckedAt: null,
+        revokedReason: code,
+        revokedAt: this.clockMs(),
+        resendCooldownUntil: null,
+        resendCooldownEmail: null,
+        clockOffsetSeconds: latest.clockOffsetSeconds,
+      };
+      await this.sessionStore.saveState(revokedState);
+      this.inFlightRefresh = null;
+      this.inFlightContentKey = null;
+      return this.emitSnapshot(revokedState);
+    });
+  }
+
+  private async clearToLoggedOut(
+    pinned: PinnedSession,
+  ): Promise<CloudSessionSnapshot> {
+    this.signInGeneration += 1;
+    return this.runSerialized(async () => {
+      const latest = await this.sessionStore.loadState();
+      if (!matchesPinned(latest, pinned)) {
+        return toSessionSnapshot(latest);
+      }
+      await this.sessionStore.clearToken();
+      await this.contentKeyStore.delete(pinned.accountId);
+
+      const loggedOut: PersistedCloudSessionState = {
+        schemaVersion: 1,
+        status: "LoggedOut",
+        sessionEpoch: latest.sessionEpoch + 1,
+        accountId: null,
+        deviceId: null,
+        keyFingerprint: null,
+        email: null,
+        entitlement: {
+          ...EMPTY_CLOUD_ENTITLEMENT,
+          quota: { ...EMPTY_CLOUD_QUOTA },
+        },
+        canDeleteAccount: false,
+        lastCheckedAt: null,
+        revokedReason: null,
+        revokedAt: null,
+        resendCooldownUntil: null,
+        resendCooldownEmail: null,
+        clockOffsetSeconds: latest.clockOffsetSeconds,
+      };
+      await this.sessionStore.saveState(loggedOut);
+      this.inFlightRefresh = null;
+      this.inFlightContentKey = null;
+      return this.emitSnapshot(loggedOut);
+    });
+  }
+
+  private async revokeOnServerBestEffort(
+    deviceId: string,
+    clockOffsetSeconds: number,
+    reusableJwt: string | null,
+  ): Promise<void> {
+    if (reusableJwt) {
+      const first = await this.client.removeDevice(reusableJwt, deviceId);
+      if (
+        first.ok ||
+        first.kind !== "failed" ||
+        !isUnauthorizedFailure(first.failure)
+      ) {
+        return;
+      }
+    }
+
+    const deviceKey = await this.identityProvider.loadExistingDeviceKey();
+    if (!deviceKey) return;
+
+    let offset = clockOffsetSeconds;
+    let tokenRes = await this.postDeviceToken(deviceKey, deviceId, offset);
+    if (!tokenRes.ok && tokenRes.kind === "clock_skew") {
+      offset = tokenRes.serverTime - Math.floor(this.clockMs() / 1000);
+      tokenRes = await this.postDeviceToken(deviceKey, deviceId, offset);
+    }
+    if (!tokenRes.ok) return;
+    await this.client.removeDevice(tokenRes.value.accessToken, deviceId);
+  }
+}

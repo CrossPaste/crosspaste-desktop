@@ -13,6 +13,7 @@ import {
   ensureLocalAppInstanceId,
   retireLegacySyncState,
 } from "@/shared/storage/sync-retirement";
+import { CloudSession } from "@/shared/cloud";
 import { initNativeHost, isDesktopConnected } from "./native-host";
 
 // ─── Clipboard monitoring ───────────────────────────────────────────────
@@ -266,6 +267,21 @@ function resumeFromDesktop(): void {
   broadcastToSidePanel({ type: "DESKTOP_STATUS_CHANGED", connected: false });
 }
 
+// ─── Cloud Session ──────────────────────────────────────────────────────
+
+let cloudSessionInstance: CloudSession | null = null;
+
+export function getCloudSession(): CloudSession {
+  if (!cloudSessionInstance) {
+    cloudSessionInstance = new CloudSession({
+      onSnapshotChanged: (session) => {
+        broadcastToSidePanel({ type: "CLOUD_SESSION_CHANGED", session });
+      },
+    });
+  }
+  return cloudSessionInstance;
+}
+
 // ─── Startup ────────────────────────────────────────────────────────────
 
 let migrationPromise: Promise<void> | null = null;
@@ -290,6 +306,7 @@ async function initialize(): Promise<void> {
   if (!initPromise) {
     initPromise = (async () => {
       await ensureMigrated();
+      await getCloudSession().restoreOnWakeup().catch(() => {});
       await ensureOffscreen();
 
       const desktopRunning = await initNativeHost({
@@ -459,6 +476,33 @@ async function handleMessage(
       );
     case "GET_DESKTOP_STATUS":
       return { desktopConnected: isDesktopConnected() };
+    case "CLOUD_GET_SESSION":
+      return { session: await getCloudSession().getSnapshot() };
+    case "CLOUD_START_EMAIL_CODE":
+      return getCloudSession().startEmailCode(
+        typeof message.email === "string" ? message.email : "",
+      );
+    case "CLOUD_VERIFY_EMAIL_CODE":
+      return getCloudSession().verifyEmailCode(
+        typeof message.email === "string" ? message.email : "",
+        typeof message.challengeId === "string" ? message.challengeId : "",
+        typeof message.code === "string" ? message.code : "",
+      );
+    case "CLOUD_CANCEL_SIGN_IN":
+      getCloudSession().cancelPendingSignIn();
+      return { cancelled: true };
+    case "CLOUD_SIGN_OUT":
+      return { session: await getCloudSession().signOut() };
+    case "CLOUD_DISMISS_REVOKED":
+      return { session: await getCloudSession().dismissRevoked() };
+    case "CLOUD_REFRESH_ACCOUNT":
+      return getCloudSession().refreshAccount();
+    case "CLOUD_GET_DEVICES":
+      return getCloudSession().refreshDevices();
+    case "CLOUD_REMOVE_DEVICE":
+      return getCloudSession().removeDevice(
+        typeof message.deviceId === "string" ? message.deviceId : "",
+      );
     default:
       return { error: "Unknown message type" };
   }
