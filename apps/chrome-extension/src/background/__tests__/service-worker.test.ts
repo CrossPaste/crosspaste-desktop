@@ -1002,4 +1002,261 @@ describe("service-worker message handling and clipboard polling", () => {
     // Account B MUST NEVER receive an outbox upload entry for Account A's paste!
     expect(enqueueSpy).not.toHaveBeenCalled();
   });
+
+  it("defers matching local upload while an unknown-device remote lookup is pending and suppresses duplicate enqueue once classified as same-OS desktop", async () => {
+    const { CrossPasteHash } = await import("@/shared/core");
+    const sessionStore: Record<string, unknown> = {};
+    const dupText = "copied-during-unknown-device-refresh";
+    const dupHash = CrossPasteHash.hashText(dupText);
+    const otherText = "unrelated-text-not-delayed";
+    let currentClipboardText = dupText;
+
+    setupChromeStub(
+      { local_app_instance_id: "inst-pending-lookup" },
+      sessionStore,
+      async (msg) => {
+        if (msg.type === "READ_CLIPBOARD") {
+          return {
+            text: currentClipboardText,
+            html: null,
+            htmlBackgroundColor: null,
+            rtf: null,
+            imageDataUrl: null,
+            files: null,
+          };
+        }
+        return {};
+      },
+      { nativeHostMode: "disconnect" },
+    );
+
+    const mod = await loadServiceWorker();
+    const session = mod.getCloudSession();
+    const conflictManager = mod.getDesktopConflictManager();
+    const { CloudSyncStore } = await import("@/shared/storage/cloud-sync-store");
+
+    vi.spyOn(CloudSyncStore, "listAccountDevices").mockResolvedValue([]);
+    vi.spyOn(CloudSyncStore, "replaceAccountDevices").mockImplementation(
+      async (_acc, devs) =>
+        devs.map((d) => ({
+          ...d,
+          key: `acc-pending:${d.deviceId}`,
+          accountId: "acc-pending",
+          updatedAt: Date.now(),
+        })),
+    );
+    const enqueueSpy = vi
+      .spyOn(CloudSyncStore, "enqueueUpload")
+      .mockResolvedValue(null);
+
+    vi.spyOn(session, "getSnapshot").mockResolvedValue({
+      status: "Ready",
+      accountId: "acc-pending",
+      deviceId: "dev-ext-self",
+      email: "user@example.com",
+      entitlement: {
+        plan: "cloud_monthly",
+        entitlementEndsAt: null,
+        entitlementResolved: true,
+        quota: {
+          storageBytes: 1024 * 1024 * 1024,
+          maxItemBytes: 100 * 1024 * 1024,
+          retentionDays: 30,
+        },
+        usedBytes: 0,
+      },
+      canDeleteAccount: true,
+      lastCheckedAt: Date.now(),
+      revokedReason: null,
+      revokedAt: null,
+      resendCooldownUntil: null,
+      resendCooldownEmail: null,
+    });
+
+    let resolveDevicesRefresh!: (res: {
+      ok: true;
+      value: {
+        devices: Array<{
+          deviceId: string;
+          appInstanceId: string;
+          name: string;
+          platform: string;
+          createdAt: number;
+          lastSeenAt: number;
+          online: boolean;
+          isCurrent: boolean;
+          isOwner: boolean;
+          canRemove: boolean;
+        }>;
+        maxDevices: number;
+        canManageDevices: boolean;
+      };
+    }) => void;
+    vi.spyOn(session, "refreshDevices").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveDevicesRefresh = resolve as typeof resolveDevicesRefresh;
+        }),
+    );
+
+    await conflictManager.hydrate();
+
+    // 1. Unknown remote desktop item arrives -> starts delayed /v1/devices refresh.
+    const now = Date.now();
+    const remotePromise = conflictManager.onRemoteItemExamined({
+      accountId: "acc-pending",
+      selfDeviceId: "dev-ext-self",
+      item: {
+        itemId: "01950000-0000-7000-8000-000000000901",
+        seq: 5,
+        kind: "text",
+        originDeviceId: "dev-unknown-mac",
+        originAppInstanceId: "inst-unknown-mac",
+        keyId: "key-1",
+        cipherSize: 64,
+        inlineCipher: "AAAA",
+        blobCount: 0,
+        createdAt: Math.floor(now / 1000),
+        deleted: false,
+      },
+      payload: {
+        schemaVersion: 1,
+        pasteUuid: "01950000-0000-7000-8000-000000000901",
+        pasteType: PasteTypeInt.TEXT,
+        size: dupText.length,
+        hash: dupHash,
+        originCreateTime: now,
+        collection: { pasteItems: [] },
+        blobs: [],
+      },
+      examinedAt: now,
+    });
+    await vi.waitFor(() => {
+      expect(resolveDevicesRefresh).toBeDefined();
+    });
+
+    // 2. Local clipboard captures the SAME content while /v1/devices is still in flight:
+    //    pollClipboard() returns immediately without blocking, and does NOT enqueue duplicate yet!
+    await mod.pollClipboard();
+    expect(enqueueSpy).not.toHaveBeenCalled();
+
+    // 3. An UNRELATED copy is NOT delayed by the pending lookup and enqueues immediately.
+    currentClipboardText = otherText;
+    await mod.pollClipboard();
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+
+    // 4. /v1/devices resolves identifying "dev-unknown-mac" as same-OS macOS desktop ->
+    //    heuristic conflict activates and the deferred duplicate upload is suppressed!
+    resolveDevicesRefresh({
+      ok: true,
+      value: {
+        devices: [
+          {
+            deviceId: "dev-unknown-mac",
+            appInstanceId: "inst-unknown-mac",
+            name: "MacBook Pro",
+            platform: "macos",
+            createdAt: 1,
+            lastSeenAt: now,
+            online: true,
+            isCurrent: false,
+            isOwner: true,
+            canRemove: true,
+          },
+        ],
+        maxDevices: 5,
+        canManageDevices: true,
+      },
+    });
+    await remotePromise;
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect((await conflictManager.getState()).kind).toBe(
+      "heuristic_duplicate_detected",
+    );
+    // Still ONLY 1 enqueue (for unrelated text); ZERO duplicate enqueue for dupText!
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("never spawns duplicate concurrent polling loops when paused and resumed during an in-flight poll", async () => {
+    vi.useFakeTimers();
+    try {
+      const sessionStore: Record<string, unknown> = {};
+      let readCount = 0;
+      let blockNextRead = false;
+      let resolveBlockedRead: ((v: unknown) => void) | null = null;
+
+      const { getAlarmListener } = setupChromeStub(
+        { local_app_instance_id: "inst-loop-gen" },
+        sessionStore,
+        async (msg) => {
+          if (msg.type === "READ_CLIPBOARD") {
+            readCount += 1;
+            if (blockNextRead) {
+              blockNextRead = false;
+              return new Promise((resolve) => {
+                resolveBlockedRead = resolve;
+              });
+            }
+            return {
+              text: null,
+              html: null,
+              htmlBackgroundColor: null,
+              rtf: null,
+              imageDataUrl: null,
+              files: null,
+            };
+          }
+          return {};
+        },
+        { nativeHostMode: "disconnect" },
+      );
+
+      const { CLOUD_SYNC_WATCHDOG_ALARM } = await import("@/shared/cloud");
+      const mod = await loadServiceWorker();
+      const conflictManager = mod.getDesktopConflictManager();
+
+      // Wake runtime via watchdog alarm to start the single clipboard polling loop.
+      getAlarmListener()!({ name: CLOUD_SYNC_WATCHDOG_ALARM });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(readCount).toBe(1);
+
+      // Block the next scheduled poll read, advance 1s so loop #1 is suspended in pollClipboard().
+      blockNextRead = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(readCount).toBe(2);
+      expect(resolveBlockedRead).not.toBeNull();
+
+      // While loop #1 is suspended inside pollClipboard(), pause then resume (starting loop #2).
+      await conflictManager.onNativeHostHeartbeat({
+        status: "running",
+        cloudSignedIn: true,
+        cloudSyncEnabled: true,
+        accountFingerprint: "0123456789abcdef",
+        receivedAt: Date.now(),
+      });
+      const disconnectPromise = conflictManager.onNativeHostDisconnected();
+
+      // Release loop #1's blocked read so both loop #1 unwinds and loop #2 resumes.
+      resolveBlockedRead!({
+        text: null,
+        html: null,
+        htmlBackgroundColor: null,
+        rtf: null,
+        imageDataUrl: null,
+        files: null,
+      });
+      await disconnectPromise;
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Over two consecutive 1-second intervals, readCount MUST grow by strictly +1 per tick (not +2!).
+      const baseline = readCount;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(readCount).toBe(baseline + 1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(readCount).toBe(baseline + 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

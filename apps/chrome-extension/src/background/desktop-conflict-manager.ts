@@ -351,6 +351,17 @@ interface CommitOutcome {
   readonly protectionChanged: boolean;
 }
 
+interface PendingRemoteLookup {
+  readonly accountId: string;
+  readonly hash: string;
+  readonly pasteType: number;
+  readonly pasteUuid: string;
+  readonly examinedAt: number;
+  readonly originCreateTime: number;
+  readonly generation: number;
+  readonly settled: Promise<void>;
+}
+
 export class DesktopConflictManager {
   private readonly getCloudState: DesktopConflictManagerOptions["getCloudState"];
   private readonly listAccountDevices: DesktopConflictManagerOptions["listAccountDevices"];
@@ -370,6 +381,9 @@ export class DesktopConflictManager {
   private cachedHostOs: DesktopOsPlatform | null | undefined = undefined;
   private lastDeviceRefreshAt: number | null = null;
   private inFlightDeviceRefreshes = new Map<string, Promise<readonly CloudDevice[]>>();
+  private heuristicGeneration = 0;
+  private lastActiveAccountId: string | null = null;
+  private pendingRemoteLookups = new Set<PendingRemoteLookup>();
 
   constructor(options: DesktopConflictManagerOptions) {
     this.getCloudState = options.getCloudState;
@@ -523,6 +537,11 @@ export class DesktopConflictManager {
     heartbeat: NativeHostHeartbeat,
   ): Promise<DesktopConflictState> {
     const outcome = await this.runSerialized(async () => {
+      // Invalidate any in-flight Level-2 heuristic device lookups and clear stale
+      // heuristic capture caches whenever Level-1 native desktop takes over.
+      this.heuristicGeneration += 1;
+      await this.clearRecentCaptureCaches();
+
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),
@@ -547,6 +566,7 @@ export class DesktopConflictManager {
   /** Level 1: Native Messaging bridge disconnected (desktop exited or host unavailable). */
   async onNativeHostDisconnected(): Promise<DesktopConflictState> {
     const outcome = await this.runSerialized(async () => {
+      this.heuristicGeneration += 1;
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),
@@ -589,6 +609,11 @@ export class DesktopConflictManager {
       const activeAccountId = isCloudSessionSignedIn(resolvedCloud.session)
         ? resolvedCloud.session.accountId
         : null;
+
+      if (activeAccountId !== this.lastActiveAccountId) {
+        this.heuristicGeneration += 1;
+        this.lastActiveAccountId = activeAccountId;
+      }
 
       let nextHeuristic = sessionRec.heuristicMatch;
       if (
@@ -737,10 +762,76 @@ export class DesktopConflictManager {
   }
 
   /**
+   * Returns promises for any in-flight unknown-device remote lookups whose
+   * `(accountId, hash, pasteType)` and 5-second window match `params`.
+   */
+  private collectMatchingPendingLookups(params: {
+    accountId: string;
+    hash: string;
+    pasteType: number;
+    pasteUuid: string;
+    capturedAt: number;
+  }): Promise<void>[] {
+    const accountId = params.accountId.trim();
+    const hash = params.hash.trim();
+    if (!accountId || !hash) return [];
+
+    const matches: Promise<void>[] = [];
+    for (const entry of this.pendingRemoteLookups) {
+      if (
+        entry.generation === this.heuristicGeneration &&
+        entry.accountId === accountId &&
+        entry.hash === hash &&
+        entry.pasteType === params.pasteType &&
+        entry.pasteUuid !== params.pasteUuid &&
+        Math.abs(params.capturedAt - entry.examinedAt) <=
+          this.heuristicWindowMs &&
+        (entry.originCreateTime <= 0 ||
+          Math.abs(entry.originCreateTime - params.capturedAt) <=
+            HEURISTIC_ORIGIN_TIME_TOLERANCE_MS)
+      ) {
+        matches.push(entry.settled);
+      }
+    }
+    return matches;
+  }
+
+  /**
+   * Returns `true` when at least one in-flight remote device lookup matches
+   * this local capture's `(accountId, hash, pasteType)` within the heuristic window.
+   */
+  hasMatchingPendingRemoteLookup(params: {
+    accountId: string;
+    hash: string;
+    pasteType: number;
+    pasteUuid: string;
+    capturedAt: number;
+  }): boolean {
+    return this.collectMatchingPendingLookups(params).length > 0;
+  }
+
+  /**
+   * Awaits ONLY in-flight remote device lookups matching this exact local capture
+   * so matching uploads wait for heuristic classification without delaying unrelated items.
+   */
+  async waitForMatchingPendingRemoteLookups(params: {
+    accountId: string;
+    hash: string;
+    pasteType: number;
+    pasteUuid: string;
+    capturedAt: number;
+  }): Promise<void> {
+    const matches = this.collectMatchingPendingLookups(params);
+    if (matches.length > 0) {
+      await Promise.all(matches);
+    }
+  }
+
+  /**
    * Level 2 (Order A + recording for Order B): invoked by `CloudListener.onRemoteItemExamined`
-   * after decrypting a remote cloud item. Captures `examinedAt` upfront and resolves unknown
-   * devices OUTSIDE `this.queue` so slow network requests neither block clipboard polling
-   * nor skew the 5-second duplicate-detection window.
+   * after decrypting a remote cloud item. Captures `examinedAt` and `heuristicGeneration`
+   * upfront, tracks the pending candidate synchronously while resolving unknown devices
+   * OUTSIDE `this.queue`, and discards stale results if Level-1 takeover/disconnect occurred.
    */
   async onRemoteItemExamined(params: {
     accountId: string;
@@ -750,6 +841,7 @@ export class DesktopConflictManager {
     examinedAt?: number;
   }): Promise<DesktopConflictState> {
     const examinedAt = params.examinedAt ?? this.clockMs();
+    const expectedGeneration = this.heuristicGeneration;
     const accountId = params.accountId.trim();
     const originDeviceId = params.item.originDeviceId.trim();
     const hash = params.payload.hash.trim();
@@ -763,143 +855,173 @@ export class DesktopConflictManager {
       return this.currentState;
     }
 
-    const hostOs = await this.getHostOsPlatform();
-    if (!hostOs) {
-      return this.currentState;
-    }
+    let resolvePending!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolvePending = resolve;
+    });
+    const pendingEntry: PendingRemoteLookup = {
+      accountId,
+      hash,
+      pasteType: params.payload.pasteType,
+      pasteUuid: params.payload.pasteUuid,
+      examinedAt,
+      originCreateTime: params.payload.originCreateTime,
+      generation: expectedGeneration,
+      settled,
+    };
+    this.pendingRemoteLookups.add(pendingEntry);
 
-    // Fast pre-flight check outside the serialized queue: avoid network traffic when
-    // desktop is connected, cloud sync is off, or this origin device is already ignored.
-    const [preSession, prePrefs, preCloud] = await Promise.all([
-      this.loadSessionRecord(),
-      this.loadPrefsRecord(),
-      this.safeGetCloudState(),
-    ]);
-    if (
-      preSession.desktopConnected ||
-      !isCloudSyncEffectivelyEnabled(preCloud.session, preCloud.settings) ||
-      preCloud.session.accountId !== accountId
-    ) {
-      return this.currentState;
-    }
-    if (
-      (prePrefs.ignoredHeuristicDevices[accountId] ?? []).some(
-        (d) => d.deviceId === originDeviceId,
-      )
-    ) {
-      return this.currentState;
-    }
-
-    // Resolve origin device metadata OUTSIDE `this.queue` so slow /v1/devices refreshes
-    // never block `onLocalPasteCaptured` or `getState`.
-    let device = await this.findDeviceById(accountId, originDeviceId);
-    if (!device && this.refreshAccountDevices) {
-      const preLocals = await this.loadRecentLocalCaptures(this.clockMs());
-      const hasCandidateLocal = preLocals.some(
-        (c) =>
-          c.accountId === accountId &&
-          c.hash === hash &&
-          c.pasteType === params.payload.pasteType &&
-          c.pasteUuid !== params.payload.pasteUuid &&
-          Math.abs(examinedAt - c.capturedAt) <= this.heuristicWindowMs,
-      );
-      if (
-        hasCandidateLocal ||
-        this.lastDeviceRefreshAt === null ||
-        this.clockMs() - this.lastDeviceRefreshAt >= 30_000
-      ) {
-        const refreshed = await this.refreshDevicesCoalesced(accountId);
-        device = refreshed.find((d) => d.deviceId === originDeviceId) ?? null;
+    try {
+      const hostOs = await this.getHostOsPlatform();
+      if (!hostOs || this.heuristicGeneration !== expectedGeneration) {
+        return this.currentState;
       }
-    }
 
-    const devicePlatform = toDesktopOsPlatform(device?.platform);
-    if (!device || devicePlatform !== hostOs) {
-      return this.currentState;
-    }
-
-    const resolvedDeviceName = device.name || null;
-    const outcome = await this.runSerialized(async (): Promise<CommitOutcome | null> => {
-      // Re-validate live session/account/preferences/connection inside the critical section.
-      const [sessionRec, prefs, cloud] = await Promise.all([
+      // Fast pre-flight check outside the serialized queue: avoid network traffic when
+      // desktop is connected, cloud sync is off, or this origin device is already ignored.
+      const [preSession, prePrefs, preCloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),
         this.safeGetCloudState(),
       ]);
-
-      const now = this.clockMs();
       if (
-        sessionRec.desktopConnected ||
-        !isCloudSyncEffectivelyEnabled(cloud.session, cloud.settings) ||
-        cloud.session.accountId !== accountId
+        this.heuristicGeneration !== expectedGeneration ||
+        preSession.desktopConnected ||
+        !isCloudSyncEffectivelyEnabled(preCloud.session, preCloud.settings) ||
+        preCloud.session.accountId !== accountId
       ) {
-        return null;
+        return this.currentState;
+      }
+      if (
+        (prePrefs.ignoredHeuristicDevices[accountId] ?? []).some(
+          (d) => d.deviceId === originDeviceId,
+        )
+      ) {
+        return this.currentState;
       }
 
-      const ignoredSet = new Set(
-        (prefs.ignoredHeuristicDevices[accountId] ?? []).map((d) => d.deviceId),
-      );
-      if (ignoredSet.has(originDeviceId)) {
-        return null;
-      }
-
-      // Record for Order B using original `examinedAt` (in case local poll arrives slightly later).
-      const remotes = await this.loadRecentRemoteCaptures(now);
-      const nextRemotes = [
-        ...remotes.filter((r) => r.pasteUuid !== params.payload.pasteUuid),
-        {
-          accountId,
-          originDeviceId,
-          originDeviceName: resolvedDeviceName,
-          platform: devicePlatform,
-          hash,
-          pasteType: params.payload.pasteType,
-          pasteUuid: params.payload.pasteUuid,
-          originCreateTime: params.payload.originCreateTime,
-          examinedAt,
-        },
-      ].slice(-MAX_RECENT_CAPTURES);
-      await this.saveRecentRemoteCaptures(nextRemotes);
-
-      const locals = await this.loadRecentLocalCaptures(now);
-      const matchedLocal = [...locals]
-        .reverse()
-        .find(
+      // Resolve origin device metadata OUTSIDE `this.queue` so slow /v1/devices refreshes
+      // never block `onLocalPasteCaptured` or `getState`.
+      let device = await this.findDeviceById(accountId, originDeviceId);
+      if (!device && this.refreshAccountDevices) {
+        const preLocals = await this.loadRecentLocalCaptures(this.clockMs());
+        const hasCandidateLocal = preLocals.some(
           (c) =>
             c.accountId === accountId &&
             c.hash === hash &&
             c.pasteType === params.payload.pasteType &&
             c.pasteUuid !== params.payload.pasteUuid &&
-            Math.abs(examinedAt - c.capturedAt) <= this.heuristicWindowMs &&
-            (params.payload.originCreateTime <= 0 ||
-              Math.abs(params.payload.originCreateTime - c.capturedAt) <=
-                HEURISTIC_ORIGIN_TIME_TOLERANCE_MS),
+            Math.abs(examinedAt - c.capturedAt) <= this.heuristicWindowMs,
         );
-
-      if (!matchedLocal) {
-        return null;
+        if (
+          hasCandidateLocal ||
+          this.lastDeviceRefreshAt === null ||
+          this.clockMs() - this.lastDeviceRefreshAt >= 30_000
+        ) {
+          const refreshed = await this.refreshDevicesCoalesced(accountId);
+          device = refreshed.find((d) => d.deviceId === originDeviceId) ?? null;
+        }
       }
 
-      const nextSession: PersistedDesktopConflictSession = {
-        ...sessionRec,
-        heuristicMatch: {
-          accountId,
-          originDeviceId,
-          originDeviceName: resolvedDeviceName,
-          platform: devicePlatform,
-          hash,
-          pasteType: params.payload.pasteType,
-          detectedAt: now,
-        },
-        updatedAt: now,
-      };
-      return this.commitTransition(sessionRec, nextSession, prefs, cloud, {
-        allowNotification: true,
-      });
-    });
+      const devicePlatform = toDesktopOsPlatform(device?.platform);
+      if (
+        this.heuristicGeneration !== expectedGeneration ||
+        !device ||
+        devicePlatform !== hostOs
+      ) {
+        return this.currentState;
+      }
 
-    await this.runPostCommitSideEffects(outcome);
-    return outcome ? outcome.state : this.currentState;
+      const resolvedDeviceName = device.name || null;
+      const outcome = await this.runSerialized(async (): Promise<CommitOutcome | null> => {
+        if (this.heuristicGeneration !== expectedGeneration) {
+          return null;
+        }
+        // Re-validate live session/account/preferences/connection inside the critical section.
+        const [sessionRec, prefs, cloud] = await Promise.all([
+          this.loadSessionRecord(),
+          this.loadPrefsRecord(),
+          this.safeGetCloudState(),
+        ]);
+
+        const now = this.clockMs();
+        if (
+          this.heuristicGeneration !== expectedGeneration ||
+          sessionRec.desktopConnected ||
+          !isCloudSyncEffectivelyEnabled(cloud.session, cloud.settings) ||
+          cloud.session.accountId !== accountId
+        ) {
+          return null;
+        }
+
+        const ignoredSet = new Set(
+          (prefs.ignoredHeuristicDevices[accountId] ?? []).map((d) => d.deviceId),
+        );
+        if (ignoredSet.has(originDeviceId)) {
+          return null;
+        }
+
+        // Record for Order B using original `examinedAt` (in case local poll arrives slightly later).
+        const remotes = await this.loadRecentRemoteCaptures(now);
+        const nextRemotes = [
+          ...remotes.filter((r) => r.pasteUuid !== params.payload.pasteUuid),
+          {
+            accountId,
+            originDeviceId,
+            originDeviceName: resolvedDeviceName,
+            platform: devicePlatform,
+            hash,
+            pasteType: params.payload.pasteType,
+            pasteUuid: params.payload.pasteUuid,
+            originCreateTime: params.payload.originCreateTime,
+            examinedAt,
+          },
+        ].slice(-MAX_RECENT_CAPTURES);
+        await this.saveRecentRemoteCaptures(nextRemotes);
+
+        const locals = await this.loadRecentLocalCaptures(now);
+        const matchedLocal = [...locals]
+          .reverse()
+          .find(
+            (c) =>
+              c.accountId === accountId &&
+              c.hash === hash &&
+              c.pasteType === params.payload.pasteType &&
+              c.pasteUuid !== params.payload.pasteUuid &&
+              Math.abs(examinedAt - c.capturedAt) <= this.heuristicWindowMs &&
+              (params.payload.originCreateTime <= 0 ||
+                Math.abs(params.payload.originCreateTime - c.capturedAt) <=
+                  HEURISTIC_ORIGIN_TIME_TOLERANCE_MS),
+          );
+
+        if (!matchedLocal) {
+          return null;
+        }
+
+        const nextSession: PersistedDesktopConflictSession = {
+          ...sessionRec,
+          heuristicMatch: {
+            accountId,
+            originDeviceId,
+            originDeviceName: resolvedDeviceName,
+            platform: devicePlatform,
+            hash,
+            pasteType: params.payload.pasteType,
+            detectedAt: now,
+          },
+          updatedAt: now,
+        };
+        return this.commitTransition(sessionRec, nextSession, prefs, cloud, {
+          allowNotification: true,
+        });
+      });
+
+      await this.runPostCommitSideEffects(outcome);
+      return outcome ? outcome.state : this.currentState;
+    } finally {
+      this.pendingRemoteLookups.delete(pendingEntry);
+      resolvePending();
+    }
   }
 
   /** Updates the explicit user override ("still continue syncing in extension"). */
@@ -1050,6 +1172,7 @@ export class DesktopConflictManager {
    */
   async dismissHeuristicConflict(): Promise<DesktopConflictState> {
     const outcome = await this.runSerialized(async () => {
+      this.heuristicGeneration += 1;
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),

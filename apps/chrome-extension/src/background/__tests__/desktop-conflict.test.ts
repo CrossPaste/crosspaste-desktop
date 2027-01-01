@@ -764,6 +764,92 @@ describe("DesktopConflictManager Level-1, Level-2, Override, and SW Restart", ()
     expect(finalState.heuristicMatch?.originDeviceId).toBe("dev_mac_slow_1");
   });
 
+  it("discards stale in-flight heuristic lookup results if native desktop connected and exited meanwhile", async () => {
+    const localStore: Record<string, unknown> = {};
+    const sessionStore: Record<string, unknown> = {};
+    makeMockChrome(localStore, sessionStore);
+
+    let now = 1_700_000_000_000;
+    const session = makeSession();
+    let resolveDevices!: (devices: readonly CloudDevice[]) => void;
+    const refreshDevicesMock = vi.fn(
+      () =>
+        new Promise<readonly CloudDevice[]>((resolve) => {
+          resolveDevices = resolve;
+        }),
+    );
+
+    const manager = new DesktopConflictManager({
+      getCloudState: async () => ({
+        session,
+        settings: { ...DEFAULT_CLOUD_SYNC_SETTINGS },
+      }),
+      listAccountDevices: async () => [],
+      refreshAccountDevices: refreshDevicesMock,
+      detectHostOs: async () => "macos",
+      clockMs: () => now,
+    });
+    await manager.hydrate();
+
+    // Seed local capture, then trigger a remote lookup that stalls on /v1/devices.
+    await manager.onLocalPasteCaptured({
+      accountId: session.accountId!,
+      hash: "hash-stale-gen",
+      pasteType: PasteTypeInt.TEXT,
+      pasteUuid: "01950000-0000-7000-8000-000000000751",
+      capturedAt: now,
+    });
+    now += 200;
+    const remotePromise = manager.onRemoteItemExamined({
+      accountId: session.accountId!,
+      selfDeviceId: session.deviceId!,
+      item: makeRemoteItem({ originDeviceId: "dev_mac_stale_1" }),
+      payload: makeRemotePayload({
+        pasteUuid: "01950000-0000-7000-8000-000000000752",
+        hash: "hash-stale-gen",
+        originCreateTime: now,
+      }),
+    });
+    await vi.waitFor(() => {
+      expect(refreshDevicesMock).toHaveBeenCalledTimes(1);
+    });
+
+    // While /v1/devices is still in flight, native desktop connects and then exits cleanly.
+    now += 300;
+    await manager.onNativeHostHeartbeat({
+      status: "running",
+      cloudSignedIn: true,
+      cloudSyncEnabled: true,
+      accountFingerprint: computeAccountFingerprint(session.accountId)!,
+      receivedAt: now,
+    });
+    now += 300;
+    await manager.onNativeHostDisconnected();
+    expect((await manager.getState()).kind).toBe("none");
+
+    // Stale /v1/devices response arrives late -> MUST be discarded so extension stays resumed!
+    resolveDevices([
+      {
+        deviceId: "dev_mac_stale_1",
+        appInstanceId: "inst_mac_stale_1",
+        name: "MacBook Pro",
+        platform: "macos",
+        createdAt: 1,
+        lastSeenAt: 100,
+        online: true,
+        isCurrent: false,
+        isOwner: true,
+        canRemove: true,
+      },
+    ]);
+    await remotePromise;
+
+    const finalState = await manager.getState();
+    expect(finalState.kind).toBe("none");
+    expect(finalState.capturePaused).toBe(false);
+    expect(finalState.uploadPaused).toBe(false);
+  });
+
   it("uses accurate non-paused notification copy when manual override is enabled and clears stale notifications on toggle", async () => {
     const localStore: Record<string, unknown> = { ui_language: "en" };
     const sessionStore: Record<string, unknown> = {};

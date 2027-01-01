@@ -571,16 +571,35 @@ export async function pollClipboard(): Promise<void> {
       capturedAt: number;
       expectedAccountId: string | null;
     };
+    const conflictManager = getDesktopConflictManager();
     if (captured.expectedAccountId) {
-      await getDesktopConflictManager()
-        .onLocalPasteCaptured({
-          accountId: captured.expectedAccountId,
-          hash: captured.paste.hash,
-          pasteType: captured.paste.pasteType,
-          pasteUuid: captured.pasteUuid,
-          capturedAt: captured.capturedAt,
-        })
-        .catch(() => {});
+      const captureInfo = {
+        accountId: captured.expectedAccountId,
+        hash: captured.paste.hash,
+        pasteType: captured.paste.pasteType,
+        pasteUuid: captured.pasteUuid,
+        capturedAt: captured.capturedAt,
+      };
+      await conflictManager.onLocalPasteCaptured(captureInfo).catch(() => {});
+
+      // If an unknown-device remote lookup matching this exact capture is currently
+      // in flight, defer ONLY this matching upload until classification finishes so
+      // we neither duplicate-upload nor block clipboard polling for unrelated items.
+      if (conflictManager.hasMatchingPendingRemoteLookup(captureInfo)) {
+        void (async () => {
+          await conflictManager
+            .waitForMatchingPendingRemoteLookups(captureInfo)
+            .catch(() => {});
+          await getCloudSyncEngine()
+            .onLocalPasteCaptured(captured.paste, {
+              expectedAccountId: captured.expectedAccountId,
+            })
+            .catch((err) => {
+              console.error("[CloudOutbox] enqueueLocalPaste error:", err);
+            });
+        })();
+        return;
+      }
     }
     await getCloudSyncEngine()
       .onLocalPasteCaptured(captured.paste, {
@@ -594,15 +613,33 @@ export async function pollClipboard(): Promise<void> {
 
 let clipboardPollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollingEnabled = false;
+let pollingGeneration = 0;
 let runtimeStoppedForTest = false;
 
 function startClipboardPolling(): void {
   if (pollingEnabled || runtimeStoppedForTest) return;
   pollingEnabled = true;
+  pollingGeneration += 1;
+  const expectedGeneration = pollingGeneration;
   async function loop() {
-    if (!pollingEnabled || runtimeStoppedForTest) return;
+    if (
+      !pollingEnabled ||
+      runtimeStoppedForTest ||
+      expectedGeneration !== pollingGeneration
+    ) {
+      return;
+    }
     await pollClipboard();
-    if (!pollingEnabled || runtimeStoppedForTest) return;
+    if (
+      !pollingEnabled ||
+      runtimeStoppedForTest ||
+      expectedGeneration !== pollingGeneration
+    ) {
+      return;
+    }
+    if (clipboardPollTimer !== null) {
+      clearTimeout(clipboardPollTimer);
+    }
     clipboardPollTimer = setTimeout(loop, CLIPBOARD_POLL_INTERVAL_MS);
   }
   void loop();
@@ -610,6 +647,7 @@ function startClipboardPolling(): void {
 
 function stopClipboardPolling(): void {
   pollingEnabled = false;
+  pollingGeneration += 1;
   if (clipboardPollTimer !== null) {
     clearTimeout(clipboardPollTimer);
     clipboardPollTimer = null;
