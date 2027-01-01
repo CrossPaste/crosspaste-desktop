@@ -24,6 +24,7 @@ import {
   sanitizeEmailCode,
   utf8Encode,
   type CloudSessionSnapshot,
+  type CloudSessionStore,
 } from "../index";
 
 function installChromeStorageMock(initial: Record<string, unknown> = {}) {
@@ -875,5 +876,634 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
     backing[keyB] = structuredClone(backing[keyA]);
     expect(await contentKeyStore.load("acc-other")).toBeNull();
     expect(backing[keyB]).toBeUndefined();
+  });
+
+  it("blocks stale token refresh and stale GET responses after switching accounts", async () => {
+    installChromeStorageMock({ local_app_instance_id: "ext-inst-switch" });
+    const nowMs = 1_766_716_800_000;
+    const deviceKey = await CloudDeviceKey.generate(false);
+    const keyStore = new InMemoryDeviceKeyStore(deviceKey);
+    const sessionStore = new ChromeStorageCloudSessionStore();
+    const contentKeyStore = new ChromeStorageCloudContentKeyStore();
+
+    let signalRefreshEntered!: () => void;
+    const refreshEntered = new Promise<void>((resolve) => {
+      signalRefreshEntered = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const releaseRefreshPromise = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+
+    let signalDevicesEntered!: () => void;
+    const devicesEntered = new Promise<void>((resolve) => {
+      signalDevicesEntered = resolve;
+    });
+    let releaseDevices!: () => void;
+    const releaseDevicesPromise = new Promise<void>((resolve) => {
+      releaseDevices = resolve;
+    });
+
+    let activeVerifyAccount = "acc-A";
+    let deleteCalled = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (url.endsWith("/v1/auth/code/verify")) {
+        const acc = activeVerifyAccount;
+        return jsonResponse(200, {
+          accountId: acc,
+          deviceId: `dev-${acc}`,
+          isNewAccount: false,
+          token: {
+            accessToken: `jwt-${acc}`,
+            expiresIn: acc === "acc-A" ? 30 : 3600,
+            plan: "cloud_monthly",
+            quota: TEST_QUOTA,
+          },
+        });
+      }
+      if (url.endsWith("/v1/account/content-key")) {
+        return jsonResponse(200, {
+          keyId: "ck_sw",
+          algorithm: "AES-256-GCM",
+          key: TEST_CONTENT_KEY_B64,
+          createdAt: 1_766_716_000,
+        });
+      }
+      if (url.endsWith("/v1/account")) {
+        const acc = activeVerifyAccount;
+        return jsonResponse(200, {
+          accountId: acc,
+          identities: [{ provider: "email", subject: `${acc}@example.com` }],
+          plan: "cloud_monthly",
+          entitlementEndsAt: null,
+          entitlements: [],
+          quota: TEST_QUOTA,
+          usedBytes: 0,
+          createdAt: 1_766_716_000,
+          canDeleteAccount: true,
+        });
+      }
+      if (url.endsWith("/v1/auth/device-token")) {
+        signalRefreshEntered();
+        await releaseRefreshPromise;
+        return jsonResponse(200, {
+          accessToken: "jwt-A-refreshed",
+          expiresIn: 3600,
+          plan: "cloud_monthly",
+          quota: TEST_QUOTA,
+        });
+      }
+      if (url.includes("/v1/devices/") && method === "DELETE") {
+        deleteCalled = true;
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith("/v1/devices") && method === "GET") {
+        signalDevicesEntered();
+        await releaseDevicesPromise;
+        return jsonResponse(200, {
+          devices: [
+            {
+              deviceId: "dev-from-B",
+              appInstanceId: "inst-b",
+              name: "Old B Device",
+              platform: "extension",
+              createdAt: 1_766_716_000,
+              lastSeenAt: null,
+              online: true,
+              isCurrent: true,
+              isOwner: false,
+              canRemove: false,
+            },
+          ],
+          maxDevices: 5,
+          canManageDevices: true,
+        });
+      }
+      return jsonResponse(404, { error: { code: "not_found", message: "404" } });
+    });
+
+    const session = new CloudSession({
+      client: new HttpCloudAuthClient({
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        nowMs: () => nowMs,
+      }),
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore,
+      contentKeyStore,
+      clockMs: () => nowMs,
+    });
+
+    // Sign in as A (short expiry -> triggers device-token refresh when removeDevice runs).
+    // Seed state directly with A + expired token so removeDevice hits device-token first.
+    await sessionStore.saveState({
+      schemaVersion: 1,
+      status: "Ready",
+      sessionEpoch: 1,
+      accountId: "acc-A",
+      deviceId: "dev-acc-A",
+      keyFingerprint: deviceKey.fingerprint(),
+      email: "a@example.com",
+      entitlement: {
+        plan: "cloud_monthly",
+        entitlementEndsAt: null,
+        entitlementResolved: true,
+        quota: TEST_QUOTA,
+        usedBytes: 0,
+      },
+      canDeleteAccount: true,
+      lastCheckedAt: nowMs,
+      revokedReason: null,
+      revokedAt: null,
+      resendCooldownUntil: null,
+      resendCooldownEmail: null,
+      clockOffsetSeconds: 0,
+      pendingContentKeyDeletes: [],
+    });
+
+    const staleRemovePromise = session.removeDevice("remote-dev-A");
+    await refreshEntered;
+
+    // Switch to account B while A's device-token refresh is in flight.
+    activeVerifyAccount = "acc-B";
+    const switchToB = await session.verifyEmailCode("b@example.com", "chg-B", "123456");
+    expect(switchToB.ok).toBe(true);
+
+    // Release A's stale refresh -> must return session_changed and NEVER call DELETE!
+    releaseRefresh();
+    const staleRemoveRes = await staleRemovePromise;
+    expect(staleRemoveRes).toEqual({
+      ok: false,
+      kind: "signed_out",
+      code: "session_changed",
+    });
+    expect(deleteCalled).toBe(false);
+
+    // Now start GET /v1/devices on account B, switch to account C mid-request ->
+    // B's stale response must be rejected as session_changed instead of returning B's devices!
+    const staleDevicesPromise = session.refreshDevices();
+    await devicesEntered;
+
+    activeVerifyAccount = "acc-C";
+    const switchToC = await session.verifyEmailCode("c@example.com", "chg-C", "654321");
+    expect(switchToC.ok).toBe(true);
+
+    releaseDevices();
+    const staleDevicesRes = await staleDevicesPromise;
+    expect(staleDevicesRes).toEqual({
+      ok: false,
+      kind: "signed_out",
+      code: "session_changed",
+    });
+  });
+
+  it("serializes rapid verifyEmailCode behind signOut local cleanup + DELETE and protects commit cancellation", async () => {
+    installChromeStorageMock({ local_app_instance_id: "ext-inst-race" });
+    const nowMs = 1_766_716_800_000;
+    const deviceKey = await CloudDeviceKey.generate(false);
+    const keyStore = new InMemoryDeviceKeyStore(deviceKey);
+    const baseStore = new ChromeStorageCloudSessionStore();
+    const contentKeyStore = new ChromeStorageCloudContentKeyStore();
+
+    let pauseNextClearToken = false;
+    let signalClearPaused!: () => void;
+    const clearPaused = new Promise<void>((resolve) => {
+      signalClearPaused = resolve;
+    });
+    let releaseClear!: () => void;
+    const clearRelease = new Promise<void>((resolve) => {
+      releaseClear = resolve;
+    });
+
+    let pauseNextLoadState = false;
+    let signalLoadPaused!: () => void;
+    const loadPaused = new Promise<void>((resolve) => {
+      signalLoadPaused = resolve;
+    });
+    let releaseLoad!: () => void;
+    const loadRelease = new Promise<void>((resolve) => {
+      releaseLoad = resolve;
+    });
+
+    const wrappedStore: CloudSessionStore = {
+      loadState: async () => {
+        if (pauseNextLoadState) {
+          pauseNextLoadState = false;
+          signalLoadPaused();
+          await loadRelease;
+        }
+        return baseStore.loadState();
+      },
+      saveState: (s) => baseStore.saveState(s),
+      loadToken: () => baseStore.loadToken(),
+      saveToken: (t) => baseStore.saveToken(t),
+      clearToken: async () => {
+        if (pauseNextClearToken) {
+          pauseNextClearToken = false;
+          signalClearPaused();
+          await clearRelease;
+        }
+        return baseStore.clearToken();
+      },
+    };
+
+    const requestOrder: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/v1/auth/code/verify")) {
+        requestOrder.push("POST /verify");
+        return jsonResponse(200, {
+          accountId: "acc-race",
+          deviceId: "dev-race",
+          isNewAccount: false,
+          token: {
+            accessToken: "jwt-race",
+            expiresIn: 3600,
+            plan: "cloud_monthly",
+            quota: TEST_QUOTA,
+          },
+        });
+      }
+      if (url.includes("/v1/devices/") && method === "DELETE") {
+        requestOrder.push("DELETE /device");
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith("/v1/account/content-key")) {
+        return jsonResponse(200, {
+          keyId: "ck_race",
+          algorithm: "AES-256-GCM",
+          key: TEST_CONTENT_KEY_B64,
+          createdAt: 1_766_716_000,
+        });
+      }
+      if (url.endsWith("/v1/account")) {
+        return jsonResponse(200, {
+          accountId: "acc-race",
+          identities: [{ provider: "email", subject: "race@example.com" }],
+          plan: "cloud_monthly",
+          entitlementEndsAt: null,
+          entitlements: [],
+          quota: TEST_QUOTA,
+          usedBytes: 0,
+          createdAt: 1_766_716_000,
+          canDeleteAccount: true,
+        });
+      }
+      return jsonResponse(404, { error: { code: "not_found", message: "404" } });
+    });
+
+    const session = new CloudSession({
+      client: new HttpCloudAuthClient({
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        nowMs: () => nowMs,
+      }),
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore: wrappedStore,
+      contentKeyStore,
+      clockMs: () => nowMs,
+    });
+
+    // 1. Initial sign-in.
+    expect((await session.verifyEmailCode("race@example.com", "chg-1", "111111")).ok).toBe(true);
+    requestOrder.length = 0;
+
+    // 2. Start signOut paused during clearToken(), then immediately start rapid re-login.
+    pauseNextClearToken = true;
+    const signOutPromise = session.signOut();
+    await clearPaused;
+
+    const rapidReloginPromise = session.verifyEmailCode(
+      "race@example.com",
+      "chg-2",
+      "222222",
+    );
+    releaseClear();
+
+    await signOutPromise;
+    const reloginRes = await rapidReloginPromise;
+    expect(reloginRes.ok).toBe(true);
+    // DELETE must execute strictly BEFORE POST /verify!
+    expect(requestOrder).toEqual(["DELETE /device", "POST /verify"]);
+
+    // 3. Sign out cleanly, then test cancellation while loadState() is paused inside commit.
+    await session.signOut();
+    expect((await session.getSnapshot()).status).toBe("LoggedOut");
+
+    pauseNextLoadState = true;
+    const cancelDuringCommitPromise = session.verifyEmailCode(
+      "race@example.com",
+      "chg-3",
+      "333333",
+    );
+    await loadPaused;
+    session.cancelPendingSignIn();
+    releaseLoad();
+
+    const cancelledRes = await cancelDuringCommitPromise;
+    expect(cancelledRes.ok).toBe(false);
+    if (!cancelledRes.ok && cancelledRes.kind === "failed") {
+      expect(cancelledRes.failure.code).toBe(CloudFailureCode.STALE_SIGN_IN);
+    }
+    expect((await session.getSnapshot()).status).toBe("LoggedOut");
+    expect(await baseStore.loadToken()).toBeNull();
+  });
+
+  it("does not cancel a new sign-in when a stale session's device-token returns device_revoked late", async () => {
+    installChromeStorageMock({ local_app_instance_id: "ext-inst-rev-race" });
+    const nowMs = 1_766_716_800_000;
+    const deviceKey = await CloudDeviceKey.generate(false);
+    const keyStore = new InMemoryDeviceKeyStore(deviceKey);
+    const sessionStore = new ChromeStorageCloudSessionStore();
+    const contentKeyStore = new ChromeStorageCloudContentKeyStore();
+
+    let signalOldRefreshEntered!: () => void;
+    const oldRefreshEntered = new Promise<void>((resolve) => {
+      signalOldRefreshEntered = resolve;
+    });
+    let releaseOldRefresh!: () => void;
+    const oldRefreshRelease = new Promise<void>((resolve) => {
+      releaseOldRefresh = resolve;
+    });
+
+    let signalNewVerifyEntered!: () => void;
+    const newVerifyEntered = new Promise<void>((resolve) => {
+      signalNewVerifyEntered = resolve;
+    });
+    let releaseNewVerify!: () => void;
+    const newVerifyRelease = new Promise<void>((resolve) => {
+      releaseNewVerify = resolve;
+    });
+
+    let deviceTokenCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/v1/auth/device-token")) {
+        deviceTokenCalls += 1;
+        if (deviceTokenCalls === 1) {
+          signalOldRefreshEntered();
+          await oldRefreshRelease;
+        }
+        return jsonResponse(401, {
+          error: { code: "device_revoked", message: "old device revoked" },
+        });
+      }
+      if (url.includes("/v1/devices/") && method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith("/v1/auth/code/verify")) {
+        signalNewVerifyEntered();
+        await newVerifyRelease;
+        return jsonResponse(200, {
+          accountId: "acc-new",
+          deviceId: "dev-new",
+          isNewAccount: false,
+          token: {
+            accessToken: "jwt-new",
+            expiresIn: 3600,
+            plan: "cloud_monthly",
+            quota: TEST_QUOTA,
+          },
+        });
+      }
+      if (url.endsWith("/v1/account/content-key")) {
+        return jsonResponse(200, {
+          keyId: "ck_new",
+          algorithm: "AES-256-GCM",
+          key: TEST_CONTENT_KEY_B64,
+          createdAt: 1_766_716_000,
+        });
+      }
+      if (url.endsWith("/v1/account")) {
+        return jsonResponse(200, {
+          accountId: "acc-new",
+          identities: [{ provider: "email", subject: "new@example.com" }],
+          plan: "cloud_monthly",
+          entitlementEndsAt: null,
+          entitlements: [],
+          quota: TEST_QUOTA,
+          usedBytes: 0,
+          createdAt: 1_766_716_000,
+          canDeleteAccount: true,
+        });
+      }
+      return jsonResponse(404, { error: { code: "not_found", message: "404" } });
+    });
+
+    const session = new CloudSession({
+      client: new HttpCloudAuthClient({
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        nowMs: () => nowMs,
+      }),
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore,
+      contentKeyStore,
+      clockMs: () => nowMs,
+    });
+
+    // Seed old session with no cached JWT so getValidAccessToken hits device-token.
+    await sessionStore.saveState({
+      schemaVersion: 1,
+      status: "Ready",
+      sessionEpoch: 1,
+      accountId: "acc-old",
+      deviceId: "dev-old",
+      keyFingerprint: deviceKey.fingerprint(),
+      email: "old@example.com",
+      entitlement: {
+        plan: "cloud_monthly",
+        entitlementEndsAt: null,
+        entitlementResolved: true,
+        quota: TEST_QUOTA,
+        usedBytes: 0,
+      },
+      canDeleteAccount: true,
+      lastCheckedAt: nowMs,
+      revokedReason: null,
+      revokedAt: null,
+      resendCooldownUntil: null,
+      resendCooldownEmail: null,
+      clockOffsetSeconds: 0,
+      pendingContentKeyDeletes: [],
+    });
+
+    const oldRefreshPromise = session.getValidAccessToken(true);
+    await oldRefreshEntered;
+
+    // User signs out and starts a brand-new login while old device-token is still in flight.
+    await session.signOut();
+    const newLoginPromise = session.verifyEmailCode("new@example.com", "chg-new", "999999");
+    await newVerifyEntered;
+
+    // Old device-token resolves late with device_revoked -> MUST NOT cancel new login!
+    releaseOldRefresh();
+    const oldRefreshRes = await oldRefreshPromise;
+    expect(oldRefreshRes).toEqual({
+      ok: false,
+      kind: "signed_out",
+      code: "session_changed",
+    });
+
+    releaseNewVerify();
+    const newLoginRes = await newLoginPromise;
+    expect(newLoginRes.ok).toBe(true);
+    expect((await session.getSnapshot()).status).toBe("Ready");
+    expect((await session.getSnapshot()).accountId).toBe("acc-new");
+  });
+
+  it("retries failed content-key deletions on subsequent wakeup without deleting re-logged-in account keys", async () => {
+    const { backing } = installChromeStorageMock({
+      local_app_instance_id: "ext-inst-retry-del",
+    });
+    const nowMs = 1_766_716_800_000;
+    const deviceKey = await CloudDeviceKey.generate(false);
+    const keyStore = new InMemoryDeviceKeyStore(deviceKey);
+    const sessionStore = new ChromeStorageCloudSessionStore();
+    const contentKeyStore = new ChromeStorageCloudContentKeyStore();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/auth/code/verify")) {
+        return jsonResponse(200, {
+          accountId: "acc-retry-del",
+          deviceId: "dev-retry-del",
+          isNewAccount: false,
+          token: {
+            accessToken: "jwt-rd",
+            expiresIn: 3600,
+            plan: "cloud_monthly",
+            quota: TEST_QUOTA,
+          },
+        });
+      }
+      if (url.endsWith("/v1/account/content-key")) {
+        return jsonResponse(200, {
+          keyId: "ck_rd",
+          algorithm: "AES-256-GCM",
+          key: TEST_CONTENT_KEY_B64,
+          createdAt: 1_766_716_000,
+        });
+      }
+      if (url.endsWith("/v1/account")) {
+        return jsonResponse(200, {
+          accountId: "acc-retry-del",
+          identities: [{ provider: "email", subject: "rd@example.com" }],
+          plan: "cloud_monthly",
+          entitlementEndsAt: null,
+          entitlements: [],
+          quota: TEST_QUOTA,
+          usedBytes: 0,
+          createdAt: 1_766_716_000,
+          canDeleteAccount: true,
+        });
+      }
+      if (url.includes("/v1/devices/") && init?.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse(404, { error: { code: "not_found", message: "404" } });
+    });
+
+    const session = new CloudSession({
+      client: new HttpCloudAuthClient({
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        nowMs: () => nowMs,
+      }),
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore,
+      contentKeyStore,
+      clockMs: () => nowMs,
+    });
+
+    await session.verifyEmailCode("rd@example.com", "chg-rd", "123456");
+    const ckKey = contentKeyStorageKey("acc-retry-del");
+    expect(backing[ckKey]).toBeDefined();
+
+    // Simulate transient storage failure on content-key remove during signOut().
+    let failContentKeyRemove = true;
+    vi.spyOn(chrome.storage.local, "remove").mockImplementation(async (keys) => {
+      const list = Array.isArray(keys) ? keys : [keys];
+      if (failContentKeyRemove && list.some((k) => k === ckKey)) {
+        throw new Error("Quota / storage transient failure");
+      }
+      for (const k of list) {
+        delete backing[k];
+      }
+    });
+
+    const signedOut = await session.signOut();
+    expect(signedOut.status).toBe("LoggedOut");
+    // Key is still on disk because remove threw, and accountId was recorded for retry.
+    expect(backing[ckKey]).toBeDefined();
+    expect((await sessionStore.loadState()).pendingContentKeyDeletes).toEqual([
+      "acc-retry-del",
+    ]);
+
+    // Storage recovers -> next SW wakeup flushes pendingContentKeyDeletes automatically!
+    failContentKeyRemove = false;
+    await session.restoreOnWakeup();
+    expect(backing[ckKey]).toBeUndefined();
+    expect((await sessionStore.loadState()).pendingContentKeyDeletes).toEqual([]);
+
+    // Re-login then fail delete again, then re-login BEFORE storage recovers ->
+    // pending delete is cancelled so the active account's key is never wiped on recovery!
+    await session.verifyEmailCode("rd@example.com", "chg-rd-2", "123456");
+    expect(backing[ckKey]).toBeDefined();
+    failContentKeyRemove = true;
+    await session.signOut();
+    expect((await sessionStore.loadState()).pendingContentKeyDeletes).toEqual([
+      "acc-retry-del",
+    ]);
+    await session.verifyEmailCode("rd@example.com", "chg-rd-3", "123456");
+    failContentKeyRemove = false;
+    await session.restoreOnWakeup();
+    expect((await sessionStore.loadState()).pendingContentKeyDeletes).toEqual([]);
+    expect(await contentKeyStore.load("acc-retry-del")).not.toBeNull();
+  });
+
+  it("enforces HTTP timeout across slow response body streaming", async () => {
+    const fetchMock = vi.fn(async () => {
+      const slowStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const timer = setTimeout(() => {
+            try {
+              controller.enqueue(
+                new TextEncoder().encode(JSON.stringify({ accountId: "late" })),
+              );
+              controller.close();
+            } catch {
+              // Stream already cancelled on timeout.
+            }
+          }, 120);
+          return () => clearTimeout(timer);
+        },
+        cancel() {
+          // Cancelled cleanly on timeout.
+        },
+      });
+      return new Response(slowStream, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const client = new HttpCloudAuthClient({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      timeoutMs: 25,
+    });
+
+    const start = Date.now();
+    const res = await client.getAccount("jwt-slow");
+    const elapsed = Date.now() - start;
+
+    expect(res.ok).toBe(false);
+    if (!res.ok && res.kind === "failed") {
+      expect(res.failure.status).toBeNull();
+      expect(res.failure.message).toBe("request timed out");
+    }
+    expect(elapsed).toBeLessThan(100);
   });
 });

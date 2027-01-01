@@ -251,79 +251,137 @@ export class HttpCloudAuthClient implements CloudAuthClient {
     parseBody: (bodyText: string) => T | null,
   ): Promise<CloudResult<T>> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
 
-    let response: Response;
     try {
-      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-        ...init,
-        cache: "no-store",
-        redirect: "manual",
-        signal: controller.signal,
-      });
-    } catch (err) {
-      const errorName = err instanceof Error ? err.name : "NetworkError";
-      console.warn(`[CloudAuthClient] ${route} network failure: ${errorName}`);
-      return cloudFailed({
-        status: null,
-        code: null,
-        message: errorName === "AbortError" ? "request timed out" : "network error",
-      });
+      let response: Response;
+      try {
+        response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+          ...init,
+          cache: "no-store",
+          redirect: "manual",
+          signal: controller.signal,
+        });
+      } catch (err) {
+        const errorName = err instanceof Error ? err.name : "NetworkError";
+        const isTimeout =
+          timedOut || errorName === "AbortError" || controller.signal.aborted;
+        console.warn(
+          `[CloudAuthClient] ${route} network failure: ${isTimeout ? "TimeoutError" : errorName}`,
+        );
+        return cloudFailed({
+          status: null,
+          code: null,
+          message: isTimeout ? "request timed out" : "network error",
+        });
+      }
+
+      // Refuse redirects so Bearer credentials can never be forwarded to another origin.
+      if (
+        response.type === "opaqueredirect" ||
+        (response.status >= 300 && response.status < 400)
+      ) {
+        console.warn(`[CloudAuthClient] ${route} rejected unexpected redirect`);
+        return cloudFailed({
+          status: response.status || null,
+          code: CloudFailureCode.BAD_RESPONSE,
+          message: "unexpected redirect response",
+        });
+      }
+
+      const status = response.status;
+      const retryAfterSeconds = parseRetryAfterHeader(
+        response.headers.get("retry-after"),
+        this.nowMs(),
+      );
+
+      let bodyText = "";
+      try {
+        bodyText = await readResponseTextWithAbort(response, controller.signal);
+      } catch (err) {
+        const errorName = err instanceof Error ? err.name : "Error";
+        const isTimeout =
+          timedOut || errorName === "AbortError" || controller.signal.aborted;
+        if (isTimeout) {
+          console.warn(`[CloudAuthClient] ${route} response body timed out`);
+          return cloudFailed({
+            status: null,
+            code: null,
+            message: "request timed out",
+            retryAfterSeconds,
+          });
+        }
+        return cloudFailed({
+          status,
+          code: null,
+          message: "failed to read response body",
+          retryAfterSeconds,
+        });
+      }
+
+      if (status >= 200 && status < 300) {
+        const value = parseBody(bodyText);
+        if (value === null) {
+          console.warn(`[CloudAuthClient] ${route} returned malformed JSON payload`);
+          return cloudFailed({
+            status,
+            code: CloudFailureCode.BAD_RESPONSE,
+            message: "malformed response payload",
+          });
+        }
+        return cloudOk(value);
+      }
+
+      return parseErrorResponse(
+        route,
+        status,
+        bodyText,
+        isDeviceToken,
+        retryAfterSeconds,
+      );
     } finally {
       clearTimeout(timer);
     }
+  }
+}
 
-    // Refuse redirects so Bearer credentials can never be forwarded to another origin.
-    if (
-      response.type === "opaqueredirect" ||
-      (response.status >= 300 && response.status < 400)
-    ) {
-      console.warn(`[CloudAuthClient] ${route} rejected unexpected redirect`);
-      return cloudFailed({
-        status: response.status || null,
-        code: CloudFailureCode.BAD_RESPONSE,
-        message: "unexpected redirect response",
-      });
+function createAbortError(): Error {
+  const err = new Error("request aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+async function readResponseTextWithAbort(
+  response: Response,
+  signal: AbortSignal,
+): Promise<string> {
+  if (signal.aborted) {
+    void response.body?.cancel().catch(() => {});
+    throw createAbortError();
+  }
+  const textPromise = response.text();
+  // Prevent unhandled rejection if abort wins and cancelling the body rejects textPromise.
+  void textPromise.catch(() => {});
+
+  let onAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      void response.body?.cancel().catch(() => {});
+      reject(createAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  try {
+    return await Promise.race([textPromise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
     }
-
-    const status = response.status;
-    const retryAfterSeconds = parseRetryAfterHeader(
-      response.headers.get("retry-after"),
-      this.nowMs(),
-    );
-
-    let bodyText = "";
-    try {
-      bodyText = await response.text();
-    } catch {
-      return cloudFailed({
-        status,
-        code: null,
-        message: "failed to read response body",
-        retryAfterSeconds,
-      });
-    }
-
-    if (status >= 200 && status < 300) {
-      const value = parseBody(bodyText);
-      if (value === null) {
-        console.warn(`[CloudAuthClient] ${route} returned malformed JSON payload`);
-        return cloudFailed({
-          status,
-          code: CloudFailureCode.BAD_RESPONSE,
-          message: "malformed response payload",
-        });
-      }
-      return cloudOk(value);
-    }
-
-    return parseErrorResponse(
-      route,
-      status,
-      bodyText,
-      isDeviceToken,
-      retryAfterSeconds,
-    );
   }
 }
 

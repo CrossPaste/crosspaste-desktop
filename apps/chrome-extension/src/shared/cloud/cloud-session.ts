@@ -142,6 +142,17 @@ function tokenMatchesState(
   );
 }
 
+function stringArraysEqual(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export class CloudSession {
   private readonly client: CloudAuthClient;
   private readonly identityProvider: CloudDeviceIdentityProvider;
@@ -201,11 +212,69 @@ export class CloudSession {
   }
 
   /**
-   * Loads persisted state and clears it cleanly to `LoggedOut` if the local ECDSA
-   * signing key was regenerated or erased since sign-in.
+   * Retries pending content-key deletions for accounts that are NOT currently signed in,
+   * returning any account IDs whose deletion still failed and must be retried later.
+   */
+  private async flushPendingKeyDeletes(
+    candidates: Iterable<string>,
+    activeAccountId: string | null,
+  ): Promise<string[]> {
+    const normalizedActive = activeAccountId?.trim() || null;
+    const remaining: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of candidates) {
+      const id = rawId.trim();
+      if (id.length === 0 || seen.has(id)) continue;
+      seen.add(id);
+      if (normalizedActive !== null && id === normalizedActive) {
+        continue;
+      }
+      const deleted = await this.contentKeyStore.delete(id);
+      if (!deleted) {
+        remaining.push(id);
+      }
+    }
+    return remaining;
+  }
+
+  private async isStillPinned(pinned: PinnedSession): Promise<boolean> {
+    const latest = await this.sessionStore.loadState();
+    return matchesPinned(latest, pinned);
+  }
+
+  /**
+   * Loads persisted state, flushes any pending content-key deletions from earlier
+   * storage failures, and clears active sessions cleanly to `LoggedOut` if the local
+   * ECDSA signing key was regenerated or erased since sign-in.
    */
   private async loadCheckedState(): Promise<PersistedCloudSessionState> {
-    const state = await this.sessionStore.loadState();
+    let state = await this.sessionStore.loadState();
+
+    if (state.pendingContentKeyDeletes.length > 0) {
+      state = await this.runSerialized(async () => {
+        const latest = await this.sessionStore.loadState();
+        if (latest.pendingContentKeyDeletes.length === 0) {
+          return latest;
+        }
+        const activeAccount = isActiveStatus(latest.status)
+          ? latest.accountId
+          : null;
+        const remaining = await this.flushPendingKeyDeletes(
+          latest.pendingContentKeyDeletes,
+          activeAccount,
+        );
+        if (stringArraysEqual(remaining, latest.pendingContentKeyDeletes)) {
+          return latest;
+        }
+        const updated: PersistedCloudSessionState = {
+          ...latest,
+          pendingContentKeyDeletes: remaining,
+        };
+        await this.sessionStore.saveState(updated);
+        return updated;
+      });
+    }
+
     if (!isActiveStatus(state.status) || !state.keyFingerprint) {
       return state;
     }
@@ -226,11 +295,15 @@ export class CloudSession {
       console.warn(
         "[CloudSession] Device signing key missing or rotated; clearing local cloud session",
       );
-      const staleAccountId = latest.accountId;
-      await this.sessionStore.clearToken();
-      if (staleAccountId) {
-        await this.contentKeyStore.delete(staleAccountId);
+      const pendingDeletes = new Set(latest.pendingContentKeyDeletes);
+      if (latest.accountId) {
+        pendingDeletes.add(latest.accountId.trim());
       }
+      await this.sessionStore.clearToken();
+      const remainingDeletes = await this.flushPendingKeyDeletes(
+        pendingDeletes,
+        null,
+      );
       const cleared: PersistedCloudSessionState = {
         schemaVersion: 1,
         status: "LoggedOut",
@@ -250,6 +323,7 @@ export class CloudSession {
         resendCooldownUntil: latest.resendCooldownUntil,
         resendCooldownEmail: latest.resendCooldownEmail,
         clockOffsetSeconds: latest.clockOffsetSeconds,
+        pendingContentKeyDeletes: remainingDeletes,
       };
       await this.sessionStore.saveState(cleared);
       this.emitSnapshot(cleared);
@@ -392,9 +466,9 @@ export class CloudSession {
       return cloudFailed({ code: CloudFailureCode.STALE_SIGN_IN });
     }
 
-    // Serialize behind any in-flight sign-out DELETE so the server never reuses
-    // a device row only for the stale DELETE to revoke it right afterward.
-    if (this.pendingSignOutRevoke) {
+    // Serialize behind any in-flight sign-out cleanup + DELETE so the server never
+    // reuses a device row only for the stale DELETE to revoke it right afterward.
+    while (this.pendingSignOutRevoke) {
       await this.pendingSignOutRevoke;
     }
     if (this.signInGeneration !== attempt) {
@@ -426,12 +500,16 @@ export class CloudSession {
         return null;
       }
       const prev = await this.sessionStore.loadState();
+      // Re-check after async loadState() in case cancellation occurred while reading storage.
+      if (this.signInGeneration !== attempt) {
+        return null;
+      }
       const nextEpoch = prev.sessionEpoch + 1;
       const prevAccountId = prev.accountId;
 
-      if (prevAccountId && prevAccountId !== auth.accountId) {
-        await this.contentKeyStore.delete(prevAccountId);
-      }
+      const pendingDeletes = new Set(prev.pendingContentKeyDeletes);
+      // Cancel any pending deletion for the account now signing in.
+      pendingDeletes.delete(auth.accountId.trim());
 
       const entitlement: CloudEntitlement = {
         plan: auth.token.plan,
@@ -456,6 +534,7 @@ export class CloudSession {
         resendCooldownUntil: null,
         resendCooldownEmail: null,
         clockOffsetSeconds: prev.clockOffsetSeconds,
+        pendingContentKeyDeletes: [...pendingDeletes],
       };
       const tokenRecord: PersistedAccessTokenRecord = {
         schemaVersion: 1,
@@ -468,15 +547,43 @@ export class CloudSession {
       };
 
       await this.sessionStore.saveToken(tokenRecord);
+      if (this.signInGeneration !== attempt) {
+        await this.sessionStore.clearToken().catch(() => {});
+        return null;
+      }
       await this.sessionStore.saveState(nextState);
+      if (this.signInGeneration !== attempt) {
+        await this.sessionStore.clearToken().catch(() => {});
+        await this.sessionStore.saveState(prev).catch(() => {});
+        return null;
+      }
+
+      if (prevAccountId && prevAccountId !== auth.accountId) {
+        pendingDeletes.add(prevAccountId.trim());
+      }
+      const remainingDeletes = await this.flushPendingKeyDeletes(
+        pendingDeletes,
+        auth.accountId,
+      );
+      let finalState = nextState;
+      if (
+        !stringArraysEqual(remainingDeletes, nextState.pendingContentKeyDeletes)
+      ) {
+        finalState = {
+          ...nextState,
+          pendingContentKeyDeletes: remainingDeletes,
+        };
+        await this.sessionStore.saveState(finalState);
+      }
+
       this.inFlightRefresh = null;
       this.inFlightContentKey = null;
-      this.emitSnapshot(nextState);
+      this.emitSnapshot(finalState);
       return {
         epoch: nextEpoch,
         accountId: auth.accountId,
         deviceId: auth.deviceId,
-        state: nextState,
+        state: finalState,
       };
     });
 
@@ -490,18 +597,19 @@ export class CloudSession {
       deviceId: committed.deviceId,
     };
 
-    // Immediately pull & persist the 32B AES-256-GCM account content key and
-    // hydrate full account metadata while the Service Worker is active.
-    const [keyRes, acctRes] = await Promise.all([
-      this.fetchAndPersistContentKeyPinned(pinned, null),
-      this.refreshAccountPinned(pinned),
-    ]);
-
+    // Immediately pull & persist the 32B AES-256-GCM account content key BEFORE
+    // hydrating `/v1/account` so an account-plan change in `/v1/account` cannot
+    // clear the just-issued JWT out from under `/v1/account/content-key`.
+    const keyRes = await this.fetchAndPersistContentKeyPinned(pinned, null);
     if (!keyRes.ok && keyRes.kind === "signed_out") {
       return keyRes;
     }
+    const acctRes = await this.refreshAccountPinned(pinned);
     if (!acctRes.ok && acctRes.kind === "signed_out") {
       return acctRes;
+    }
+    if (!(await this.isStillPinned(pinned))) {
+      return cloudSignedOut("session_changed");
     }
 
     return cloudOk(await this.getSnapshot());
@@ -552,6 +660,9 @@ export class CloudSession {
           (staleAccessToken !== null &&
             persistedToken.accessToken !== staleAccessToken))
       ) {
+        if (expected && !(await this.isStillPinned(expected))) {
+          return cloudSignedOut("session_changed");
+        }
         return cloudOk({
           accessToken: persistedToken.accessToken,
           expiresIn: Math.max(0, persistedToken.expiresAtSecs - nowSecs),
@@ -627,6 +738,9 @@ export class CloudSession {
       await this.loadCheckedState();
       return cloudSignedOut("key_missing");
     }
+    if (!(await this.isStillPinned(pinned))) {
+      return cloudSignedOut("session_changed");
+    }
 
     entry.networkStarted = true;
     let clockOffset = initialClockOffset;
@@ -640,8 +754,7 @@ export class CloudSession {
       const serverTime = result.serverTime;
       clockOffset = serverTime - Math.floor(this.clockMs() / 1000);
       await this.persistClockOffset(clockOffset);
-      const latest = await this.sessionStore.loadState();
-      if (!matchesPinned(latest, pinned)) {
+      if (!(await this.isStillPinned(pinned))) {
         return cloudSignedOut("session_changed");
       }
       result = await this.postDeviceToken(
@@ -655,10 +768,10 @@ export class CloudSession {
       const token = result.value;
       const nowMs = this.clockMs();
       const nowSecs = Math.floor(nowMs / 1000);
-      await this.runSerialized(async () => {
+      const committed = await this.runSerialized(async () => {
         const latest = await this.sessionStore.loadState();
         if (!matchesPinned(latest, pinned)) {
-          return;
+          return false;
         }
         const preservedEndsAt =
           token.plan === latest.entitlement.plan &&
@@ -692,7 +805,11 @@ export class CloudSession {
         await this.sessionStore.saveToken(tokenRecord);
         await this.sessionStore.saveState(nextState);
         this.emitSnapshot(nextState);
+        return true;
       });
+      if (!committed) {
+        return cloudSignedOut("session_changed");
+      }
       return result;
     }
 
@@ -700,8 +817,11 @@ export class CloudSession {
       console.warn(
         `[CloudSession] Terminal device-token rejection (${result.code}); revoking local session`,
       );
-      await this.transitionToRevoked(pinned, result.code);
-      return result;
+      const { transitioned } = await this.transitionToRevoked(
+        pinned,
+        result.code,
+      );
+      return transitioned ? result : cloudSignedOut("session_changed");
     }
 
     if (result.kind === "clock_skew") {
@@ -767,6 +887,9 @@ export class CloudSession {
     if (!firstToken.ok) {
       return firstToken;
     }
+    if (!(await this.isStillPinned(pinned))) {
+      return cloudSignedOut("session_changed");
+    }
 
     const firstResult = await op(firstToken.value.accessToken);
     if (
@@ -774,6 +897,9 @@ export class CloudSession {
       firstResult.kind !== "failed" ||
       !isUnauthorizedFailure(firstResult.failure)
     ) {
+      if (!(await this.isStillPinned(pinned))) {
+        return cloudSignedOut("session_changed");
+      }
       return firstResult;
     }
 
@@ -785,13 +911,15 @@ export class CloudSession {
     if (!refreshed.ok) {
       return refreshed;
     }
-
-    const latest = await this.sessionStore.loadState();
-    if (!matchesPinned(latest, pinned)) {
+    if (!(await this.isStillPinned(pinned))) {
       return cloudSignedOut("session_changed");
     }
 
-    return op(refreshed.value.accessToken);
+    const retryResult = await op(refreshed.value.accessToken);
+    if (!(await this.isStillPinned(pinned))) {
+      return cloudSignedOut("session_changed");
+    }
+    return retryResult;
   }
 
   // ─── Content Key Resolution ─────────────────────────────────────────────
@@ -814,6 +942,9 @@ export class CloudSession {
       cached &&
       (normalizedExpected === null || cached.keyId === normalizedExpected)
     ) {
+      if (!(await this.isStillPinned(pinned))) {
+        return cloudSignedOut("session_changed");
+      }
       return cloudOk(cached);
     }
     return this.fetchAndPersistContentKeyPinned(pinned, normalizedExpected);
@@ -879,6 +1010,15 @@ export class CloudSession {
       if (!matchesPinned(latest, pinned)) {
         return false;
       }
+      const trimmedId = pinned.accountId.trim();
+      if (latest.pendingContentKeyDeletes.includes(trimmedId)) {
+        await this.sessionStore.saveState({
+          ...latest,
+          pendingContentKeyDeletes: latest.pendingContentKeyDeletes.filter(
+            (id) => id !== trimmedId,
+          ),
+        });
+      }
       await this.contentKeyStore.save(pinned.accountId, parsed);
       return true;
     });
@@ -923,9 +1063,9 @@ export class CloudSession {
     }
 
     const account = result.value;
-    await this.runSerialized(async () => {
+    const applied = await this.runSerialized(async () => {
       const latest = await this.sessionStore.loadState();
-      if (!matchesPinned(latest, pinned)) return;
+      if (!matchesPinned(latest, pinned)) return false;
 
       const updatedEmail = extractDisplayEmail(account) ?? latest.email;
       const planChanged =
@@ -954,7 +1094,11 @@ export class CloudSession {
         await this.sessionStore.clearToken();
       }
       this.emitSnapshot(nextState);
+      return true;
     });
+    if (!applied) {
+      return cloudSignedOut("session_changed");
+    }
 
     return result;
   }
@@ -997,78 +1141,92 @@ export class CloudSession {
   async signOut(): Promise<CloudSessionSnapshot> {
     this.signInGeneration += 1;
 
-    const cleanup = await this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
-      const prevToken = await this.sessionStore.loadToken();
-      const nowSecs = Math.floor(this.clockMs() / 1000);
-      const reusableJwt =
-        prevToken &&
-        tokenMatchesState(prevToken, latest) &&
-        isTokenUnexpiredAt(prevToken, nowSecs)
-          ? prevToken.accessToken
-          : null;
-      const revokeTarget =
-        isActiveStatus(latest.status) && latest.deviceId
-          ? {
-              deviceId: latest.deviceId,
-              clockOffsetSeconds: latest.clockOffsetSeconds,
-              reusableJwt,
-            }
-          : null;
-      const signedOutAccountId = latest.accountId;
+    // Synchronously install the sign-out barrier BEFORE any async work so a rapid
+    // verifyEmailCode() cannot race ahead of local cleanup or server-side DELETE.
+    const prevRevoke = this.pendingSignOutRevoke;
+    let resolveRevokeBarrier!: () => void;
+    const revokeBarrier = new Promise<void>((resolve) => {
+      resolveRevokeBarrier = resolve;
+    });
+    this.pendingSignOutRevoke = revokeBarrier;
 
-      await this.sessionStore.clearToken();
-      if (signedOutAccountId) {
-        await this.contentKeyStore.delete(signedOutAccountId);
+    try {
+      const cleanup = await this.runSerialized(async () => {
+        const latest = await this.sessionStore.loadState();
+        const prevToken = await this.sessionStore.loadToken();
+        const nowSecs = Math.floor(this.clockMs() / 1000);
+        const reusableJwt =
+          prevToken &&
+          tokenMatchesState(prevToken, latest) &&
+          isTokenUnexpiredAt(prevToken, nowSecs)
+            ? prevToken.accessToken
+            : null;
+        const revokeTarget =
+          isActiveStatus(latest.status) && latest.deviceId
+            ? {
+                deviceId: latest.deviceId,
+                clockOffsetSeconds: latest.clockOffsetSeconds,
+                reusableJwt,
+              }
+            : null;
+
+        const pendingDeletes = new Set(latest.pendingContentKeyDeletes);
+        if (latest.accountId) {
+          pendingDeletes.add(latest.accountId.trim());
+        }
+
+        await this.sessionStore.clearToken();
+        const remainingDeletes = await this.flushPendingKeyDeletes(
+          pendingDeletes,
+          null,
+        );
+
+        const loggedOut: PersistedCloudSessionState = {
+          schemaVersion: 1,
+          status: "LoggedOut",
+          sessionEpoch: latest.sessionEpoch + 1,
+          accountId: null,
+          deviceId: null,
+          keyFingerprint: null,
+          email: null,
+          entitlement: {
+            ...EMPTY_CLOUD_ENTITLEMENT,
+            quota: { ...EMPTY_CLOUD_QUOTA },
+          },
+          canDeleteAccount: false,
+          lastCheckedAt: null,
+          revokedReason: null,
+          revokedAt: null,
+          resendCooldownUntil: null,
+          resendCooldownEmail: null,
+          clockOffsetSeconds: latest.clockOffsetSeconds,
+          pendingContentKeyDeletes: remainingDeletes,
+        };
+        await this.sessionStore.saveState(loggedOut);
+        this.inFlightRefresh = null;
+        this.inFlightContentKey = null;
+        const snapshot = this.emitSnapshot(loggedOut);
+        return { snapshot, revokeTarget };
+      });
+
+      if (prevRevoke) {
+        await prevRevoke;
+      }
+      if (cleanup.revokeTarget) {
+        await this.revokeOnServerBestEffort(
+          cleanup.revokeTarget.deviceId,
+          cleanup.revokeTarget.clockOffsetSeconds,
+          cleanup.revokeTarget.reusableJwt,
+        );
       }
 
-      const loggedOut: PersistedCloudSessionState = {
-        schemaVersion: 1,
-        status: "LoggedOut",
-        sessionEpoch: latest.sessionEpoch + 1,
-        accountId: null,
-        deviceId: null,
-        keyFingerprint: null,
-        email: null,
-        entitlement: {
-          ...EMPTY_CLOUD_ENTITLEMENT,
-          quota: { ...EMPTY_CLOUD_QUOTA },
-        },
-        canDeleteAccount: false,
-        lastCheckedAt: null,
-        revokedReason: null,
-        revokedAt: null,
-        resendCooldownUntil: null,
-        resendCooldownEmail: null,
-        clockOffsetSeconds: latest.clockOffsetSeconds,
-      };
-      await this.sessionStore.saveState(loggedOut);
-      this.inFlightRefresh = null;
-      this.inFlightContentKey = null;
-      const snapshot = this.emitSnapshot(loggedOut);
-      return { snapshot, revokeTarget };
-    });
-
-    if (cleanup.revokeTarget) {
-      const prevRevoke = this.pendingSignOutRevoke;
-      const target = cleanup.revokeTarget;
-      const revokeTask = (async () => {
-        if (prevRevoke) await prevRevoke;
-        await this.revokeOnServerBestEffort(
-          target.deviceId,
-          target.clockOffsetSeconds,
-          target.reusableJwt,
-        );
-      })().finally(() => {
-        if (this.pendingSignOutRevoke === revokeTask) {
-          this.pendingSignOutRevoke = null;
-        }
-      });
-      this.pendingSignOutRevoke = revokeTask;
-      await revokeTask;
+      return cleanup.snapshot;
+    } finally {
+      if (this.pendingSignOutRevoke === revokeBarrier) {
+        this.pendingSignOutRevoke = null;
+      }
+      resolveRevokeBarrier();
     }
-
-    return cleanup.snapshot;
   }
 
   /** Transitions `Revoked` -> `LoggedOut` after the user acknowledges the revocation notice. */
@@ -1100,7 +1258,8 @@ export class CloudSession {
     if (!pinned) {
       return this.getSnapshot();
     }
-    return this.transitionToRevoked(pinned, reason);
+    const { snapshot } = await this.transitionToRevoked(pinned, reason);
+    return snapshot;
   }
 
   /**
@@ -1163,15 +1322,20 @@ export class CloudSession {
   private async transitionToRevoked(
     pinned: PinnedSession,
     code: string,
-  ): Promise<CloudSessionSnapshot> {
-    this.signInGeneration += 1;
+  ): Promise<{ transitioned: boolean; snapshot: CloudSessionSnapshot }> {
     return this.runSerialized(async () => {
       const latest = await this.sessionStore.loadState();
       if (!matchesPinned(latest, pinned)) {
-        return toSessionSnapshot(latest);
+        return { transitioned: false, snapshot: toSessionSnapshot(latest) };
       }
+      this.signInGeneration += 1;
       await this.sessionStore.clearToken();
-      await this.contentKeyStore.delete(pinned.accountId);
+      const pendingDeletes = new Set(latest.pendingContentKeyDeletes);
+      pendingDeletes.add(pinned.accountId.trim());
+      const remainingDeletes = await this.flushPendingKeyDeletes(
+        pendingDeletes,
+        null,
+      );
 
       const revokedState: PersistedCloudSessionState = {
         schemaVersion: 1,
@@ -1192,25 +1356,31 @@ export class CloudSession {
         resendCooldownUntil: null,
         resendCooldownEmail: null,
         clockOffsetSeconds: latest.clockOffsetSeconds,
+        pendingContentKeyDeletes: remainingDeletes,
       };
       await this.sessionStore.saveState(revokedState);
       this.inFlightRefresh = null;
       this.inFlightContentKey = null;
-      return this.emitSnapshot(revokedState);
+      return { transitioned: true, snapshot: this.emitSnapshot(revokedState) };
     });
   }
 
   private async clearToLoggedOut(
     pinned: PinnedSession,
   ): Promise<CloudSessionSnapshot> {
-    this.signInGeneration += 1;
     return this.runSerialized(async () => {
       const latest = await this.sessionStore.loadState();
       if (!matchesPinned(latest, pinned)) {
         return toSessionSnapshot(latest);
       }
+      this.signInGeneration += 1;
       await this.sessionStore.clearToken();
-      await this.contentKeyStore.delete(pinned.accountId);
+      const pendingDeletes = new Set(latest.pendingContentKeyDeletes);
+      pendingDeletes.add(pinned.accountId.trim());
+      const remainingDeletes = await this.flushPendingKeyDeletes(
+        pendingDeletes,
+        null,
+      );
 
       const loggedOut: PersistedCloudSessionState = {
         schemaVersion: 1,
@@ -1231,6 +1401,7 @@ export class CloudSession {
         resendCooldownUntil: null,
         resendCooldownEmail: null,
         clockOffsetSeconds: latest.clockOffsetSeconds,
+        pendingContentKeyDeletes: remainingDeletes,
       };
       await this.sessionStore.saveState(loggedOut);
       this.inFlightRefresh = null;

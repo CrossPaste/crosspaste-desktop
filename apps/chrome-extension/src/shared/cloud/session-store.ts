@@ -44,6 +44,8 @@ export interface PersistedCloudSessionState {
   readonly resendCooldownUntil: number | null;
   readonly resendCooldownEmail: string | null;
   readonly clockOffsetSeconds: number;
+  /** Account IDs whose content-key deletion failed and must be retried on wakeup/transitions. */
+  readonly pendingContentKeyDeletes: readonly string[];
 }
 
 export interface PersistedAccessTokenRecord {
@@ -83,6 +85,7 @@ export function createInitialSessionState(
     resendCooldownUntil: null,
     resendCooldownEmail: null,
     clockOffsetSeconds: 0,
+    pendingContentKeyDeletes: [],
   };
 }
 
@@ -247,7 +250,24 @@ function parsePersistedState(raw: unknown): PersistedCloudSessionState {
       Number.isSafeInteger(obj.clockOffsetSeconds)
         ? obj.clockOffsetSeconds
         : 0,
+    pendingContentKeyDeletes: parsePendingContentKeyDeletes(
+      obj.pendingContentKeyDeletes,
+    ),
   };
+}
+
+function parsePendingContentKeyDeletes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
 }
 
 function parsePersistedToken(raw: unknown): PersistedAccessTokenRecord | null {
