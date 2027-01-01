@@ -982,11 +982,15 @@ fn build_sidebar_button(
     let img = icon_image(icon, icon_px);
     if show_badge {
         let ov = gtk4::Overlay::new();
+        ov.set_halign(gtk4::Align::Center);
+        ov.set_valign(gtk4::Align::Center);
         ov.set_child(Some(&img));
         let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         dot.add_css_class("cp-badge-dot");
+        dot.add_css_class("cp-sidebar-badge-dot");
         dot.set_halign(gtk4::Align::End);
         dot.set_valign(gtk4::Align::Start);
+        dot.set_can_target(false);
         ov.add_overlay(&dot);
         row.append(&ov);
     } else {

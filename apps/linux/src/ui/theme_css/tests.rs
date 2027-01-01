@@ -103,6 +103,11 @@ fn main_window_undecorated_and_settings_css_rules_present() {
         assert!(css.contains(".cp-main-surface"));
         assert!(css.contains(".cp-main-outline"));
         assert!(css.contains(".cp-main-sidebar-drag"));
+        assert!(css.contains(".cp-badge-dot"));
+        assert!(css.contains(".cp-sidebar-badge-dot {\n    transform: translate(2px, -2px);\n}"));
+        assert!(css.contains(
+            ".cp-sidebar-badge-dot:dir(rtl) {\n    transform: translate(-2px, -2px);\n}"
+        ));
         assert!(css.contains("button.cp-main-close-btn"));
         assert!(css.contains("min-width: 48px;"));
         assert!(css.contains("min-height: 64px;"));
