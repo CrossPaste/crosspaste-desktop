@@ -4,6 +4,7 @@ mod clipboard;
 mod devices;
 mod direct;
 mod manage;
+mod native_messaging;
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -28,6 +29,9 @@ use clipboard::{cmd_copy, cmd_delete, cmd_edit, cmd_history, cmd_paste, cmd_pick
 use devices::{PairTarget, cmd_devices, cmd_pair, cmd_token};
 use direct::{run_direct_send_file, run_headless};
 use manage::{cmd_config, cmd_status, cmd_tags, cmd_version};
+use native_messaging::{
+    NativeMessagingHostArgs, is_chrome_native_messaging_invocation, run_native_messaging_host,
+};
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
@@ -148,6 +152,9 @@ pub enum CliSubcommand {
     /// Send an existing local file or image paste directly to a connected peer
     #[command(name = "send-file", hide = true)]
     SendFile(SendFileArgs),
+    /// Run the Chrome Native Messaging Host stdio bridge (invoked by Chromium-family browsers)
+    #[command(name = "native-messaging-host", hide = true)]
+    NativeMessagingHost(NativeMessagingHostArgs),
 }
 
 #[derive(Args, Debug)]
@@ -390,7 +397,19 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let parsed = match RootCli::try_parse_from(args) {
+    let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if is_chrome_native_messaging_invocation(&raw_args) {
+        let browser_args = raw_args[1..]
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        return ExitCode::from(run_native_messaging_host(NativeMessagingHostArgs {
+            state_file: None,
+            browser_args,
+        }));
+    }
+
+    let parsed = match RootCli::try_parse_from(&raw_args) {
         Ok(cli) => cli,
         Err(err) => {
             let code = if err.use_stderr() {
@@ -543,6 +562,9 @@ where
             run_with_runtime(|rt| rt.block_on(cmd_token(ctx, args)))
         }
         Some(CliSubcommand::SendFile(args)) => run_direct_send_file(args),
+        Some(CliSubcommand::NativeMessagingHost(args)) => {
+            ExitCode::from(run_native_messaging_host(args))
+        }
     }
 }
 

@@ -38,6 +38,9 @@ use crate::bootstrap::Bootstrap;
 use crate::clean::DelayedDeleteCoordinator;
 use crate::cli::CliServer;
 use crate::config::ConfigManager;
+use crate::native_messaging::{
+    ExtensionConflictEvent, NativeMessagingHostService, dev_native_host_pointer_dir,
+};
 use crate::net::client_api::ClientApiResult;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::mdns::MdnsDiscovery;
@@ -140,6 +143,8 @@ pub struct AppModule {
     cloud_session: Arc<CloudSession>,
     account_device_registry: Arc<AccountDeviceRegistry>,
     cloud_sync_coordinator: Arc<CloudSyncCoordinator>,
+    native_messaging_host: Arc<NativeMessagingHostService>,
+    register_native_messaging_host: bool,
     cloud_startup_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -384,6 +389,12 @@ impl AppModule {
             cloud_sync_coordinator.clone(),
             image_writer,
         );
+        let native_messaging_host = NativeMessagingHostService::new(
+            bootstrap.user_dir.clone(),
+            dev_native_host_pointer_dir(&bootstrap.user_dir),
+            cloud_session.clone(),
+            storage.config_manager.clone(),
+        );
 
         Ok(Self {
             app_info,
@@ -394,6 +405,8 @@ impl AppModule {
             cloud_session,
             account_device_registry,
             cloud_sync_coordinator,
+            native_messaging_host,
+            register_native_messaging_host: false,
             cloud_startup_task: None,
         })
     }
@@ -412,6 +425,24 @@ impl AppModule {
 
     pub fn cloud_sync_coordinator(&self) -> &Arc<CloudSyncCoordinator> {
         &self.cloud_sync_coordinator
+    }
+
+    pub fn native_messaging_host(&self) -> &Arc<NativeMessagingHostService> {
+        &self.native_messaging_host
+    }
+
+    pub fn set_register_native_messaging_host(&mut self, register: bool) {
+        self.register_native_messaging_host = register;
+    }
+
+    pub fn current_extension_conflict(&self) -> Option<ExtensionConflictEvent> {
+        self.native_messaging_host.current_extension_conflict()
+    }
+
+    pub fn subscribe_extension_conflict(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<ExtensionConflictEvent>> {
+        self.native_messaging_host.subscribe_extension_conflict()
     }
 
     pub fn cloud_blob_download_manager(&self) -> Option<&Arc<CloudBlobDownloadManager>> {
@@ -722,6 +753,8 @@ impl AppModule {
         self.control.spawn_plugin_init();
         self.control.start_mcp_if_enabled(&self.storage).await;
         self.control.start_pid_file()?;
+        self.native_messaging_host
+            .start(self.register_native_messaging_host);
         self.cloud_sync_coordinator.start();
         if mode == LaunchMode::Gui || self.cloud_session.current_account_id().is_some() {
             let cloud_session = self.cloud_session.clone();
@@ -743,6 +776,7 @@ impl AppModule {
             let _ = handle.await;
         }
         self.cloud_sync_coordinator.stop().await;
+        self.native_messaging_host.stop().await;
         self.control.abort_plugin_init().await;
         self.paste.stop_background_tasks().await;
         self.sync.stop_qr_tokens();

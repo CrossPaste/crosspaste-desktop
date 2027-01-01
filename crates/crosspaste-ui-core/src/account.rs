@@ -268,25 +268,23 @@ pub fn account_avatar_initial(email: Option<&str>) -> Option<String> {
 pub fn account_platform_display_name(platform: &str) -> String {
     match platform.trim().to_ascii_lowercase().as_str() {
         "ios" => "iOS".to_owned(),
+        "ipad" | "ipados" => "iPadOS".to_owned(),
         "android" => "Android".to_owned(),
+        "harmonyos" | "harmony" => "HarmonyOS".to_owned(),
         "macos" => "macOS".to_owned(),
         "windows" => "Windows".to_owned(),
         "linux" => "Linux".to_owned(),
-        "extension" => "Extension".to_owned(),
+        "extension" | "chrome_extension" | "chrome-extension" | "chromeextension" => {
+            "Extension".to_owned()
+        }
         _ => platform.to_owned(),
     }
 }
 
 pub fn account_platform_icon_kind(platform: &str) -> DevicePlatformKind {
-    match platform.trim().to_ascii_lowercase().as_str() {
-        "macos" => DevicePlatformKind::Macos,
-        "windows" => DevicePlatformKind::Windows,
-        "linux" => DevicePlatformKind::Linux,
-        "ios" => DevicePlatformKind::Iphone,
-        "android" => DevicePlatformKind::Android,
-        "extension" => DevicePlatformKind::ChromeExtension,
-        _ => DevicePlatformKind::Unknown,
-    }
+    DevicePlatformKind::from_platform(&crosspaste_core::platform::Platform::from_wire_name(
+        platform,
+    ))
 }
 
 pub fn account_plan_i18n_key(plan: AccountCloudPlan) -> &'static str {

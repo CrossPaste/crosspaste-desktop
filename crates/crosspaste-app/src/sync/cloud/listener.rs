@@ -3382,4 +3382,142 @@ mod tests {
             "accepted clipboard write at seq=12 must supersede older in-flight seq=10"
         );
     }
+
+    #[tokio::test]
+    async fn cloud_listener_ingests_items_from_cloud_extension_and_honors_allow_receive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let path_provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let app_info = create_app_info("app-self-desktop".into());
+        let paste_dao = Arc::new(SqlPasteDao::new(
+            app_info.clone(),
+            db.clone(),
+            path_provider,
+        ));
+        let peers = Arc::new(SqlSyncRuntimeInfoDao::new(db.clone()));
+        let store = Arc::new(SqlCloudSyncStore::new(db));
+        let now = 1_760_000_000_000i64;
+
+        // Register a pure-cloud Chrome extension (`platform: "extension"`) with NO LAN row in
+        // SyncRuntimeInfoDao.
+        store
+            .account_devices()
+            .upsert(&crosspaste_storage::cloud::CloudAccountDeviceRecord {
+                account_id: "acc-1".into(),
+                app_instance_id: "ext-cloud-1".into(),
+                device_id: "dev-ext-cloud-1".into(),
+                device_name: "Chrome on macOS".into(),
+                platform: "extension".into(),
+                last_seen_at: now,
+                is_current: false,
+                is_owner: false,
+                allow_receive: true,
+                updated_at: now,
+            })
+            .unwrap();
+        assert!(peers.get_all_sync_runtime_infos().unwrap().is_empty());
+
+        let session = CloudSession::new(
+            app_info.clone(),
+            Arc::new(StubAccountClient),
+            CloudDeviceKey::new(Arc::new(SecureKeyPair::generate())),
+            Arc::new(MemSessionStore(Mutex::new(None))),
+            Arc::new(InMemoryCloudContentKeyStore::default()),
+        );
+        assert!(matches!(
+            session
+                .verify_email_code("u@example.com", "ch", "123456")
+                .await,
+            CloudResult::Ok(())
+        ));
+        let key = CloudContentKey::new("k1", CloudContentKey::ALGORITHM_AES_256_GCM, [5u8; 32], 10);
+        assert!(session.content_key_store().save("acc-1", &key));
+
+        let pages = vec![
+            CloudItemPage {
+                items: vec![encrypt_text_item(
+                    &key,
+                    1,
+                    "ext-cloud-1",
+                    "uuid-ext-1",
+                    "uuid-ext-1",
+                    "copied from chrome extension",
+                    CloudTargetScope::All,
+                )],
+                next_after: 1,
+                has_more: false,
+            },
+            CloudItemPage {
+                items: vec![encrypt_text_item(
+                    &key,
+                    2,
+                    "ext-cloud-1",
+                    "uuid-ext-2",
+                    "uuid-ext-2",
+                    "blocked after allowReceive disabled",
+                    CloudTargetScope::All,
+                )],
+                next_after: 2,
+                has_more: false,
+            },
+        ];
+        let api = ScriptedListApi::new(pages);
+        let key_mgr = Arc::new(CloudContentKeyManager::new(
+            api.clone(),
+            session.content_key_store().clone(),
+            Some(store.clone()),
+        ));
+        let link = CloudLink::new(session.clone(), api.clone(), CloudLinkConfig::default());
+        let guard =
+            CloudRemoteIngestGuard::new(session.clone(), paste_dao.clone(), store.clone(), None);
+        let clipboard = Arc::new(RecordingClipboard(Mutex::new(Vec::new())));
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.sync.enable_auto_pull_write_clipboard = true;
+        let remote_ingest = Arc::new(
+            RemotePasteIngest::new(paste_dao.clone(), peers, &cfg)
+                .with_pasteboard(clipboard.clone())
+                .with_guard(guard),
+        );
+        let listener = CloudListener::with_clock(
+            app_info,
+            Platform::named(Platform::MACOS),
+            session,
+            api,
+            link,
+            key_mgr,
+            store.clone(),
+            paste_dao.clone(),
+            remote_ingest,
+            None,
+            None,
+            CloudListenerConfig::default(),
+            Arc::new(move || now),
+        );
+
+        // Pass 1: allowReceive = true -> accepted into desktop history and written to clipboard.
+        assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
+        let ingested = paste_dao
+            .get_loaded_paste_data_by_uuid("uuid-ext-1")
+            .unwrap()
+            .expect("cloud item from platform=extension must be ingested");
+        assert_eq!(ingested.app_instance_id, "ext-cloud-1");
+        assert!(ingested.remote);
+        assert_eq!(clipboard.0.lock().unwrap().len(), 1);
+
+        // Disable allowReceive on the pure-cloud extension device.
+        store
+            .account_devices()
+            .update_allow_receive("acc-1", "ext-cloud-1", false, now + 1000)
+            .unwrap();
+
+        // Pass 2: allowReceive = false -> discarded cleanly without storing or writing clipboard.
+        assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
+        assert!(
+            paste_dao
+                .get_loaded_paste_data_by_uuid("uuid-ext-2")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(clipboard.0.lock().unwrap().len(), 1);
+    }
 }

@@ -227,6 +227,7 @@ run_xvfb_gui_cli_e2e() {
             XDG_CACHE_HOME="${e2e_home}/.cache" \
             XDG_RUNTIME_DIR="${runtime_dir}" \
             CROSSPASTE_USER_DATA_DIR="${e2e_data}" \
+            CROSSPASTE_DISABLE_NATIVE_MESSAGING_HOST_REGISTRATION=1 \
             XDG_SESSION_TYPE=x11 \
             DISPLAY="${display}" \
             G_SLICE=always-malloc \
@@ -245,6 +246,7 @@ run_xvfb_gui_cli_e2e() {
             XDG_CACHE_HOME="${e2e_home}/.cache" \
             XDG_RUNTIME_DIR="${runtime_dir}" \
             CROSSPASTE_USER_DATA_DIR="${e2e_data}" \
+            CROSSPASTE_DISABLE_NATIVE_MESSAGING_HOST_REGISTRATION=1 \
             XDG_SESSION_TYPE=x11 \
             DISPLAY="${display}" \
             G_SLICE=always-malloc \

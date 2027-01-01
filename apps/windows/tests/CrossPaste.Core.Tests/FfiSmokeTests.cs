@@ -49,8 +49,10 @@ public sealed class FfiSmokeTests
         Directory.CreateDirectory(tempHome);
         var originalUserProfile = Environment.GetEnvironmentVariable("USERPROFILE");
         var originalDisableAutoStartSync = Environment.GetEnvironmentVariable("CROSSPASTE_DISABLE_AUTO_START_SYNC");
+        var originalDisableNativeMessaging = Environment.GetEnvironmentVariable("CROSSPASTE_DISABLE_NATIVE_MESSAGING_HOST_REGISTRATION");
         Environment.SetEnvironmentVariable("USERPROFILE", tempHome);
         Environment.SetEnvironmentVariable("CROSSPASTE_DISABLE_AUTO_START_SYNC", "1");
+        Environment.SetEnvironmentVariable("CROSSPASTE_DISABLE_NATIVE_MESSAGING_HOST_REGISTRATION", "1");
 
         try
         {
@@ -249,6 +251,7 @@ public sealed class FfiSmokeTests
         }
         finally
         {
+            Environment.SetEnvironmentVariable("CROSSPASTE_DISABLE_NATIVE_MESSAGING_HOST_REGISTRATION", originalDisableNativeMessaging);
             Environment.SetEnvironmentVariable("CROSSPASTE_DISABLE_AUTO_START_SYNC", originalDisableAutoStartSync);
             Environment.SetEnvironmentVariable("USERPROFILE", originalUserProfile);
             try

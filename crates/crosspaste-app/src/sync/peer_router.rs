@@ -735,7 +735,7 @@ fn canonical_cloud_platform_token(platform: &Platform) -> String {
         "linux" => "linux".to_owned(),
         "android" => "android".to_owned(),
         "harmonyos" => "harmonyos".to_owned(),
-        "chromeextension" => "chrome_extension".to_owned(),
+        "chromeextension" => "extension".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -1052,6 +1052,92 @@ mod tests {
         assert_eq!(
             hard_limit_skip,
             CloudRouteDecision::Skip(CloudSkipReason::ExceedsHardLimit)
+        );
+    }
+
+    #[test]
+    fn cloud_extension_device_receives_text_and_media_without_lan_extension_file_block() {
+        let devices = vec![
+            cloud_peer("self-mac", "macos", true),
+            cloud_peer("ext-chrome-1", "extension", false),
+        ];
+        let empty = HashSet::new();
+
+        // Pure-cloud extension peer is off-LAN and eligible for text, image, and file cloud sync.
+        for paste_type in [PasteType::TEXT, PasteType::IMAGE, PasteType::FILE] {
+            let decision = PeerRouter::plan_cloud_upload(
+                "self-mac",
+                false,
+                paste_type,
+                &TargetSelection::AllEligible,
+                &empty,
+                &PasteSyncConfig::default(),
+                &devices,
+                &policy(false),
+                Some(2048),
+                false,
+                &empty,
+            );
+            let plan = decision
+                .upload_plan()
+                .unwrap_or_else(|| panic!("expected upload for {paste_type:?}"));
+            assert_eq!(plan.reason, CloudUploadReason::OffLanPeersPresent);
+            assert_eq!(
+                plan.uncovered_account_peer_ids,
+                IndexSet::from(["ext-chrome-1".to_owned()])
+            );
+            assert_eq!(plan.target_scope, CloudTargetScope::All);
+        }
+
+        // Apple Universal Clipboard exclusion keeps `platform: "extension"` eligible.
+        let non_apple = PeerRouter::plan_cloud_upload(
+            "self-mac",
+            false,
+            PasteType::TEXT,
+            &TargetSelection::exclude_apple_platforms(),
+            &empty,
+            &PasteSyncConfig::default(),
+            &devices,
+            &policy(false),
+            Some(128),
+            false,
+            &empty,
+        );
+        let plan = non_apple
+            .upload_plan()
+            .expect("extension peer must remain eligible for non-Apple cloud upload");
+        assert!(
+            plan.target_scope
+                .matches_platform_name("ext-chrome-1", "extension")
+        );
+
+        // Excluding ChromeExtension emits canonical `"extension"` wire token and filters the peer.
+        let exclude_ext_selection =
+            TargetSelection::ExcludePlatforms(HashSet::from([Platform::named(
+                Platform::CHROME_EXTENSION,
+            )]));
+        let skipped = PeerRouter::plan_cloud_upload(
+            "self-mac",
+            false,
+            PasteType::TEXT,
+            &exclude_ext_selection,
+            &empty,
+            &PasteSyncConfig::default(),
+            &devices,
+            &policy(false),
+            Some(128),
+            false,
+            &empty,
+        );
+        assert_eq!(
+            skipped,
+            CloudRouteDecision::Skip(CloudSkipReason::NoEligibleAccountPeers)
+        );
+        assert_eq!(
+            exclude_platforms_scope(&HashSet::from([Platform::named(
+                Platform::CHROME_EXTENSION,
+            )])),
+            CloudTargetScope::exclude_platforms(["extension"])
         );
     }
 }

@@ -35,9 +35,10 @@ impl Platform {
         }
     }
 
-    /// Normalizes both LAN wire names (`Platform::MACOS`, `Platform::IPHONE`, `Platform::IPAD`)
-    /// and cloud registration tokens (`"macos"`, `"ios"`, `"ipados"`, `"chrome_extension"`, ...)
-    /// into a canonical lowercase token for cross-channel platform matching.
+    /// Normalizes both LAN wire names (`Platform::MACOS`, `Platform::IPHONE`, `Platform::IPAD`,
+    /// `Platform::CHROME_EXTENSION`) and cloud registration tokens (`"macos"`, `"ios"`, `"ipados"`,
+    /// `"extension"`, `"chrome_extension"`, ...) into a canonical lowercase token for cross-channel
+    /// platform matching.
     pub fn normalize_token(raw: &str) -> String {
         match raw.trim().to_ascii_lowercase().as_str() {
             "macos" | "mac" | "darwin" => "macos".to_owned(),
@@ -47,16 +48,15 @@ impl Platform {
             "ipad" | "ipados" => "ipad".to_owned(),
             "android" => "android".to_owned(),
             "harmonyos" | "harmony" => "harmonyos".to_owned(),
-            "chromeextension" | "chrome_extension" | "chrome-extension" | "chrome" => {
-                "chromeextension".to_owned()
-            }
+            "extension" | "chromeextension" | "chrome_extension" | "chrome-extension"
+            | "chrome" => "chromeextension".to_owned(),
             other => other.to_owned(),
         }
     }
 
     /// Maps a cloud or LAN wire platform label (such as `"ios"`, `"macos"`, `"windows"`,
-    /// `"linux"`, `"android"`, `"ipad"`, `"harmonyos"`, `"chrome"`) into a [`Platform`] with
-    /// canonical wire `name`.
+    /// `"linux"`, `"android"`, `"ipad"`, `"harmonyos"`, `"extension"`, `"chrome"`) into a
+    /// [`Platform`] with canonical wire `name`.
     pub fn from_wire_name(raw: &str) -> Self {
         let canonical = match Self::normalize_token(raw).as_str() {
             "macos" => Self::MACOS,
@@ -158,5 +158,27 @@ mod tests {
             version: "27.2".into(),
         };
         assert!(!ipad_with_same_arch.is_iphone_duo());
+    }
+
+    #[test]
+    fn cloud_extension_wire_name_normalizes_to_chrome_extension() {
+        for raw in [
+            "extension",
+            "Extension",
+            "ChromeExtension",
+            "chrome_extension",
+            "chrome-extension",
+            "chrome",
+        ] {
+            let plat = Platform::from_wire_name(raw);
+            assert_eq!(plat.name, Platform::CHROME_EXTENSION, "raw={raw}");
+            assert!(plat.is_extension(), "raw={raw}");
+            assert!(!plat.is_apple(), "raw={raw}");
+            assert_eq!(
+                Platform::normalize_token(raw),
+                "chromeextension",
+                "raw={raw}"
+            );
+        }
     }
 }

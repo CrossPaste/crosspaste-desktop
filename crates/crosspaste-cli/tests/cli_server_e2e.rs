@@ -108,6 +108,7 @@ fn start_isolated_host_with_id(
         single,
         ServiceHostOptions {
             apply_launch_at_login: false,
+            register_native_messaging_host: false,
             pasteboard,
             allow_storage_migration: false,
         },
@@ -1685,4 +1686,115 @@ fn devices_add_and_pair_address_cli_validation_and_old_daemon_handling() {
     assert!(!parsed.already_paired);
 
     v4_task.abort();
+}
+
+#[test]
+fn cli_binary_native_messaging_host_streams_state_consumes_extension_status_and_exits_on_shutdown()
+{
+    use std::time::Instant;
+
+    use crosspaste_app::native_messaging::{
+        EXTENSION_STATUS_DIR_NAME, EXTENSION_STATUS_TYPE, ExtensionStatusFrame,
+        HOST_STATUS_RUNNING, NativeHostStatusMessage, STATE_FILE_NAME,
+        extension_status_report_path, read_extension_status_report, read_native_message,
+        write_native_message,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock_pb = Arc::new(MockPasteboard::new());
+    let mut host = start_isolated_host(dir.path(), LaunchMode::Gui, Some(mock_pb));
+
+    let state_path = dir.path().join(STATE_FILE_NAME);
+    assert!(
+        state_path.is_file(),
+        "ServiceHost startup must write native-host-state.json"
+    );
+
+    // Spawn the real `crosspaste` binary using Chrome's direct origin argv invocation
+    // (`chrome-extension://<id>/`) without any wrapper script.
+    let bin = env!("CARGO_BIN_EXE_crosspaste");
+    let mut child = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .arg("chrome-extension://aajpcfbdbnaidaaljamjpmmjcfebhmlh/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn crosspaste native-messaging bridge");
+
+    let mut child_stdin = child.stdin.take().unwrap();
+    let mut child_stdout = child.stdout.take().unwrap();
+
+    // 1. Bridge immediately emits a valid 4-byte LE JSON running status frame.
+    let raw_frame = read_native_message(&mut child_stdout)
+        .expect("read initial frame")
+        .expect("expected initial status frame");
+    let msg: NativeHostStatusMessage = serde_json::from_slice(&raw_frame).unwrap();
+    assert_eq!(msg.status, HOST_STATUS_RUNNING);
+    assert!(!msg.cloud_signed_in);
+    assert!(!msg.cloud_sync_enabled);
+    assert_eq!(msg.account_fingerprint, None);
+
+    // 2. Send inbound extension_status frame over stdin -> bridge persists report file.
+    let inbound = ExtensionStatusFrame {
+        kind: EXTENSION_STATUS_TYPE.to_owned(),
+        cloud_sync_enabled: true,
+        cloud_signed_in: Some(true),
+        account_fingerprint: Some("0123456789abcdef".to_owned()),
+        extension_id: None,
+    };
+    write_native_message(&mut child_stdin, &inbound).unwrap();
+
+    let report_path =
+        extension_status_report_path(&dir.path().join(EXTENSION_STATUS_DIR_NAME), child.id());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while read_extension_status_report(&report_path).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let report = read_extension_status_report(&report_path)
+        .expect("bridge must persist per-PID extension status report");
+    assert_eq!(report.bridge_pid, child.id());
+    assert_eq!(
+        report.extension_id.as_deref(),
+        Some("aajpcfbdbnaidaaljamjpmmjcfebhmlh")
+    );
+    assert!(report.cloud_sync_enabled);
+
+    // 3. Shut down desktop ServiceHost -> state file is removed and bridge exits promptly,
+    //    closing stdout so Chrome observes immediate disconnect.
+    host.shutdown();
+    assert!(!state_path.exists());
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "native messaging bridge did not exit promptly after desktop shutdown"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "bridge exited with {status}");
+    assert!(
+        !report_path.exists(),
+        "bridge must clean up its own report file"
+    );
+    drop(child_stdin);
+
+    // 4. Starting the bridge while desktop is NOT running exits immediately with 0 bytes stdout.
+    let stopped = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args([
+            "native-messaging-host",
+            "--state-file",
+            state_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(stopped.status.success());
+    assert!(stopped.stdout.is_empty());
 }
