@@ -60,6 +60,10 @@ $ForbiddenWindowsAppSdkDlls = @(
     "Microsoft.Windows.AI.Imaging.dll",
     "Microsoft.Windows.AI.Text.dll",
     "Microsoft.Windows.AI.AICapabilities.dll",
+    "Microsoft.Windows.AI.ContentSafety.dll",
+    "Microsoft.Windows.Workloads.dll",
+    "Microsoft.Graphics.Imaging.dll",
+    "NPUDetect.dll",
     "Microsoft.Windows.Widgets.dll",
     "DWriteCore.dll"
 )
@@ -653,7 +657,28 @@ if ($TestInstallerLifecycle) {
         $installerSig = Get-AuthenticodeSignature -LiteralPath $ResolvedInstallerPath
         $expectSignedInstall = $installerSig.Status -eq [System.Management.Automation.SignatureStatus]::Valid
 
-        Write-Host "==> Running silent Inno Setup install test -> $tempInstallDir"
+        # Pre-seed representative legacy 3.0.1 monolithic Windows App SDK files to verify that
+        # in-place Inno Setup upgrades remove obsolete AI/ML/Widgets/DWrite/deployment payloads.
+        $legacyUpgradeRelPaths = @(
+            "onnxruntime.dll",
+            "DirectML.dll",
+            "DWriteCore.dll",
+            "Microsoft.Windows.Widgets.dll",
+            "Microsoft.Windows.AI.MachineLearning.dll",
+            "WindowsAppSdk.AppxDeploymentExtensions.Desktop.dll",
+            "workloads.json",
+            "NpuDetect\NPUDetect.dll"
+        )
+        foreach ($legacyRel in $legacyUpgradeRelPaths) {
+            $legacyFull = Join-Path $tempInstallDir $legacyRel
+            $legacyParent = Split-Path -Parent $legacyFull
+            if (-not [string]::IsNullOrWhiteSpace($legacyParent)) {
+                New-Item -ItemType Directory -Force -Path $legacyParent | Out-Null
+            }
+            [System.IO.File]::WriteAllText($legacyFull, "legacy-wasdk-placeholder")
+        }
+
+        Write-Host "==> Running silent Inno Setup install test (with legacy upgrade cleanup) -> $tempInstallDir"
         $installProc = Start-Process -FilePath $ResolvedInstallerPath -ArgumentList @(
             "/VERYSILENT",
             "/SUPPRESSMSGBOXES",
@@ -667,6 +692,11 @@ if ($TestInstallerLifecycle) {
         $uninstaller = Join-Path $tempInstallDir "unins000.exe"
         Assert-Condition (Test-Path -LiteralPath $uninstaller -PathType Leaf) "expected unins000.exe after silent install"
         Assert-NoForbiddenDirectoryFiles -RootDir $tempInstallDir -Label "Installed"
+        foreach ($legacyRel in $legacyUpgradeRelPaths) {
+            $legacyFull = Join-Path $tempInstallDir $legacyRel
+            Assert-Condition (-not (Test-Path -LiteralPath $legacyFull)) "in-place upgrade failed to remove legacy file '$legacyRel'"
+        }
+        Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $tempInstallDir "NpuDetect"))) "in-place upgrade failed to remove empty legacy 'NpuDetect' directory"
 
         if ($expectSignedInstall) {
             foreach ($relBin in @("unins000.exe", "CrossPaste.exe", "crosspaste_ffi.dll", "bin\crosspaste-cli.exe")) {

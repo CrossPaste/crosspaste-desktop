@@ -445,8 +445,24 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             '"Microsoft.Windows.AI.MachineLearning.dll"',
             '"Microsoft.Windows.Widgets.dll"',
             '"DWriteCore.dll"',
+            '"NPUDetect.dll"',
         ):
             self.assertIn(forbidden_dll, verify_ps1)
+        self.assertIn("in-place upgrade failed to remove legacy file", verify_ps1)
+
+        iss_text = (WINDOWS_DIR / "packaging" / "CrossPaste.iss").read_text(encoding="utf-8")
+        self.assertIn("[InstallDelete]", iss_text)
+        for legacy_cleanup in (
+            'Type: files; Name: "{app}\\onnxruntime.dll"',
+            'Type: files; Name: "{app}\\DirectML.dll"',
+            'Type: files; Name: "{app}\\DWriteCore.dll"',
+            'Type: files; Name: "{app}\\Microsoft.Windows.Widgets.dll"',
+            'Type: files; Name: "{app}\\Microsoft.Windows.AI.MachineLearning.dll"',
+            'Type: files; Name: "{app}\\NpuDetect\\NPUDetect.dll"',
+            'Type: dirifempty; Name: "{app}\\NpuDetect"',
+            'Type: files; Name: "{app}\\WindowsAppSdk.AppxDeploymentExtensions.Desktop.dll"',
+        ):
+            self.assertIn(legacy_cleanup, iss_text)
 
         package_msix_ps1 = (SCRIPTS_DIR / "package-msix.ps1").read_text(encoding="utf-8")
         self.assertIn("GetUnresolvedProviderPathFromPSPath($OutputPath)", package_msix_ps1)
