@@ -74,8 +74,17 @@ export interface PersistedSignInRollbackRecord {
 }
 
 export interface CloudSessionStore {
+  /**
+   * Loads persisted session state. Returns `createInitialSessionState()` when
+   * absent or corrupt, and rejects on underlying storage read failures so
+   * callers never mistake transient I/O errors for confirmed `LoggedOut` state.
+   */
   loadState(): Promise<PersistedCloudSessionState>;
   saveState(state: PersistedCloudSessionState): Promise<void>;
+  /**
+   * Loads persisted access token. Returns `null` when absent or corrupt, and
+   * rejects on underlying storage read failures.
+   */
   loadToken(): Promise<PersistedAccessTokenRecord | null>;
   saveToken(token: PersistedAccessTokenRecord): Promise<void>;
   clearToken(): Promise<void>;
@@ -84,6 +93,11 @@ export interface CloudSessionStore {
     state: PersistedCloudSessionState,
     token: PersistedAccessTokenRecord | null,
   ): Promise<void>;
+  /**
+   * Loads persisted 2-phase sign-in rollback record. Returns `null` only when
+   * the storage read succeeds and no valid record exists; rejects on storage
+   * read failures so recovery never destroys a valid rollback record.
+   */
   loadRollback(): Promise<PersistedSignInRollbackRecord | null>;
   /** Phase 1: atomically writes staged unconfirmed state, candidate token, and rollback record. */
   stageSignInCommit(
@@ -368,14 +382,10 @@ function parsePersistedRollback(
 
 export class ChromeStorageCloudSessionStore implements CloudSessionStore {
   async loadState(): Promise<PersistedCloudSessionState> {
-    try {
-      const stored = await chrome.storage.local.get(
-        STORAGE_KEY_CLOUD_SESSION_STATE,
-      );
-      return parsePersistedState(stored[STORAGE_KEY_CLOUD_SESSION_STATE]);
-    } catch {
-      return createInitialSessionState();
-    }
+    const stored = await chrome.storage.local.get(
+      STORAGE_KEY_CLOUD_SESSION_STATE,
+    );
+    return parsePersistedState(stored[STORAGE_KEY_CLOUD_SESSION_STATE]);
   }
 
   async saveState(state: PersistedCloudSessionState): Promise<void> {
@@ -385,14 +395,10 @@ export class ChromeStorageCloudSessionStore implements CloudSessionStore {
   }
 
   async loadToken(): Promise<PersistedAccessTokenRecord | null> {
-    try {
-      const stored = await chrome.storage.local.get(
-        STORAGE_KEY_CLOUD_SESSION_TOKEN,
-      );
-      return parsePersistedToken(stored[STORAGE_KEY_CLOUD_SESSION_TOKEN]);
-    } catch {
-      return null;
-    }
+    const stored = await chrome.storage.local.get(
+      STORAGE_KEY_CLOUD_SESSION_TOKEN,
+    );
+    return parsePersistedToken(stored[STORAGE_KEY_CLOUD_SESSION_TOKEN]);
   }
 
   async saveToken(token: PersistedAccessTokenRecord): Promise<void> {
@@ -426,14 +432,10 @@ export class ChromeStorageCloudSessionStore implements CloudSessionStore {
   }
 
   async loadRollback(): Promise<PersistedSignInRollbackRecord | null> {
-    try {
-      const stored = await chrome.storage.local.get(
-        STORAGE_KEY_CLOUD_SESSION_ROLLBACK,
-      );
-      return parsePersistedRollback(stored[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]);
-    } catch {
-      return null;
-    }
+    const stored = await chrome.storage.local.get(
+      STORAGE_KEY_CLOUD_SESSION_ROLLBACK,
+    );
+    return parsePersistedRollback(stored[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]);
   }
 
   async stageSignInCommit(

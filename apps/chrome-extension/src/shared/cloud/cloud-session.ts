@@ -156,6 +156,16 @@ function stringArraysEqual(
   return true;
 }
 
+function storageFailureResult<T>(
+  err: unknown,
+  fallbackMessage: string,
+): CloudResult<T> {
+  return cloudFailed({
+    code: CloudFailureCode.SESSION_PERSIST_FAILED,
+    message: err instanceof Error ? err.message : fallbackMessage,
+  });
+}
+
 export class CloudSession {
   private readonly client: CloudAuthClient;
   private readonly identityProvider: CloudDeviceIdentityProvider;
@@ -241,55 +251,71 @@ export class CloudSession {
   }
 
   private async isStillPinned(pinned: PinnedSession): Promise<boolean> {
-    const latest = await this.sessionStore.loadState();
+    const latest = await this.loadConfirmedState();
     return matchesPinned(latest, pinned);
   }
 
   /**
-   * Recovers any unconfirmed 2-phase sign-in commit persisted in storage BEFORE
-   * running any `pendingContentKeyDeletes` or serving any session state — works
-   * across full MV3 Service Worker restarts.
+   * Loads persisted state inside `runSerialized` and recovers any unconfirmed
+   * 2-phase sign-in commit BEFORE returning.
+   *
+   * Invariants:
+   * - Never returns a state with `unconfirmedCommit === true`.
+   * - Propagates storage read failures (`loadState` / `loadRollback`) without
+   *   mutating or clearing persisted state or rollback records so recovery
+   *   succeeds cleanly once storage recovers.
+   * - Only falls back to `LoggedOut` when storage read succeeds and confirms
+   *   there is no matching rollback record.
    */
-  private async recoverUnconfirmedCommitIfNeeded(): Promise<void> {
-    const state = await this.sessionStore.loadState();
-    if (!state.unconfirmedCommit) {
-      return;
+  private async loadConfirmedStateSerialized(): Promise<PersistedCloudSessionState> {
+    const latest = await this.sessionStore.loadState();
+    if (!latest.unconfirmedCommit) {
+      return latest;
     }
-    await this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
-      if (!latest.unconfirmedCommit) {
-        return;
-      }
-      const rb = await this.sessionStore.loadRollback();
-      if (rb && rb.expectedEpoch === latest.sessionEpoch) {
-        const restoredState: PersistedCloudSessionState = {
-          ...rb.prevState,
-          unconfirmedCommit: false,
-        };
-        await this.sessionStore.restoreFromRollback(restoredState, rb.prevToken);
-        this.emitSnapshot(restoredState);
-        return;
-      }
-      // Unconfirmed state without matching rollback record: never activate it and
-      // never run its pendingContentKeyDeletes; reset safely to LoggedOut.
-      const fallback = createInitialSessionState(latest.sessionEpoch + 1);
-      await this.sessionStore.restoreFromRollback(fallback, null);
-      this.emitSnapshot(fallback);
-    });
+    const rb = await this.sessionStore.loadRollback();
+    if (rb && rb.expectedEpoch === latest.sessionEpoch) {
+      const restoredState: PersistedCloudSessionState = {
+        ...rb.prevState,
+        unconfirmedCommit: false,
+      };
+      await this.sessionStore.restoreFromRollback(restoredState, rb.prevToken);
+      this.emitSnapshot(restoredState);
+      return restoredState;
+    }
+    // Storage read succeeded and confirmed no matching rollback record exists:
+    // never activate the unconfirmed candidate and never run its pending deletes.
+    const fallback = createInitialSessionState(latest.sessionEpoch + 1);
+    await this.sessionStore.restoreFromRollback(fallback, null);
+    this.emitSnapshot(fallback);
+    return fallback;
   }
 
   /**
-   * Loads persisted state, recovers any unconfirmed 2-phase sign-in commit FIRST,
-   * flushes pending content-key deletions from earlier storage failures, and clears
-   * active sessions cleanly to `LoggedOut` if the local ECDSA signing key rotated.
+   * Loads a guaranteed-confirmed state (`unconfirmedCommit === false`) in a
+   * single path: fast-paths already-confirmed state without contending on
+   * `stateQueue`, and serializes behind any active commit / runs crash recovery
+   * whenever an unconfirmed commit is observed.
+   */
+  private async loadConfirmedState(): Promise<PersistedCloudSessionState> {
+    const state = await this.sessionStore.loadState();
+    if (!state.unconfirmedCommit) {
+      return state;
+    }
+    return this.runSerialized(() => this.loadConfirmedStateSerialized());
+  }
+
+  /**
+   * Loads a guaranteed-confirmed persisted state, flushes pending content-key
+   * deletions from earlier storage failures (re-checking `unconfirmedCommit`
+   * under serialization), and clears active sessions cleanly to `LoggedOut` if
+   * the local ECDSA signing key rotated.
    */
   private async loadCheckedState(): Promise<PersistedCloudSessionState> {
-    await this.recoverUnconfirmedCommitIfNeeded();
-    let state = await this.sessionStore.loadState();
+    let state = await this.loadConfirmedState();
 
     if (state.pendingContentKeyDeletes.length > 0) {
       state = await this.runSerialized(async () => {
-        const latest = await this.sessionStore.loadState();
+        const latest = await this.loadConfirmedStateSerialized();
         if (latest.pendingContentKeyDeletes.length === 0) {
           return latest;
         }
@@ -307,8 +333,13 @@ export class CloudSession {
           ...latest,
           pendingContentKeyDeletes: remaining,
         };
-        await this.sessionStore.saveState(updated);
-        return updated;
+        try {
+          await this.sessionStore.saveState(updated);
+          return updated;
+        } catch {
+          // Non-fatal: already-deleted keys remain idempotent on future wakeup.
+          return latest;
+        }
       });
     }
 
@@ -321,7 +352,7 @@ export class CloudSession {
     }
     // Local signing key is missing or rotated -> clear stale session & content key.
     return this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
+      const latest = await this.loadConfirmedStateSerialized();
       if (!isActiveStatus(latest.status) || !latest.keyFingerprint) {
         return latest;
       }
@@ -411,8 +442,12 @@ export class CloudSession {
     }
 
     const nowMs = this.clockMs();
-    await this.recoverUnconfirmedCommitIfNeeded();
-    const state = await this.sessionStore.loadState();
+    let state: PersistedCloudSessionState;
+    try {
+      state = await this.loadConfirmedState();
+    } catch (err) {
+      return storageFailureResult(err, "failed to read cloud session state");
+    }
     if (
       state.resendCooldownEmail === normalized &&
       state.resendCooldownUntil !== null &&
@@ -438,7 +473,7 @@ export class CloudSession {
           : EMAIL_CODE_RESEND_COOLDOWN_SECONDS;
       const cooldownUntil = this.clockMs() + cooldownSeconds * 1000;
       await this.runSerialized(async () => {
-        const latest = await this.sessionStore.loadState();
+        const latest = await this.loadConfirmedStateSerialized();
         const updated: PersistedCloudSessionState = {
           ...latest,
           resendCooldownEmail: normalized,
@@ -446,6 +481,8 @@ export class CloudSession {
         };
         await this.sessionStore.saveState(updated);
         this.emitSnapshot(updated);
+      }).catch(() => {
+        // Best-effort local cooldown cache; server already accepted the request.
       });
       return result;
     }
@@ -458,7 +495,7 @@ export class CloudSession {
           : EMAIL_CODE_RESEND_COOLDOWN_SECONDS;
       const cooldownUntil = this.clockMs() + retryAfterSeconds * 1000;
       await this.runSerialized(async () => {
-        const latest = await this.sessionStore.loadState();
+        const latest = await this.loadConfirmedStateSerialized();
         const updated: PersistedCloudSessionState = {
           ...latest,
           resendCooldownEmail: normalized,
@@ -466,6 +503,8 @@ export class CloudSession {
         };
         await this.sessionStore.saveState(updated);
         this.emitSnapshot(updated);
+      }).catch(() => {
+        // Best-effort local cooldown cache; still return the 429 result.
       });
       return cloudFailed({
         ...result.failure,
@@ -548,43 +587,44 @@ export class CloudSession {
         if (this.signInGeneration !== attempt) {
           return { outcome: "stale" };
         }
-        const rawPrev = await this.sessionStore.loadState();
-        const rawPrevToken = await this.sessionStore.loadToken();
-        const existingRb = rawPrev.unconfirmedCommit
-          ? await this.sessionStore.loadRollback()
-          : null;
+        let prev: PersistedCloudSessionState;
+        let rawPrevToken: PersistedAccessTokenRecord | null;
+        try {
+          prev = await this.loadConfirmedStateSerialized();
+          rawPrevToken = await this.sessionStore.loadToken();
+        } catch (err) {
+          return {
+            outcome: "persist_failed",
+            message:
+              err instanceof Error
+                ? err.message
+                : "failed to read persisted cloud session",
+          };
+        }
         // Re-check after all async reads in case cancellation occurred while reading storage.
         if (this.signInGeneration !== attempt) {
           return { outcome: "stale" };
         }
 
-        const hasMatchingRb =
-          existingRb !== null &&
-          existingRb.expectedEpoch === rawPrev.sessionEpoch;
-        const rollbackState: PersistedCloudSessionState = hasMatchingRb
-          ? { ...existingRb.prevState, unconfirmedCommit: false }
-          : { ...rawPrev, unconfirmedCommit: false };
-        const rollbackToken: PersistedAccessTokenRecord | null = hasMatchingRb
-          ? existingRb.prevToken
-          : rawPrevToken && tokenMatchesState(rawPrevToken, rawPrev)
+        const rollbackState: PersistedCloudSessionState = {
+          ...prev,
+          unconfirmedCommit: false,
+        };
+        const rollbackToken: PersistedAccessTokenRecord | null =
+          rawPrevToken && tokenMatchesState(rawPrevToken, prev)
             ? rawPrevToken
             : null;
 
-        const nextEpoch = rawPrev.sessionEpoch + 1;
+        const nextEpoch = prev.sessionEpoch + 1;
 
-        // WAL durability: record replaced account(s) in pendingContentKeyDeletes
+        // WAL durability: record replaced account in pendingContentKeyDeletes
         // before confirmation so an abrupt SW termination after confirmation can
         // never lose track of an old account's content key. While unconfirmedCommit
         // is true, recovery rolls back to rollbackState BEFORE processing deletes.
-        const pendingDeletes = new Set([
-          ...rawPrev.pendingContentKeyDeletes,
-          ...rollbackState.pendingContentKeyDeletes,
-        ]);
+        const pendingDeletes = new Set(prev.pendingContentKeyDeletes);
         pendingDeletes.delete(auth.accountId.trim());
-        for (const oldId of [rawPrev.accountId, rollbackState.accountId]) {
-          if (oldId && oldId !== auth.accountId) {
-            pendingDeletes.add(oldId.trim());
-          }
+        if (prev.accountId && prev.accountId !== auth.accountId) {
+          pendingDeletes.add(prev.accountId.trim());
         }
 
         const entitlement: CloudEntitlement = {
@@ -757,11 +797,14 @@ export class CloudSession {
     if (!acctRes.ok && acctRes.kind === "signed_out") {
       return acctRes;
     }
-    if (!(await this.isStillPinned(pinned))) {
-      return cloudSignedOut("session_changed");
+    try {
+      if (!(await this.isStillPinned(pinned))) {
+        return cloudSignedOut("session_changed");
+      }
+      return cloudOk(await this.getSnapshot());
+    } catch (err) {
+      return storageFailureResult(err, "failed to read cloud session state");
     }
-
-    return cloudOk(await this.getSnapshot());
   }
 
   // ─── Token Renewal (Single-Flight + Clock-Skew + Revocation) ────────────
@@ -787,34 +830,51 @@ export class CloudSession {
     staleAccessToken: string | null,
   ): Promise<CloudResult<AccessToken>> {
     while (true) {
-      const state = await this.loadCheckedState();
-      if (!isActiveStatus(state.status) || !state.accountId || !state.deviceId) {
-        return cloudSignedOut(expected ? "session_changed" : "no_session");
-      }
-      if (expected && !matchesPinned(state, expected)) {
-        return cloudSignedOut("session_changed");
+      let state: PersistedCloudSessionState;
+      let persistedToken: PersistedAccessTokenRecord | null;
+      try {
+        state = await this.loadCheckedState();
+        if (!isActiveStatus(state.status) || !state.accountId || !state.deviceId) {
+          return cloudSignedOut(expected ? "session_changed" : "no_session");
+        }
+        if (expected && !matchesPinned(state, expected)) {
+          return cloudSignedOut("session_changed");
+        }
+        persistedToken = await this.sessionStore.loadToken();
+      } catch (err) {
+        return storageFailureResult(err, "failed to read cloud session state");
       }
 
       const nowSecs = Math.floor(this.clockMs() / 1000);
-      const persistedToken = await this.sessionStore.loadToken();
-      const hasFreshToken =
+      const freshToken =
         persistedToken !== null &&
         tokenMatchesState(persistedToken, state) &&
-        isTokenFreshAt(persistedToken, nowSecs);
+        isTokenFreshAt(persistedToken, nowSecs)
+          ? persistedToken
+          : null;
       // Reuse a fresh persisted token unless explicitly forced AND either no
       // stale-token comparator was supplied or storage still holds that stale token.
       if (
-        hasFreshToken &&
+        freshToken !== null &&
         (!forceRefresh ||
           (staleAccessToken !== null &&
-            persistedToken.accessToken !== staleAccessToken))
+            freshToken.accessToken !== staleAccessToken))
       ) {
-        if (expected && !(await this.isStillPinned(expected))) {
-          return cloudSignedOut("session_changed");
+        if (expected) {
+          try {
+            if (!(await this.isStillPinned(expected))) {
+              return cloudSignedOut("session_changed");
+            }
+          } catch (err) {
+            return storageFailureResult(
+              err,
+              "failed to verify cloud session state",
+            );
+          }
         }
         return cloudOk({
-          accessToken: persistedToken.accessToken,
-          expiresIn: Math.max(0, persistedToken.expiresAtSecs - nowSecs),
+          accessToken: freshToken.accessToken,
+          expiresIn: Math.max(0, freshToken.expiresAtSecs - nowSecs),
           plan: state.entitlement.plan,
           quota: state.entitlement.quota,
         });
@@ -884,11 +944,15 @@ export class CloudSession {
   ): Promise<CloudResult<AccessToken>> {
     const deviceKey = await this.identityProvider.loadExistingDeviceKey();
     if (!deviceKey) {
-      await this.loadCheckedState();
+      await this.loadCheckedState().catch(() => {});
       return cloudSignedOut("key_missing");
     }
-    if (!(await this.isStillPinned(pinned))) {
-      return cloudSignedOut("session_changed");
+    try {
+      if (!(await this.isStillPinned(pinned))) {
+        return cloudSignedOut("session_changed");
+      }
+    } catch (err) {
+      return storageFailureResult(err, "failed to verify cloud session state");
     }
 
     entry.networkStarted = true;
@@ -903,8 +967,15 @@ export class CloudSession {
       const serverTime = result.serverTime;
       clockOffset = serverTime - Math.floor(this.clockMs() / 1000);
       await this.persistClockOffset(clockOffset);
-      if (!(await this.isStillPinned(pinned))) {
-        return cloudSignedOut("session_changed");
+      try {
+        if (!(await this.isStillPinned(pinned))) {
+          return cloudSignedOut("session_changed");
+        }
+      } catch (err) {
+        return storageFailureResult(
+          err,
+          "failed to verify cloud session state",
+        );
       }
       result = await this.postDeviceToken(
         deviceKey,
@@ -917,44 +988,52 @@ export class CloudSession {
       const token = result.value;
       const nowMs = this.clockMs();
       const nowSecs = Math.floor(nowMs / 1000);
-      const committed = await this.runSerialized(async () => {
-        const latest = await this.sessionStore.loadState();
-        if (!matchesPinned(latest, pinned)) {
-          return false;
-        }
-        const preservedEndsAt =
-          token.plan === latest.entitlement.plan &&
-          token.plan !== "none" &&
-          token.plan !== "cloud_lifetime"
-            ? latest.entitlement.entitlementEndsAt
-            : null;
-        const nextEntitlement: CloudEntitlement = {
-          plan: token.plan,
-          entitlementEndsAt: preservedEndsAt,
-          entitlementResolved: true,
-          quota: token.quota,
-          usedBytes: latest.entitlement.usedBytes,
-        };
-        const nextState: PersistedCloudSessionState = {
-          ...latest,
-          status: deriveSignedInStatus(token.plan),
-          entitlement: nextEntitlement,
-          lastCheckedAt: nowMs,
-          clockOffsetSeconds: clockOffset,
-        };
-        const tokenRecord: PersistedAccessTokenRecord = {
-          schemaVersion: 1,
-          sessionEpoch: pinned.epoch,
-          accountId: pinned.accountId,
-          deviceId: pinned.deviceId,
-          accessToken: token.accessToken,
-          issuedAtSecs: nowSecs,
-          expiresAtSecs: nowSecs + Math.max(0, token.expiresIn),
-        };
-        await this.sessionStore.saveStateAndToken(nextState, tokenRecord);
-        this.emitSnapshot(nextState);
-        return true;
-      });
+      let committed: boolean;
+      try {
+        committed = await this.runSerialized(async () => {
+          const latest = await this.loadConfirmedStateSerialized();
+          if (!matchesPinned(latest, pinned)) {
+            return false;
+          }
+          const preservedEndsAt =
+            token.plan === latest.entitlement.plan &&
+            token.plan !== "none" &&
+            token.plan !== "cloud_lifetime"
+              ? latest.entitlement.entitlementEndsAt
+              : null;
+          const nextEntitlement: CloudEntitlement = {
+            plan: token.plan,
+            entitlementEndsAt: preservedEndsAt,
+            entitlementResolved: true,
+            quota: token.quota,
+            usedBytes: latest.entitlement.usedBytes,
+          };
+          const nextState: PersistedCloudSessionState = {
+            ...latest,
+            status: deriveSignedInStatus(token.plan),
+            entitlement: nextEntitlement,
+            lastCheckedAt: nowMs,
+            clockOffsetSeconds: clockOffset,
+          };
+          const tokenRecord: PersistedAccessTokenRecord = {
+            schemaVersion: 1,
+            sessionEpoch: pinned.epoch,
+            accountId: pinned.accountId,
+            deviceId: pinned.deviceId,
+            accessToken: token.accessToken,
+            issuedAtSecs: nowSecs,
+            expiresAtSecs: nowSecs + Math.max(0, token.expiresIn),
+          };
+          await this.sessionStore.saveStateAndToken(nextState, tokenRecord);
+          this.emitSnapshot(nextState);
+          return true;
+        });
+      } catch (err) {
+        return storageFailureResult(
+          err,
+          "failed to persist refreshed access token",
+        );
+      }
       if (!committed) {
         return cloudSignedOut("session_changed");
       }
@@ -965,11 +1044,18 @@ export class CloudSession {
       console.warn(
         `[CloudSession] Terminal device-token rejection (${result.code}); revoking local session`,
       );
-      const { transitioned } = await this.transitionToRevoked(
-        pinned,
-        result.code,
-      );
-      return transitioned ? result : cloudSignedOut("session_changed");
+      try {
+        const { transitioned } = await this.transitionToRevoked(
+          pinned,
+          result.code,
+        );
+        return transitioned ? result : cloudSignedOut("session_changed");
+      } catch (err) {
+        return storageFailureResult(
+          err,
+          "failed to persist revoked session state",
+        );
+      }
     }
 
     if (result.kind === "clock_skew") {
@@ -1001,12 +1087,14 @@ export class CloudSession {
 
   private async persistClockOffset(offsetSeconds: number): Promise<void> {
     await this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
+      const latest = await this.loadConfirmedStateSerialized();
       if (latest.clockOffsetSeconds === offsetSeconds) return;
       await this.sessionStore.saveState({
         ...latest,
         clockOffsetSeconds: offsetSeconds,
       });
+    }).catch(() => {
+      // Best-effort clock-offset cache; retry still uses the in-memory offset.
     });
   }
 
@@ -1020,7 +1108,12 @@ export class CloudSession {
   async withAccessToken<T>(
     op: (accessToken: string) => Promise<CloudResult<T>>,
   ): Promise<CloudResult<T>> {
-    const pinned = await this.currentPinnedSession();
+    let pinned: PinnedSession | null;
+    try {
+      pinned = await this.currentPinnedSession();
+    } catch (err) {
+      return storageFailureResult(err, "failed to read cloud session state");
+    }
     if (!pinned) {
       return cloudSignedOut("no_session");
     }
@@ -1035,8 +1128,12 @@ export class CloudSession {
     if (!firstToken.ok) {
       return firstToken;
     }
-    if (!(await this.isStillPinned(pinned))) {
-      return cloudSignedOut("session_changed");
+    try {
+      if (!(await this.isStillPinned(pinned))) {
+        return cloudSignedOut("session_changed");
+      }
+    } catch (err) {
+      return storageFailureResult(err, "failed to verify cloud session state");
     }
 
     const firstResult = await op(firstToken.value.accessToken);
@@ -1045,8 +1142,15 @@ export class CloudSession {
       firstResult.kind !== "failed" ||
       !isUnauthorizedFailure(firstResult.failure)
     ) {
-      if (!(await this.isStillPinned(pinned))) {
-        return cloudSignedOut("session_changed");
+      try {
+        if (!(await this.isStillPinned(pinned))) {
+          return cloudSignedOut("session_changed");
+        }
+      } catch (err) {
+        return storageFailureResult(
+          err,
+          "failed to verify cloud session state",
+        );
       }
       return firstResult;
     }
@@ -1059,13 +1163,21 @@ export class CloudSession {
     if (!refreshed.ok) {
       return refreshed;
     }
-    if (!(await this.isStillPinned(pinned))) {
-      return cloudSignedOut("session_changed");
+    try {
+      if (!(await this.isStillPinned(pinned))) {
+        return cloudSignedOut("session_changed");
+      }
+    } catch (err) {
+      return storageFailureResult(err, "failed to verify cloud session state");
     }
 
     const retryResult = await op(refreshed.value.accessToken);
-    if (!(await this.isStillPinned(pinned))) {
-      return cloudSignedOut("session_changed");
+    try {
+      if (!(await this.isStillPinned(pinned))) {
+        return cloudSignedOut("session_changed");
+      }
+    } catch (err) {
+      return storageFailureResult(err, "failed to verify cloud session state");
     }
     return retryResult;
   }
@@ -1080,7 +1192,12 @@ export class CloudSession {
   async getContentKey(
     expectedKeyId?: string,
   ): Promise<CloudResult<CloudContentKey>> {
-    const pinned = await this.currentPinnedSession();
+    let pinned: PinnedSession | null;
+    try {
+      pinned = await this.currentPinnedSession();
+    } catch (err) {
+      return storageFailureResult(err, "failed to read cloud session state");
+    }
     if (!pinned) {
       return cloudSignedOut("no_session");
     }
@@ -1090,8 +1207,15 @@ export class CloudSession {
       cached &&
       (normalizedExpected === null || cached.keyId === normalizedExpected)
     ) {
-      if (!(await this.isStillPinned(pinned))) {
-        return cloudSignedOut("session_changed");
+      try {
+        if (!(await this.isStillPinned(pinned))) {
+          return cloudSignedOut("session_changed");
+        }
+      } catch (err) {
+        return storageFailureResult(
+          err,
+          "failed to verify cloud session state",
+        );
       }
       return cloudOk(cached);
     }
@@ -1153,23 +1277,28 @@ export class CloudSession {
 
     // Re-check pinned session epoch under serialization so a racing sign-out /
     // revocation never has its deleted key written back to storage.
-    const stillActive = await this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
-      if (!matchesPinned(latest, pinned)) {
-        return false;
-      }
-      const trimmedId = pinned.accountId.trim();
-      if (latest.pendingContentKeyDeletes.includes(trimmedId)) {
-        await this.sessionStore.saveState({
-          ...latest,
-          pendingContentKeyDeletes: latest.pendingContentKeyDeletes.filter(
-            (id) => id !== trimmedId,
-          ),
-        });
-      }
-      await this.contentKeyStore.save(pinned.accountId, parsed);
-      return true;
-    });
+    let stillActive: boolean;
+    try {
+      stillActive = await this.runSerialized(async () => {
+        const latest = await this.loadConfirmedStateSerialized();
+        if (!matchesPinned(latest, pinned)) {
+          return false;
+        }
+        const trimmedId = pinned.accountId.trim();
+        if (latest.pendingContentKeyDeletes.includes(trimmedId)) {
+          await this.sessionStore.saveState({
+            ...latest,
+            pendingContentKeyDeletes: latest.pendingContentKeyDeletes.filter(
+              (id) => id !== trimmedId,
+            ),
+          });
+        }
+        await this.contentKeyStore.save(pinned.accountId, parsed);
+        return true;
+      });
+    } catch (err) {
+      return storageFailureResult(err, "failed to persist content key state");
+    }
 
     if (!stillActive) {
       return cloudSignedOut("session_changed");
@@ -1193,7 +1322,12 @@ export class CloudSession {
 
   /** Re-reads `GET /v1/account` and persists updated email, entitlement, and quota usage. */
   async refreshAccount(): Promise<CloudResult<CloudAccount>> {
-    const pinned = await this.currentPinnedSession();
+    let pinned: PinnedSession | null;
+    try {
+      pinned = await this.currentPinnedSession();
+    } catch (err) {
+      return storageFailureResult(err, "failed to read cloud session state");
+    }
     if (!pinned) {
       return cloudSignedOut("no_session");
     }
@@ -1211,39 +1345,48 @@ export class CloudSession {
     }
 
     const account = result.value;
-    const applied = await this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
-      if (!matchesPinned(latest, pinned)) return false;
+    let applied: boolean;
+    try {
+      applied = await this.runSerialized(async () => {
+        const latest = await this.loadConfirmedStateSerialized();
+        if (!matchesPinned(latest, pinned)) return false;
 
-      const updatedEmail = extractDisplayEmail(account) ?? latest.email;
-      const planChanged =
-        latest.entitlement.plan !== account.plan ||
-        latest.entitlement.quota.storageBytes !== account.quota.storageBytes ||
-        latest.entitlement.quota.maxItemBytes !== account.quota.maxItemBytes ||
-        latest.entitlement.quota.retentionDays !== account.quota.retentionDays;
+        const updatedEmail = extractDisplayEmail(account) ?? latest.email;
+        const planChanged =
+          latest.entitlement.plan !== account.plan ||
+          latest.entitlement.quota.storageBytes !== account.quota.storageBytes ||
+          latest.entitlement.quota.maxItemBytes !== account.quota.maxItemBytes ||
+          latest.entitlement.quota.retentionDays !== account.quota.retentionDays;
 
-      const nextState: PersistedCloudSessionState = {
-        ...latest,
-        status: deriveSignedInStatus(account.plan),
-        email: updatedEmail,
-        entitlement: {
-          plan: account.plan,
-          entitlementEndsAt: account.entitlementEndsAt,
-          entitlementResolved: true,
-          quota: account.quota,
-          usedBytes: account.usedBytes,
-        },
-        canDeleteAccount: account.canDeleteAccount,
-      };
-      await this.sessionStore.saveState(nextState);
-
-      // Invalidate cached JWT if plan/quota changed so the next call obtains updated JWT claims.
-      if (planChanged) {
-        await this.sessionStore.clearToken();
-      }
-      this.emitSnapshot(nextState);
-      return true;
-    });
+        const nextState: PersistedCloudSessionState = {
+          ...latest,
+          status: deriveSignedInStatus(account.plan),
+          email: updatedEmail,
+          entitlement: {
+            plan: account.plan,
+            entitlementEndsAt: account.entitlementEndsAt,
+            entitlementResolved: true,
+            quota: account.quota,
+            usedBytes: account.usedBytes,
+          },
+          canDeleteAccount: account.canDeleteAccount,
+        };
+        // Invalidate cached JWT atomically if plan/quota changed so the next call
+        // obtains updated JWT claims.
+        if (planChanged) {
+          await this.sessionStore.saveStateAndToken(nextState, null);
+        } else {
+          await this.sessionStore.saveState(nextState);
+        }
+        this.emitSnapshot(nextState);
+        return true;
+      });
+    } catch (err) {
+      return storageFailureResult(
+        err,
+        "failed to persist refreshed account state",
+      );
+    }
     if (!applied) {
       return cloudSignedOut("session_changed");
     }
@@ -1261,7 +1404,12 @@ export class CloudSession {
    * Removing the current device immediately clears local credentials and transitions to `LoggedOut`.
    */
   async removeDevice(deviceId: string): Promise<CloudResult<void>> {
-    const pinned = await this.currentPinnedSession();
+    let pinned: PinnedSession | null;
+    try {
+      pinned = await this.currentPinnedSession();
+    } catch (err) {
+      return storageFailureResult(err, "failed to read cloud session state");
+    }
     if (!pinned) {
       return cloudSignedOut("no_session");
     }
@@ -1275,7 +1423,14 @@ export class CloudSession {
       return result;
     }
     if (deviceId === pinned.deviceId) {
-      await this.clearToLoggedOut(pinned);
+      try {
+        await this.clearToLoggedOut(pinned);
+      } catch (err) {
+        return storageFailureResult(
+          err,
+          "failed to clear local session after device removal",
+        );
+      }
     }
     return cloudOk(undefined);
   }
@@ -1399,9 +1554,8 @@ export class CloudSession {
 
   /** Transitions `Revoked` -> `LoggedOut` after the user acknowledges the revocation notice. */
   async dismissRevoked(): Promise<CloudSessionSnapshot> {
-    await this.recoverUnconfirmedCommitIfNeeded();
     return this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
+      const latest = await this.loadConfirmedStateSerialized();
       if (latest.status !== "Revoked") {
         return toSessionSnapshot(latest);
       }
@@ -1436,10 +1590,9 @@ export class CloudSession {
    * `Ready` -> `SignedInNoPlan` and invalidating cached JWT claims.
    */
   async markSubscriptionRequired(): Promise<CloudSessionSnapshot> {
-    await this.recoverUnconfirmedCommitIfNeeded();
     return this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
-      if (latest.unconfirmedCommit || !isActiveStatus(latest.status)) {
+      const latest = await this.loadConfirmedStateSerialized();
+      if (!isActiveStatus(latest.status)) {
         return toSessionSnapshot(latest);
       }
       const nextState: PersistedCloudSessionState = {
@@ -1452,8 +1605,7 @@ export class CloudSession {
           entitlementResolved: true,
         },
       };
-      await this.sessionStore.clearToken();
-      await this.sessionStore.saveState(nextState);
+      await this.sessionStore.saveStateAndToken(nextState, null);
       return this.emitSnapshot(nextState);
     });
   }
@@ -1466,27 +1618,32 @@ export class CloudSession {
     rawPlan: string | CloudPlan,
   ): Promise<CloudResult<AccessToken>> {
     const plan = normalizeCloudPlan(rawPlan);
-    await this.recoverUnconfirmedCommitIfNeeded();
-    await this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
-      if (latest.unconfirmedCommit || !isActiveStatus(latest.status)) return;
-      const nextState: PersistedCloudSessionState = {
-        ...latest,
-        status: deriveSignedInStatus(plan),
-        entitlement: {
-          ...latest.entitlement,
-          plan,
-          entitlementEndsAt:
-            plan === "none" || plan === "cloud_lifetime"
-              ? null
-              : latest.entitlement.entitlementEndsAt,
-          entitlementResolved: true,
-        },
-      };
-      await this.sessionStore.clearToken();
-      await this.sessionStore.saveState(nextState);
-      this.emitSnapshot(nextState);
-    });
+    try {
+      await this.runSerialized(async () => {
+        const latest = await this.loadConfirmedStateSerialized();
+        if (!isActiveStatus(latest.status)) return;
+        const nextState: PersistedCloudSessionState = {
+          ...latest,
+          status: deriveSignedInStatus(plan),
+          entitlement: {
+            ...latest.entitlement,
+            plan,
+            entitlementEndsAt:
+              plan === "none" || plan === "cloud_lifetime"
+                ? null
+                : latest.entitlement.entitlementEndsAt,
+            entitlementResolved: true,
+          },
+        };
+        await this.sessionStore.saveStateAndToken(nextState, null);
+        this.emitSnapshot(nextState);
+      });
+    } catch (err) {
+      return storageFailureResult(
+        err,
+        "failed to persist updated plan status",
+      );
+    }
     return this.forceRefreshAccessToken();
   }
 
@@ -1495,7 +1652,7 @@ export class CloudSession {
     code: string,
   ): Promise<{ transitioned: boolean; snapshot: CloudSessionSnapshot }> {
     return this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
+      const latest = await this.loadConfirmedStateSerialized();
       if (!matchesPinned(latest, pinned)) {
         return { transitioned: false, snapshot: toSessionSnapshot(latest) };
       }
@@ -1540,7 +1697,7 @@ export class CloudSession {
     pinned: PinnedSession,
   ): Promise<CloudSessionSnapshot> {
     return this.runSerialized(async () => {
-      const latest = await this.sessionStore.loadState();
+      const latest = await this.loadConfirmedStateSerialized();
       if (!matchesPinned(latest, pinned)) {
         return toSessionSnapshot(latest);
       }

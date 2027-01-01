@@ -1813,4 +1813,300 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
     expect(backing[contentKeyStorageKey("acc-new-wal")]).toBeDefined();
     expect((await baseStore.loadState()).pendingContentKeyDeletes).toEqual([]);
   });
+
+  it("never exposes unconfirmed commits during concurrent reads and preserves rollback on transient storage read failures", async () => {
+    const { backing } = installChromeStorageMock({
+      local_app_instance_id: "ext-inst-transient",
+    });
+    const nowMs = 1_766_716_800_000;
+    const deviceKey = await CloudDeviceKey.generate(false);
+    const keyStore = new InMemoryDeviceKeyStore(deviceKey);
+    const baseStore = new ChromeStorageCloudSessionStore();
+    const contentKeyStore = new ChromeStorageCloudContentKeyStore();
+
+    let pauseAfterStageWrite = false;
+    let failRollbackWrite = false;
+    let signalStageWritten!: () => void;
+    let stageWritten = new Promise<void>((resolve) => {
+      signalStageWritten = resolve;
+    });
+    let releaseStage!: () => void;
+    let stageRelease = new Promise<void>((resolve) => {
+      releaseStage = resolve;
+    });
+    const resetStageGates = () => {
+      stageWritten = new Promise<void>((resolve) => {
+        signalStageWritten = resolve;
+      });
+      stageRelease = new Promise<void>((resolve) => {
+        releaseStage = resolve;
+      });
+    };
+
+    const wrappedStore: CloudSessionStore = {
+      loadState: () => baseStore.loadState(),
+      saveState: (s) => baseStore.saveState(s),
+      loadToken: () => baseStore.loadToken(),
+      saveToken: (t) => baseStore.saveToken(t),
+      clearToken: () => baseStore.clearToken(),
+      saveStateAndToken: (s, t) => baseStore.saveStateAndToken(s, t),
+      loadRollback: () => baseStore.loadRollback(),
+      stageSignInCommit: async (s, t, rb) => {
+        await baseStore.stageSignInCommit(s, t, rb);
+        if (pauseAfterStageWrite && s.accountId === "acc-B") {
+          pauseAfterStageWrite = false;
+          signalStageWritten();
+          await stageRelease;
+        }
+      },
+      confirmSignInCommit: (s) => baseStore.confirmSignInCommit(s),
+      restoreFromRollback: async (s, t) => {
+        if (failRollbackWrite && s.accountId === "acc-A") {
+          failRollbackWrite = false;
+          throw new Error("simulated rollback write failure");
+        }
+        return baseStore.restoreFromRollback(s, t);
+      },
+    };
+
+    let verifyTarget = "acc-A";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url.endsWith("/v1/auth/code/verify")) {
+        const acc = verifyTarget;
+        return jsonResponse(200, {
+          accountId: acc,
+          deviceId: `dev-${acc}`,
+          isNewAccount: false,
+          token: {
+            accessToken: `jwt-${acc}`,
+            expiresIn: 3600,
+            plan: "cloud_monthly",
+            quota: TEST_QUOTA,
+          },
+        });
+      }
+      if (url.endsWith("/v1/account/content-key")) {
+        return jsonResponse(200, {
+          keyId: "ck_transient",
+          algorithm: "AES-256-GCM",
+          key: TEST_CONTENT_KEY_B64,
+          createdAt: 1_766_716_000,
+        });
+      }
+      if (url.endsWith("/v1/account")) {
+        return jsonResponse(200, {
+          accountId: verifyTarget,
+          identities: [{ provider: "email", subject: `${verifyTarget}@example.com` }],
+          plan: "cloud_monthly",
+          entitlementEndsAt: null,
+          entitlements: [],
+          quota: TEST_QUOTA,
+          usedBytes: 0,
+          createdAt: 1_766_716_000,
+          canDeleteAccount: true,
+        });
+      }
+      if (url.endsWith("/v1/devices")) {
+        expect(auth).toBe("Bearer jwt-acc-A");
+        return jsonResponse(200, {
+          devices: [],
+          maxDevices: 5,
+          canManageDevices: true,
+        });
+      }
+      if (url.endsWith("/v1/auth/device-token")) {
+        return jsonResponse(503, {
+          error: { code: "upstream_unavailable", message: "down" },
+        });
+      }
+      return jsonResponse(404, { error: { code: "not_found", message: "404" } });
+    });
+
+    const client = new HttpCloudAuthClient({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      nowMs: () => nowMs,
+    });
+    const session = new CloudSession({
+      client,
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore: wrappedStore,
+      contentKeyStore,
+      clockMs: () => nowMs,
+    });
+
+    expect((await session.verifyEmailCode("a@example.com", "chg-a", "111111")).ok).toBe(true);
+    const keyAStorageKey = contentKeyStorageKey("acc-A");
+    expect(backing[keyAStorageKey]).toBeDefined();
+
+    // 1. Concurrent getSnapshot() interleaving with staged (unconfirmed) switch to Account B:
+    //    must wait for serialization and return confirmed Account A, NEVER exposing Account B!
+    verifyTarget = "acc-B";
+    pauseAfterStageWrite = true;
+    const switchPromise = session.verifyEmailCode("b@example.com", "chg-b1", "222222");
+    await stageWritten;
+
+    // Disk currently holds unconfirmed Account B; kick off concurrent snapshot read now.
+    let concurrentSnapshotSettled = false;
+    const concurrentSnapshotPromise = session.getSnapshot().then((snap) => {
+      concurrentSnapshotSettled = true;
+      return snap;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    // Concurrent reader must NOT settle with unconfirmed Account B while commit is in flight.
+    expect(concurrentSnapshotSettled).toBe(false);
+
+    session.cancelPendingSignIn();
+    releaseStage();
+
+    const [switchRes, concurrentSnap] = await Promise.all([
+      switchPromise,
+      concurrentSnapshotPromise,
+    ]);
+    expect(switchRes.ok).toBe(false);
+    if (!switchRes.ok && switchRes.kind === "failed") {
+      expect(switchRes.failure.code).toBe(CloudFailureCode.STALE_SIGN_IN);
+    }
+    expect(concurrentSnap.status).toBe("Ready");
+    expect(concurrentSnap.accountId).toBe("acc-A");
+    expect(backing[keyAStorageKey]).toBeDefined();
+
+    // Leave persisted unconfirmed Account B + valid rollback record on disk (simulating crash).
+    resetStageGates();
+    pauseAfterStageWrite = true;
+    failRollbackWrite = true;
+    const crashedSwitch = session.verifyEmailCode("b@example.com", "chg-b2", "333333");
+    await stageWritten;
+    session.cancelPendingSignIn();
+    releaseStage();
+    const crashedRes = await crashedSwitch;
+    expect(crashedRes.ok).toBe(false);
+    if (!crashedRes.ok && crashedRes.kind === "failed") {
+      expect(crashedRes.failure.code).toBe(CloudFailureCode.SESSION_PERSIST_FAILED);
+    }
+    const stagedSnapshotOnDisk = structuredClone(backing);
+
+    const readFromBacking = (keys?: string | string[] | null) => {
+      if (keys == null) return structuredClone(backing);
+      const list = typeof keys === "string" ? [keys] : keys;
+      const out: Record<string, unknown> = {};
+      for (const k of list) {
+        if (k in backing) out[k] = structuredClone(backing[k]);
+      }
+      return out;
+    };
+
+    // 2. Fresh SW restart where FIRST chrome.storage.local.get(cloud_session_state) throws:
+    //    must reject cleanly without returning Account B or deleting Account A's content key,
+    //    and recover Account A + JWT + content key on the next wakeup!
+    let failStateGetOnce = true;
+    vi.spyOn(chrome.storage.local, "get").mockImplementation((async (
+      keys?: string | string[] | null,
+    ) => {
+      const list =
+        typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : [];
+      if (failStateGetOnce && list.includes(STORAGE_KEY_CLOUD_SESSION_STATE)) {
+        failStateGetOnce = false;
+        throw new Error("transient state read failure");
+      }
+      return readFromBacking(keys);
+    }) as never);
+
+    const restartedAfterStateErr = new CloudSession({
+      client,
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore: new ChromeStorageCloudSessionStore(),
+      contentKeyStore: new ChromeStorageCloudContentKeyStore(),
+      clockMs: () => nowMs,
+    });
+    await expect(restartedAfterStateErr.restoreOnWakeup()).rejects.toThrow(
+      "transient state read failure",
+    );
+    expect(backing[keyAStorageKey]).toBeDefined();
+    expect(backing[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]).toBeDefined();
+
+    const recoveredAfterStateErr = await restartedAfterStateErr.restoreOnWakeup();
+    expect(recoveredAfterStateErr.status).toBe("Ready");
+    expect(recoveredAfterStateErr.accountId).toBe("acc-A");
+    expect(backing[keyAStorageKey]).toBeDefined();
+    expect(backing[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]).toBeUndefined();
+    expect((await restartedAfterStateErr.refreshDevices()).ok).toBe(true);
+
+    // 3. Fresh SW restart where FIRST chrome.storage.local.get(cloud_session_rollback) throws:
+    //    must NOT mistake the read error for a missing rollback record or wipe to LoggedOut;
+    //    must preserve cloud_session_rollback & token and recover Account A on the next wakeup!
+    for (const k of Object.keys(backing)) delete backing[k];
+    Object.assign(backing, structuredClone(stagedSnapshotOnDisk));
+
+    let failRollbackGetOnce = true;
+    vi.spyOn(chrome.storage.local, "get").mockImplementation((async (
+      keys?: string | string[] | null,
+    ) => {
+      const list =
+        typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : [];
+      if (
+        failRollbackGetOnce &&
+        list.includes(STORAGE_KEY_CLOUD_SESSION_ROLLBACK)
+      ) {
+        failRollbackGetOnce = false;
+        throw new Error("transient rollback read failure");
+      }
+      return readFromBacking(keys);
+    }) as never);
+
+    const restartedAfterRbErr = new CloudSession({
+      client,
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore: new ChromeStorageCloudSessionStore(),
+      contentKeyStore: new ChromeStorageCloudContentKeyStore(),
+      clockMs: () => nowMs,
+    });
+    await expect(restartedAfterRbErr.restoreOnWakeup()).rejects.toThrow(
+      "transient rollback read failure",
+    );
+    // Rollback record, token, and Account A's content key MUST still exist intact!
+    expect(backing[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]).toBeDefined();
+    expect(backing[STORAGE_KEY_CLOUD_SESSION_TOKEN]).toBeDefined();
+    expect(backing[keyAStorageKey]).toBeDefined();
+
+    // CloudResult API calls also surface retryable SESSION_PERSIST_FAILED instead of LoggedOut.
+    failRollbackGetOnce = true;
+    const devicesDuringErr = await restartedAfterRbErr.refreshDevices();
+    expect(devicesDuringErr.ok).toBe(false);
+    if (!devicesDuringErr.ok && devicesDuringErr.kind === "failed") {
+      expect(devicesDuringErr.failure.code).toBe(
+        CloudFailureCode.SESSION_PERSIST_FAILED,
+      );
+    }
+    expect(backing[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]).toBeDefined();
+
+    // Storage recovers -> next wakeup cleanly restores Account A, its JWT, and its content key!
+    const recoveredAfterRbErr = await restartedAfterRbErr.restoreOnWakeup();
+    expect(recoveredAfterRbErr.status).toBe("Ready");
+    expect(recoveredAfterRbErr.accountId).toBe("acc-A");
+    expect(backing[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]).toBeUndefined();
+    expect(backing[keyAStorageKey]).toBeDefined();
+    expect((await restartedAfterRbErr.refreshDevices()).ok).toBe(true);
+
+    // 4. When storage read SUCCEEDS and confirms rollback record is genuinely absent,
+    //    safely fall back to LoggedOut without activating Account B or deleting Account A's key.
+    for (const k of Object.keys(backing)) delete backing[k];
+    Object.assign(backing, structuredClone(stagedSnapshotOnDisk));
+    delete backing[STORAGE_KEY_CLOUD_SESSION_ROLLBACK];
+
+    const restartedNoRb = new CloudSession({
+      client,
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore: new ChromeStorageCloudSessionStore(),
+      contentKeyStore: new ChromeStorageCloudContentKeyStore(),
+      clockMs: () => nowMs,
+    });
+    const fallbackSnap = await restartedNoRb.restoreOnWakeup();
+    expect(fallbackSnap.status).toBe("LoggedOut");
+    expect(fallbackSnap.accountId).toBeNull();
+    expect(backing[STORAGE_KEY_CLOUD_SESSION_TOKEN]).toBeUndefined();
+    expect(backing[keyAStorageKey]).toBeDefined();
+  });
 });
