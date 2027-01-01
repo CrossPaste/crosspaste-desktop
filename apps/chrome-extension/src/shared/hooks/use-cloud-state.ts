@@ -5,10 +5,12 @@ import {
   useEffect,
   useCallback,
   useMemo,
+  useRef,
   createElement,
   type ReactNode,
 } from "react";
 import {
+  CloudFailureCode,
   DEFAULT_CLOUD_SYNC_SETTINGS,
   EMAIL_CODE_RESEND_COOLDOWN_SECONDS,
   createInitialSessionState,
@@ -80,20 +82,145 @@ export async function readPendingEmailSignIn(): Promise<PendingEmailSignIn | nul
   }
 }
 
-export async function persistPendingEmailSignIn(
+let pendingEmailStorageQueue: Promise<void> = Promise.resolve();
+
+export function persistPendingEmailSignIn(
   pending: PendingEmailSignIn | null,
 ): Promise<void> {
-  try {
-    const area = chrome?.storage?.session;
-    if (!area) return;
-    if (pending) {
-      await area.set({ [STORAGE_KEY_PENDING_EMAIL_SIGN_IN]: pending });
-    } else {
-      await area.remove(STORAGE_KEY_PENDING_EMAIL_SIGN_IN);
+  const op = pendingEmailStorageQueue.then(async () => {
+    try {
+      const area = chrome?.storage?.session;
+      if (!area) return;
+      if (pending) {
+        await area.set({ [STORAGE_KEY_PENDING_EMAIL_SIGN_IN]: pending });
+      } else {
+        await area.remove(STORAGE_KEY_PENDING_EMAIL_SIGN_IN);
+      }
+    } catch {
+      // Best-effort session persistence; keep in-memory state working.
     }
-  } catch {
-    // Best-effort session persistence; keep in-memory state working.
+  });
+  pendingEmailStorageQueue = op.then(
+    () => undefined,
+    () => undefined,
+  );
+  return op;
+}
+
+export async function requestUpdateCloudSettings(
+  patch: Partial<CloudSyncSettings>,
+): Promise<CloudResult<{ settings: CloudSyncSettings; revision?: number }>> {
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: "CLOUD_UPDATE_SYNC_SETTINGS",
+      settings: patch,
+    })) as
+      | { settings?: CloudSyncSettings; revision?: number; error?: string }
+      | undefined;
+    if (res && !res.error && res.settings) {
+      return cloudOk({
+        settings: res.settings,
+        ...(typeof res.revision === "number" ? { revision: res.revision } : {}),
+      });
+    }
+    return cloudFailed({
+      status: null,
+      message: res?.error ?? "Failed to save cloud sync settings",
+    });
+  } catch (err) {
+    return cloudFailed({
+      status: null,
+      message:
+        err instanceof Error
+          ? err.message
+          : "Failed to save cloud sync settings",
+    });
   }
+}
+
+export interface EmailCodeStartGuard {
+  readonly nextGeneration: () => number;
+  readonly isCurrent: (gen: number) => boolean;
+}
+
+/**
+ * Sends `CLOUD_START_EMAIL_CODE` guarded by a monotonic generation counter so a
+ * delayed send/resend response arriving after cancel or a newer email request
+ * never restores a cancelled OTP challenge into session storage or UI state.
+ */
+export async function executeGuardedStartEmailCode(
+  email: string,
+  guard: EmailCodeStartGuard,
+  onPendingUpdated: (next: PendingEmailSignIn) => void,
+  onCooldownUpdated: (normalizedEmail: string, cooldownUntilMs: number) => void,
+): Promise<CloudResult<EmailCodeStartResponse>> {
+  const normalized = normalizeEmail(email);
+  const gen = guard.nextGeneration();
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: "CLOUD_START_EMAIL_CODE",
+      email: normalized,
+    })) as CloudResult<EmailCodeStartResponse> | undefined;
+    if (!guard.isCurrent(gen)) {
+      return cloudFailed({
+        status: null,
+        code: CloudFailureCode.STALE_SIGN_IN,
+        message: "Sign-in request superseded or cancelled",
+      });
+    }
+    if (res?.ok) {
+      const now = Date.now();
+      const waitSecs =
+        res.value.retryAfterSeconds > 0
+          ? res.value.retryAfterSeconds
+          : EMAIL_CODE_RESEND_COOLDOWN_SECONDS;
+      const expiresSecs =
+        res.value.expiresInSeconds > 0
+          ? res.value.expiresInSeconds
+          : DEFAULT_EMAIL_CODE_EXPIRES_SECONDS;
+      onPendingUpdated({
+        email: normalized,
+        challengeId: res.value.challengeId,
+        expiresAtMs: now + expiresSecs * 1000,
+        cooldownUntilMs: now + waitSecs * 1000,
+      });
+    } else if (
+      res &&
+      !res.ok &&
+      res.kind === "failed" &&
+      res.failure.retryAfterSeconds &&
+      res.failure.retryAfterSeconds > 0
+    ) {
+      onCooldownUpdated(
+        normalized,
+        Date.now() + res.failure.retryAfterSeconds * 1000,
+      );
+    }
+    return (
+      res ??
+      cloudFailed({ status: null, message: "Background worker unavailable" })
+    );
+  } catch (err) {
+    if (!guard.isCurrent(gen)) {
+      return cloudFailed({
+        status: null,
+        code: CloudFailureCode.STALE_SIGN_IN,
+        message: "Sign-in request superseded or cancelled",
+      });
+    }
+    return cloudFailed({
+      status: null,
+      message: err instanceof Error ? err.message : "Network error",
+    });
+  }
+}
+
+export function shouldApplySettingsRevision(
+  currentRevision: number,
+  incomingRevision: number | undefined,
+): boolean {
+  if (typeof incomingRevision !== "number") return true;
+  return incomingRevision >= currentRevision;
 }
 
 export async function requestCloudSignOut(): Promise<
@@ -155,7 +282,7 @@ export interface CloudStateContextValue {
   readonly removeDevice: (deviceId: string) => Promise<CloudResult<void>>;
   readonly updateSettings: (
     patch: Partial<CloudSyncSettings>,
-  ) => Promise<CloudSyncSettings>;
+  ) => Promise<CloudResult<CloudSyncSettings>>;
   readonly syncNow: () => Promise<void>;
   readonly retryFailedOutbox: () => Promise<number>;
   readonly dismissNotice: () => Promise<void>;
@@ -197,6 +324,22 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
   const [refreshingDevices, setRefreshingDevices] = useState<boolean>(false);
   const [syncingNow, setSyncingNow] = useState<boolean>(false);
 
+  const signInRequestGenRef = useRef<number>(0);
+  const settingsRevisionRef = useRef<number>(-1);
+
+  const applySettingsSnapshot = useCallback(
+    (nextSettings: CloudSyncSettings, revision?: number) => {
+      if (!shouldApplySettingsRevision(settingsRevisionRef.current, revision)) {
+        return;
+      }
+      if (typeof revision === "number") {
+        settingsRevisionRef.current = revision;
+      }
+      setSettings(nextSettings);
+    },
+    [],
+  );
+
   const updatePendingEmailSignIn = useCallback(
     (next: PendingEmailSignIn | null) => {
       setPendingEmailSignIn(next);
@@ -206,6 +349,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
   );
 
   const hydrateStatus = useCallback(async () => {
+    const signInGenAtStart = signInRequestGenRef.current;
     try {
       const [sessionRes, statusRes, persistedPending] = await Promise.all([
         chrome.runtime.sendMessage({ type: "CLOUD_GET_SESSION" }) as Promise<
@@ -225,13 +369,17 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
         (nextSession.status === "Ready" ||
           nextSession.status === "SignedInNoPlan")
       ) {
+        signInRequestGenRef.current += 1;
         updatePendingEmailSignIn(null);
-      } else {
+      } else if (signInGenAtStart === signInRequestGenRef.current) {
         setPendingEmailSignIn(persistedPending);
       }
       if (statusRes && typeof statusRes === "object" && "settings" in statusRes) {
         setLinkState(statusRes.linkState ?? "disconnected");
-        setSettings(statusRes.settings ?? DEFAULT_CLOUD_SYNC_SETTINGS);
+        applySettingsSnapshot(
+          statusRes.settings ?? DEFAULT_CLOUD_SYNC_SETTINGS,
+          statusRes.settingsRevision,
+        );
         setDevices(statusRes.devices ?? []);
         setMaxDevices(statusRes.maxDevices ?? 5);
         setCanManageDevices(statusRes.canManageDevices ?? true);
@@ -244,7 +392,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, [updatePendingEmailSignIn]);
+  }, [applySettingsSnapshot, updatePendingEmailSignIn]);
 
   useEffect(() => {
     let active = true;
@@ -257,7 +405,12 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
           const next = message.session as CloudSessionSnapshot | undefined;
           if (next) {
             setSession(next);
-            if (next.status === "Ready" || next.status === "SignedInNoPlan") {
+            if (
+              next.status === "Ready" ||
+              next.status === "SignedInNoPlan" ||
+              next.status === "Revoked"
+            ) {
+              signInRequestGenRef.current += 1;
               updatePendingEmailSignIn(null);
             }
             if (next.status === "LoggedOut" || next.status === "Revoked") {
@@ -277,7 +430,9 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
         }
         case "CLOUD_SYNC_SETTINGS_CHANGED": {
           const nextSettings = message.settings as CloudSyncSettings | undefined;
-          if (nextSettings) setSettings(nextSettings);
+          const revision =
+            typeof message.revision === "number" ? message.revision : undefined;
+          if (nextSettings) applySettingsSnapshot(nextSettings, revision);
           break;
         }
         case "CLOUD_DEVICES_UPDATED": {
@@ -321,42 +476,24 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
       active = false;
       chrome.runtime.onMessage.removeListener(listener);
     };
-  }, [hydrateStatus, updatePendingEmailSignIn]);
+  }, [applySettingsSnapshot, hydrateStatus, updatePendingEmailSignIn]);
 
   const startEmailCode = useCallback(
     async (email: string): Promise<CloudResult<EmailCodeStartResponse>> => {
-      const normalized = normalizeEmail(email);
-      try {
-        const res = (await chrome.runtime.sendMessage({
-          type: "CLOUD_START_EMAIL_CODE",
-          email: normalized,
-        })) as CloudResult<EmailCodeStartResponse> | undefined;
-        if (res?.ok) {
-          const now = Date.now();
-          const waitSecs =
-            res.value.retryAfterSeconds > 0
-              ? res.value.retryAfterSeconds
-              : EMAIL_CODE_RESEND_COOLDOWN_SECONDS;
-          const expiresSecs =
-            res.value.expiresInSeconds > 0
-              ? res.value.expiresInSeconds
-              : DEFAULT_EMAIL_CODE_EXPIRES_SECONDS;
-          updatePendingEmailSignIn({
-            email: normalized,
-            challengeId: res.value.challengeId,
-            expiresAtMs: now + expiresSecs * 1000,
-            cooldownUntilMs: now + waitSecs * 1000,
-          });
-        } else if (
-          res &&
-          !res.ok &&
-          res.kind === "failed" &&
-          res.failure.retryAfterSeconds &&
-          res.failure.retryAfterSeconds > 0
-        ) {
-          const nextCooldown = Date.now() + res.failure.retryAfterSeconds * 1000;
+      return executeGuardedStartEmailCode(
+        email,
+        {
+          nextGeneration: () => ++signInRequestGenRef.current,
+          isCurrent: (gen) => gen === signInRequestGenRef.current,
+        },
+        (next) => updatePendingEmailSignIn(next),
+        (normalized, nextCooldown) => {
           setPendingEmailSignIn((prev) => {
-            if (!prev || prev.email !== normalized || prev.expiresAtMs <= Date.now()) {
+            if (
+              !prev ||
+              prev.email !== normalized ||
+              prev.expiresAtMs <= Date.now()
+            ) {
               return prev;
             }
             const updated: PendingEmailSignIn = {
@@ -366,17 +503,8 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
             void persistPendingEmailSignIn(updated);
             return updated;
           });
-        }
-        return (
-          res ??
-          cloudFailed({ status: null, message: "Background worker unavailable" })
-        );
-      } catch (err) {
-        return cloudFailed({
-          status: null,
-          message: err instanceof Error ? err.message : "Network error",
-        });
-      }
+        },
+      );
     },
     [updatePendingEmailSignIn],
   );
@@ -387,6 +515,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
       challengeId: string,
       code: string,
     ): Promise<CloudResult<CloudSessionSnapshot>> => {
+      const gen = ++signInRequestGenRef.current;
       try {
         const res = (await chrome.runtime.sendMessage({
           type: "CLOUD_VERIFY_EMAIL_CODE",
@@ -394,6 +523,13 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
           challengeId,
           code,
         })) as CloudResult<CloudSessionSnapshot> | undefined;
+        if (gen !== signInRequestGenRef.current) {
+          return cloudFailed({
+            status: null,
+            code: CloudFailureCode.STALE_SIGN_IN,
+            message: "Sign-in verification superseded or cancelled",
+          });
+        }
         if (res?.ok) {
           updatePendingEmailSignIn(null);
           setSession(res.value);
@@ -414,6 +550,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
   );
 
   const cancelPendingSignIn = useCallback(async () => {
+    signInRequestGenRef.current += 1;
     updatePendingEmailSignIn(null);
     await chrome.runtime
       .sendMessage({ type: "CLOUD_CANCEL_SIGN_IN" })
@@ -425,6 +562,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
   > => {
     const res = await requestCloudSignOut();
     if (res.ok) {
+      signInRequestGenRef.current += 1;
       updatePendingEmailSignIn(null);
       setSession(res.value);
       setDevices([]);
@@ -538,22 +676,17 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
   );
 
   const updateSettings = useCallback(
-    async (patch: Partial<CloudSyncSettings>): Promise<CloudSyncSettings> => {
-      try {
-        const res = (await chrome.runtime.sendMessage({
-          type: "CLOUD_UPDATE_SYNC_SETTINGS",
-          settings: patch,
-        })) as { settings?: CloudSyncSettings } | undefined;
-        if (res?.settings) {
-          setSettings(res.settings);
-          return res.settings;
-        }
-      } catch {
-        // Ignore transient messaging failure.
+    async (
+      patch: Partial<CloudSyncSettings>,
+    ): Promise<CloudResult<CloudSyncSettings>> => {
+      const res = await requestUpdateCloudSettings(patch);
+      if (res.ok) {
+        applySettingsSnapshot(res.value.settings, res.value.revision);
+        return cloudOk(res.value.settings);
       }
-      return settings;
+      return res;
     },
-    [settings],
+    [applySettingsSnapshot],
   );
 
   const syncNow = useCallback(async () => {

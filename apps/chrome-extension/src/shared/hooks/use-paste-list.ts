@@ -1,7 +1,13 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import type { PasteData } from "@/shared/models/paste-data";
 
-const PAGE_SIZE = 30;
+export const PASTE_LIST_PAGE_SIZE = 30;
+const PAGE_SIZE = PASTE_LIST_PAGE_SIZE;
+
+export interface PasteSearchParams {
+  query: string;
+  pasteType: number | null;
+}
 
 export function computePasteReloadLimit(
   loadedCount: number,
@@ -22,16 +28,11 @@ export async function requestDeletePaste(pasteId: number): Promise<boolean> {
   }
 }
 
-interface SearchParams {
-  query: string;
-  pasteType: number | null;
-}
-
 async function fetchPastes(
   offset: number,
   limit: number,
-  params: SearchParams,
-): Promise<PasteData[]> {
+  params: PasteSearchParams,
+): Promise<PasteData[] | null> {
   try {
     const result = (await chrome.runtime.sendMessage({
       type: "GET_PASTES",
@@ -39,14 +40,56 @@ async function fetchPastes(
       limit,
       query: params.query,
       pasteType: params.pasteType,
-    })) as { items: PasteData[] };
-    return result.items ?? [];
+    })) as { items?: PasteData[]; error?: string } | undefined;
+    if (!result || result.error || !Array.isArray(result.items)) {
+      return null;
+    }
+    return result.items;
   } catch {
-    return [];
+    return null;
   }
 }
 
-export function usePasteList(searchParams: SearchParams) {
+/**
+ * Fetches up to `totalLimit` items in bounded `PAGE_SIZE` IPC chunks so reloading
+ * multiple pages of inline images never exceeds Chrome's 64 MiB message limit.
+ * Returns `null` if any page fails or `isStale()` becomes true, allowing callers
+ * to retain previously loaded items instead of clearing the list.
+ */
+export async function fetchPastesRange(
+  totalLimit: number,
+  params: PasteSearchParams,
+  isStale?: () => boolean,
+): Promise<{ items: PasteData[]; hasMore: boolean } | null> {
+  const target = Math.max(PAGE_SIZE, totalLimit);
+  const merged: PasteData[] = [];
+  const seenIds = new Set<number>();
+  let offset = 0;
+
+  while (offset < target) {
+    if (isStale?.()) return null;
+    const chunkLimit = Math.min(PAGE_SIZE, target - offset);
+    const page = await fetchPastes(offset, chunkLimit, params);
+    if (page === null || isStale?.()) {
+      return null;
+    }
+    for (const item of page) {
+      if (item._id !== undefined) {
+        if (seenIds.has(item._id)) continue;
+        seenIds.add(item._id);
+      }
+      merged.push(item);
+    }
+    offset += page.length;
+    if (page.length < chunkLimit) {
+      return { items: merged, hasMore: false };
+    }
+  }
+
+  return { items: merged, hasMore: true };
+}
+
+export function usePasteList(searchParams: PasteSearchParams) {
   const [items, setItems] = useState<PasteData[]>([]);
   const [loading, setLoading] = useState(true);
   const [hasMore, setHasMore] = useState(true);
@@ -66,9 +109,15 @@ export function usePasteList(searchParams: SearchParams) {
     if (gen !== requestGenRef.current) {
       return;
     }
-    setItems((prev) => [...prev, ...newItems]);
-    offsetRef.current += newItems.length;
-    if (newItems.length < PAGE_SIZE) setHasMore(false);
+    if (newItems !== null) {
+      setItems((prev) => {
+        const seen = new Set(prev.map((i) => i._id).filter((id): id is number => id !== undefined));
+        const deduped = newItems.filter((i) => i._id === undefined || !seen.has(i._id));
+        return [...prev, ...deduped];
+      });
+      offsetRef.current += newItems.length;
+      if (newItems.length < PAGE_SIZE) setHasMore(false);
+    }
 
     setLoading(false);
     busyRef.current = false;
@@ -82,14 +131,20 @@ export function usePasteList(searchParams: SearchParams) {
       preserveLoadedCount,
     );
 
-    const newItems = await fetchPastes(0, targetLimit, paramsRef.current);
+    const result = await fetchPastesRange(
+      targetLimit,
+      paramsRef.current,
+      () => gen !== requestGenRef.current,
+    );
     if (gen !== requestGenRef.current) {
       return;
     }
 
-    setItems(newItems);
-    offsetRef.current = newItems.length;
-    setHasMore(newItems.length >= targetLimit);
+    if (result !== null) {
+      setItems(result.items);
+      offsetRef.current = result.items.length;
+      setHasMore(result.hasMore);
+    }
 
     setLoading(false);
     busyRef.current = false;

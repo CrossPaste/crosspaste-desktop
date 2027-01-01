@@ -1284,14 +1284,15 @@ async function handleMessage(
     case "CLOUD_GET_SYNC_STATUS":
       return getCloudSyncEngine().getSyncStatus();
     case "CLOUD_UPDATE_SYNC_SETTINGS": {
-      const settings = await getCloudSyncEngine().updateSettings(
-        (message.settings as Partial<CloudSyncSettings>) ?? {},
-      );
+      const { settings, revision } =
+        await getCloudSyncEngine().updateSettingsWithRevision(
+          (message.settings as Partial<CloudSyncSettings>) ?? {},
+        );
       const session = await getCloudSession().getSnapshot();
       await getDesktopConflictManager()
         .onCloudStateChanged({ session, settings })
         .catch(() => {});
-      return { settings };
+      return { settings, revision };
     }
     case "CLOUD_SYNC_NOW":
       return getCloudSyncEngine().syncNow();

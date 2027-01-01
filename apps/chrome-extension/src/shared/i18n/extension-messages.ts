@@ -71,6 +71,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "Items up to this size upload automatically (images up to 25 MB, files up to 100 MB).",
     cloud_settings_account_signed_out_desc:
       "Sign in to sync clipboard across devices",
+    cloud_settings_save_failed:
+      "Couldn't save cloud sync settings. Please try again.",
     desktop_conflict_tooltip_cloud_risk:
       "CrossPaste: Native desktop app detected — extension cloud upload paused to avoid duplicate uploads",
     desktop_conflict_tooltip_local:
@@ -228,6 +230,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "Einträge bis zu dieser Größe werden automatisch hochgeladen (Bilder bis 25 MB, Dateien bis 100 MB).",
     cloud_settings_account_signed_out_desc:
       "Anmelden, um Zwischenablage geräteübergreifend zu synchronisieren",
+    cloud_settings_save_failed:
+      "Cloud-Sync-Einstellungen konnten nicht gespeichert werden. Bitte erneut versuchen.",
     desktop_conflict_tooltip_cloud_risk:
       "CrossPaste: Native Desktop-App erkannt — Cloud-Upload der Erweiterung pausiert, um doppelte Uploads zu vermeiden",
     desktop_conflict_tooltip_local:
@@ -385,6 +389,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "Los elementos hasta este tamaño se suben automáticamente (imágenes hasta 25 MB, archivos hasta 100 MB).",
     cloud_settings_account_signed_out_desc:
       "Inicia sesión para sincronizar el portapapeles entre dispositivos",
+    cloud_settings_save_failed:
+      "No se pudieron guardar los ajustes de sincronización. Inténtalo de nuevo.",
     desktop_conflict_tooltip_cloud_risk:
       "CrossPaste: App de escritorio detectada — carga en la nube pausada para evitar duplicados",
     desktop_conflict_tooltip_local:
@@ -540,6 +546,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "موارد تا این اندازه به‌طور خودکار بارگذاری می‌شوند (تصاویر تا 25 MB، فایل‌ها تا 100 MB).",
     cloud_settings_account_signed_out_desc:
       "برای همگام‌سازی کلیپ‌بورد بین دستگاه‌ها وارد شوید",
+    cloud_settings_save_failed:
+      "ذخیره تنظیمات همگام‌سازی ابری ناموفق بود. دوباره تلاش کنید.",
     desktop_conflict_tooltip_cloud_risk:
       "CrossPaste: برنامه بومی دسکتاپ شناسایی شد — بارگذاری ابری افزونه برای جلوگیری از تکرار متوقف شد",
     desktop_conflict_tooltip_local:
@@ -697,6 +705,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "Les éléments jusqu'à cette taille sont envoyés automatiquement (images jusqu'à 25 Mo, fichiers jusqu'à 100 Mo).",
     cloud_settings_account_signed_out_desc:
       "Connectez-vous pour synchroniser le presse-papiers entre vos appareils",
+    cloud_settings_save_failed:
+      "Impossible d'enregistrer les paramètres de synchronisation cloud. Veuillez réessayer.",
     desktop_conflict_tooltip_cloud_risk:
       "CrossPaste : App bureau détectée — envoi cloud de l'extension en pause pour éviter les doublons",
     desktop_conflict_tooltip_local:
@@ -855,6 +865,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "このサイズ以下の項目を自動アップロードします（画像は最大 25 MB、ファイルは最大 100 MB）。",
     cloud_settings_account_signed_out_desc:
       "サインインしてデバイス間でクリップボードを同期",
+    cloud_settings_save_failed:
+      "クラウド同期設定を保存できませんでした。もう一度お試しください。",
     desktop_conflict_tooltip_cloud_risk:
       "CrossPaste: デスクトップアプリ検出 — 重複アップロード防止のため拡張のクラウド同期を一時停止中",
     desktop_conflict_tooltip_local:
@@ -1010,6 +1022,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "이 크기 이하의 항목을 자동으로 업로드합니다(이미지 최대 25 MB, 파일 최대 100 MB).",
     cloud_settings_account_signed_out_desc:
       "로그인하여 여러 기기에서 클립보드를 동기화하세요",
+    cloud_settings_save_failed:
+      "클라우드 동기화 설정을 저장하지 못했습니다. 다시 시도해 주세요.",
     desktop_conflict_tooltip_cloud_risk:
       "CrossPaste: 데스크톱 앱 감지 — 중복 업로드 방지를 위해 확장 클라우드 업로드 일시 중지됨",
     desktop_conflict_tooltip_local:
@@ -1167,6 +1181,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "Itens até este tamanho são enviados automaticamente (imagens até 25 MB, arquivos até 100 MB).",
     cloud_settings_account_signed_out_desc:
       "Entre para sincronizar a área de transferência entre dispositivos",
+    cloud_settings_save_failed:
+      "Não foi possível salvar as configurações de sincronização na nuvem. Tente novamente.",
     desktop_conflict_tooltip_cloud_risk:
       "CrossPaste: App de desktop detectado — envio na nuvem pausado para evitar duplicatas",
     desktop_conflict_tooltip_local:
@@ -1313,6 +1329,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sync_auto_upload_max_size_ext_desc:
       "不超过此大小的条目会自动上传（单张图片上限 25 MB，单个文件上限 100 MB）。",
     cloud_settings_account_signed_out_desc: "登录以开启跨设备云剪贴板同步",
+    cloud_settings_save_failed: "保存云同步设置失败，请重试。",
     desktop_conflict_tooltip_cloud_risk:
       "CrossPaste：检测到本机已运行原生桌面应用，已暂停扩展云端上传以避免重复上传",
     desktop_conflict_tooltip_local:
@@ -1458,6 +1475,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sync_auto_upload_max_size_ext_desc:
       "不超過此大小的項目會自動上傳（單張圖片上限 25 MB，單一檔案上限 100 MB）。",
     cloud_settings_account_signed_out_desc: "登入以開啟跨裝置雲端剪貼簿同步",
+    cloud_settings_save_failed: "無法儲存雲端同步設定，請再試一次。",
     desktop_conflict_tooltip_cloud_risk:
       "CrossPaste：偵測到本機已執行原生桌面應用，已暫停擴充功能雲端上傳以避免重複上傳",
     desktop_conflict_tooltip_local:

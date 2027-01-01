@@ -10,6 +10,7 @@ import {
 import { AppUrls } from "@/shared/app/app-urls";
 import { openUrlInBrowser } from "@/shared/app/ui-support";
 import {
+  CloudFailureCode,
   EMAIL_CODE_LENGTH,
   EMAIL_CODE_RESEND_COOLDOWN_SECONDS,
   isValidEmail,
@@ -80,6 +81,13 @@ export function EmailLoginCard() {
 
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const codeInputRef = useRef<HTMLInputElement | null>(null);
+  const formOpGenRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      formOpGenRef.current += 1;
+    };
+  }, []);
 
   const headingId = useId();
   const emailId = useId();
@@ -178,12 +186,14 @@ export function EmailLoginCard() {
       return;
     }
 
+    const opGen = ++formOpGenRef.current;
     setEmail(normalized);
     setEmailError(null);
     setCodeError(null);
     setSubmitting(true);
 
     const res = await startEmailCode(normalized);
+    if (opGen !== formOpGenRef.current) return;
     setSubmitting(false);
 
     if (res.ok) {
@@ -195,6 +205,13 @@ export function EmailLoginCard() {
       setCode("");
       setCooldownUntilMs(Date.now() + waitSecs * 1000);
       setStep("code");
+      return;
+    }
+
+    if (
+      res.kind === "failed" &&
+      res.failure.code === CloudFailureCode.STALE_SIGN_IN
+    ) {
       return;
     }
 
@@ -214,9 +231,11 @@ export function EmailLoginCard() {
     const normalized = normalizeEmail(email);
     if (!isValidEmail(normalized)) return;
 
+    const opGen = ++formOpGenRef.current;
     setResending(true);
     setCodeError(null);
     const res = await startEmailCode(normalized);
+    if (opGen !== formOpGenRef.current) return;
     setResending(false);
 
     if (res.ok) {
@@ -227,6 +246,13 @@ export function EmailLoginCard() {
       setChallengeId(res.value.challengeId);
       setCooldownUntilMs(Date.now() + waitSecs * 1000);
       codeInputRef.current?.focus();
+      return;
+    }
+
+    if (
+      res.kind === "failed" &&
+      res.failure.code === CloudFailureCode.STALE_SIGN_IN
+    ) {
       return;
     }
 
@@ -252,15 +278,24 @@ export function EmailLoginCard() {
       return;
     }
 
+    const opGen = ++formOpGenRef.current;
     setCodeError(null);
     setSubmitting(true);
 
     const res = await verifyEmailCode(email, challengeId, sanitized);
+    if (opGen !== formOpGenRef.current) return;
     setSubmitting(false);
 
     if (res.ok) {
       setCode("");
       setChallengeId("");
+      return;
+    }
+
+    if (
+      res.kind === "failed" &&
+      res.failure.code === CloudFailureCode.STALE_SIGN_IN
+    ) {
       return;
     }
 
@@ -273,6 +308,9 @@ export function EmailLoginCard() {
   };
 
   const handleChangeEmail = () => {
+    formOpGenRef.current += 1;
+    setSubmitting(false);
+    setResending(false);
     void cancelPendingSignIn();
     setStep("email");
     setChallengeId("");

@@ -33,12 +33,14 @@ import {
   deriveSubscriptionBadgeState,
   getAvatarInitial,
   resolveSidePanelLinkStatus,
+  type CloudSyncSettings,
 } from "@/shared/cloud";
 import {
   INITIAL_DESKTOP_CONFLICT_STATE,
   type DesktopConflictState,
 } from "@/shared/conflict/desktop-conflict-types";
 import { useCloudState } from "@/shared/hooks/use-cloud-state";
+import { NotificationManager } from "@/shared/notification/notification-manager";
 import { ConfirmOverrideDialog } from "@/components/conflict/ConfirmOverrideDialog";
 import { AboutView } from "./AboutView";
 
@@ -233,46 +235,94 @@ export function SettingsView({
   const draftUploadMaxMibRef = useRef(settings.autoUploadMaxSizeMib);
   const committedUploadMaxMibRef = useRef(settings.autoUploadMaxSizeMib);
   const pendingRangeCommitRef = useRef(false);
+  const inFlightThresholdCommitsRef = useRef(0);
+  const uploadThresholdEditSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const updateSettingsRef = useRef(updateSettings);
   updateSettingsRef.current = updateSettings;
   committedUploadMaxMibRef.current = settings.autoUploadMaxSizeMib;
+  const tRef = useRef(t);
+  tRef.current = t;
   const draggingRangeRef = useRef(false);
   const rangeDebounceTimerRef = useRef<number | null>(null);
   const autoUploadRangeId = useId();
 
   useEffect(() => {
-    if (!draggingRangeRef.current && !pendingRangeCommitRef.current) {
-      draftUploadMaxMibRef.current = settings.autoUploadMaxSizeMib;
-      setDraftUploadMaxMib(settings.autoUploadMaxSizeMib);
-    }
-  }, [settings.autoUploadMaxSizeMib]);
-
-  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (rangeDebounceTimerRef.current !== null) {
         window.clearTimeout(rangeDebounceTimerRef.current);
         rangeDebounceTimerRef.current = null;
       }
       if (
         pendingRangeCommitRef.current &&
-        draftUploadMaxMibRef.current !== committedUploadMaxMibRef.current
+        (inFlightThresholdCommitsRef.current > 0 ||
+          draftUploadMaxMibRef.current !== committedUploadMaxMibRef.current)
       ) {
         pendingRangeCommitRef.current = false;
         void updateSettingsRef.current({
           autoUploadMaxSizeMib: draftUploadMaxMibRef.current,
+        }).then((res) => {
+          if (!res.ok) {
+            NotificationManager.error(tRef.current("cloud_settings_save_failed"));
+          }
         });
       }
     };
   }, []);
 
-  const commitUploadMaxMib = (value: number) => {
+  useEffect(() => {
+    if (
+      !draggingRangeRef.current &&
+      !pendingRangeCommitRef.current &&
+      inFlightThresholdCommitsRef.current === 0
+    ) {
+      draftUploadMaxMibRef.current = settings.autoUploadMaxSizeMib;
+      setDraftUploadMaxMib(settings.autoUploadMaxSizeMib);
+    }
+  }, [settings.autoUploadMaxSizeMib]);
+
+  const handleToggleCloudSetting = async (patch: Partial<CloudSyncSettings>) => {
+    const res = await updateSettingsRef.current(patch);
+    if (!res.ok) {
+      NotificationManager.error(tRef.current("cloud_settings_save_failed"));
+    }
+  };
+
+  const commitUploadMaxMib = async (value: number, force = false) => {
     if (rangeDebounceTimerRef.current !== null) {
       window.clearTimeout(rangeDebounceTimerRef.current);
       rangeDebounceTimerRef.current = null;
     }
+    if (!force && !pendingRangeCommitRef.current) return;
     pendingRangeCommitRef.current = false;
-    if (value !== committedUploadMaxMibRef.current) {
-      void updateSettingsRef.current({ autoUploadMaxSizeMib: value });
+    if (
+      inFlightThresholdCommitsRef.current === 0 &&
+      value === committedUploadMaxMibRef.current
+    ) {
+      return;
+    }
+    const seq = ++uploadThresholdEditSeqRef.current;
+    inFlightThresholdCommitsRef.current += 1;
+    let res;
+    try {
+      res = await updateSettingsRef.current({
+        autoUploadMaxSizeMib: value,
+      });
+    } finally {
+      inFlightThresholdCommitsRef.current = Math.max(
+        0,
+        inFlightThresholdCommitsRef.current - 1,
+      );
+    }
+    if (!res.ok && seq === uploadThresholdEditSeqRef.current) {
+      if (mountedRef.current) {
+        const confirmed = committedUploadMaxMibRef.current;
+        draftUploadMaxMibRef.current = confirmed;
+        setDraftUploadMaxMib(confirmed);
+      }
+      NotificationManager.error(tRef.current("cloud_settings_save_failed"));
     }
   };
 
@@ -421,7 +471,7 @@ export function SettingsView({
               disabled={!isEntitled}
               label={t("cloud_sync_enable")}
               onToggle={() => {
-                void updateSettings({
+                void handleToggleCloudSetting({
                   enableCloudSync: !settings.enableCloudSync,
                 });
               }}
@@ -445,7 +495,7 @@ export function SettingsView({
               disabled={!isEntitled || !settings.enableCloudSync}
               label={t("cloud_sync_auto_write_clipboard")}
               onToggle={() => {
-                void updateSettings({
+                void handleToggleCloudSetting({
                   autoWriteRemoteToClipboard:
                     !settings.autoWriteRemoteToClipboard,
                 });
@@ -470,7 +520,7 @@ export function SettingsView({
               disabled={!isEntitled || !settings.enableCloudSync}
               label={t("cloud_sync_auto_download_original")}
               onToggle={() => {
-                void updateSettings({
+                void handleToggleCloudSetting({
                   autoDownloadOriginalImage: !settings.autoDownloadOriginalImage,
                 });
               }}
@@ -509,6 +559,7 @@ export function SettingsView({
               onChange={(e) => {
                 const next = Number(e.target.value);
                 if (!Number.isFinite(next)) return;
+                uploadThresholdEditSeqRef.current += 1;
                 draftUploadMaxMibRef.current = next;
                 pendingRangeCommitRef.current = true;
                 setDraftUploadMaxMib(next);
@@ -517,26 +568,26 @@ export function SettingsView({
                     window.clearTimeout(rangeDebounceTimerRef.current);
                   }
                   rangeDebounceTimerRef.current = window.setTimeout(() => {
-                    commitUploadMaxMib(draftUploadMaxMibRef.current);
+                    void commitUploadMaxMib(draftUploadMaxMibRef.current);
                   }, 250);
                 }
               }}
               onPointerUp={() => {
                 if (!draggingRangeRef.current) return;
                 draggingRangeRef.current = false;
-                commitUploadMaxMib(draftUploadMaxMibRef.current);
+                void commitUploadMaxMib(draftUploadMaxMibRef.current);
               }}
               onPointerCancel={() => {
                 if (!draggingRangeRef.current) return;
                 draggingRangeRef.current = false;
-                commitUploadMaxMib(draftUploadMaxMibRef.current);
+                void commitUploadMaxMib(draftUploadMaxMibRef.current);
               }}
               onKeyUp={() => {
-                commitUploadMaxMib(draftUploadMaxMibRef.current);
+                void commitUploadMaxMib(draftUploadMaxMibRef.current);
               }}
               onBlur={() => {
                 draggingRangeRef.current = false;
-                commitUploadMaxMib(draftUploadMaxMibRef.current);
+                void commitUploadMaxMib(draftUploadMaxMibRef.current);
               }}
               className="cp-range w-full disabled:opacity-45"
             />
@@ -550,9 +601,11 @@ export function SettingsView({
                     disabled={!isEntitled || !settings.enableCloudSync}
                     onClick={() => {
                       draggingRangeRef.current = false;
+                      uploadThresholdEditSeqRef.current += 1;
                       draftUploadMaxMibRef.current = preset;
+                      pendingRangeCommitRef.current = true;
                       setDraftUploadMaxMib(preset);
-                      commitUploadMaxMib(preset);
+                      void commitUploadMaxMib(preset, true);
                     }}
                     className={`flex-1 min-h-[26px] rounded-lg text-[11px] font-medium transition-colors disabled:opacity-45 ${
                       active

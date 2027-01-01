@@ -116,6 +116,7 @@ let stubSession: CloudSessionSnapshot = toSessionSnapshot(
   createInitialSessionState(),
 );
 let stubSettings: CloudSyncSettings = { ...DEFAULT_CLOUD_SYNC_SETTINGS };
+let stubSettingsRevision = 0;
 let stubDevices: CloudDevice[] = defaultStubDevices();
 let stubConflictState: DesktopConflictState = {
   ...INITIAL_DESKTOP_CONFLICT_STATE,
@@ -581,6 +582,7 @@ async function handleSendMessage(
       return {
         linkState: stubLinkState,
         settings: stubSettings,
+        settingsRevision: stubSettingsRevision,
         lastSeq: 42,
         outboxPendingCount: 0,
         outboxFailedCount: 0,
@@ -594,8 +596,13 @@ async function handleSendMessage(
         ...stubSettings,
         ...((message.settings as Partial<CloudSyncSettings>) ?? {}),
       };
-      broadcast({ type: "CLOUD_SYNC_SETTINGS_CHANGED", settings: stubSettings });
-      return { settings: stubSettings };
+      stubSettingsRevision += 1;
+      broadcast({
+        type: "CLOUD_SYNC_SETTINGS_CHANGED",
+        settings: stubSettings,
+        revision: stubSettingsRevision,
+      });
+      return { settings: stubSettings, revision: stubSettingsRevision };
     }
     case "CLOUD_SYNC_NOW":
       return { catchUp: null, outboxProcessed: 0 };
