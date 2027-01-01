@@ -185,7 +185,8 @@ internal static class StorageViewPrimitives
         IconColorPair iconColor,
         bool isOn,
         bool enabled,
-        Action<bool> onChange)
+        Action<bool> onChange,
+        string? subtitle = null)
     {
         var suppress = false;
         var toggle = new ToggleSwitch
@@ -209,7 +210,7 @@ internal static class StorageViewPrimitives
             onChange(toggle.IsOn);
         };
 
-        var body = CreateRowBody(palette, fontUri, title, null, icon, iconColor, toggle);
+        var body = CreateRowBody(palette, fontUri, title, subtitle, icon, iconColor, toggle);
         var host = new Border
         {
             Background = new SolidColorBrush(Colors.Transparent),
@@ -245,7 +246,8 @@ internal static class StorageViewPrimitives
         IconColorPair iconColor,
         int selectedIndex,
         IReadOnlyList<(int Index, string Label)> options,
-        Action<int> onSelect)
+        Action<int> onSelect,
+        string? subtitle = null)
     {
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(fontUri);
         var selectedLabel = options.FirstOrDefault(o => o.Index == selectedIndex).Label
@@ -304,7 +306,7 @@ internal static class StorageViewPrimitives
             menu.ShowAt(triggerBtn);
         };
 
-        return CreateRowBody(palette, fontUri, title, null, icon, iconColor, triggerBtn);
+        return CreateRowBody(palette, fontUri, title, subtitle, icon, iconColor, triggerBtn);
     }
 
     /// <summary>

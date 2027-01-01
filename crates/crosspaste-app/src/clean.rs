@@ -16,13 +16,200 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{error, info, warn};
 
 use crate::config::ConfigManager;
+use crate::paste::pasteboard_service::{ClearClipboardAttempt, PasteboardService};
 
 const CLEAN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const MIN_TEXT_EXPIRY_SLEEP: Duration = Duration::from_millis(10);
+/// Bounded exponential backoff schedule when clearing the OS system clipboard fails transiently
+/// (for example, Windows `OpenClipboard` lock contention held by another app).
+const CLIPBOARD_CLEAR_RETRY_BACKOFFS: &[Duration] = &[
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+const MILLIS_PER_MINUTE: i64 = 60 * 1000;
 const MILLIS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
 const TWELVE_HOURS_MILLIS: i64 = 12 * 60 * 60 * 1000;
 const THREE_DAYS_MILLIS: i64 = 3 * MILLIS_PER_DAY;
 const DELETE_DRAIN_BATCH: i64 = 100;
+
+/// Minimum persisted text retention period in minutes (`0` = disabled / keep forever).
+pub const MIN_TEXT_RETENTION_MINUTES: i32 = 0;
+/// Maximum persisted text retention period in minutes (365 days = 1 year).
+pub const MAX_TEXT_RETENTION_MINUTES: i32 = 365 * 24 * 60;
+
+/// All non-media, text-derived paste types governed by text expiration cleanup.
+///
+/// Includes `COLOR` because 6- and 8-digit TOTP/2FA codes (e.g. `482910`) are parsed as hex colors
+/// by `TextToColorPlugin` and sorted ahead of plain `TEXT` by `SortPlugin`, as well as `HTML`/`RTF`
+/// copied from browsers, mail clients, or editors, and `URL` magic links.
+pub const TEXT_EXPIRATION_PASTE_TYPES: [i32; 5] = [
+    PasteType::TEXT.code,
+    PasteType::URL.code,
+    PasteType::HTML.code,
+    PasteType::RTF.code,
+    PasteType::COLOR.code,
+];
+
+/// One selectable retention preset for text expiration cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextRetentionOption {
+    /// Retention period in minutes (`0` means Forever / disabled).
+    pub minutes: i32,
+    pub quantity: i32,
+    pub unit_key: &'static str,
+}
+
+/// Ordered preset durations for the "Keep text for" setting (covering 1–30 minute 2FA windows
+/// plus longer intervals, defaulting to `0` / Forever).
+pub const TEXT_RETENTION_OPTIONS: [TextRetentionOption; 12] = [
+    TextRetentionOption {
+        minutes: 0,
+        quantity: 0,
+        unit_key: "forever",
+    },
+    TextRetentionOption {
+        minutes: 1,
+        quantity: 1,
+        unit_key: "minute",
+    },
+    TextRetentionOption {
+        minutes: 2,
+        quantity: 2,
+        unit_key: "minute",
+    },
+    TextRetentionOption {
+        minutes: 5,
+        quantity: 5,
+        unit_key: "minute",
+    },
+    TextRetentionOption {
+        minutes: 10,
+        quantity: 10,
+        unit_key: "minute",
+    },
+    TextRetentionOption {
+        minutes: 15,
+        quantity: 15,
+        unit_key: "minute",
+    },
+    TextRetentionOption {
+        minutes: 30,
+        quantity: 30,
+        unit_key: "minute",
+    },
+    TextRetentionOption {
+        minutes: 60,
+        quantity: 1,
+        unit_key: "hour",
+    },
+    TextRetentionOption {
+        minutes: 24 * 60,
+        quantity: 1,
+        unit_key: "day",
+    },
+    TextRetentionOption {
+        minutes: 7 * 24 * 60,
+        quantity: 1,
+        unit_key: "week",
+    },
+    TextRetentionOption {
+        minutes: 30 * 24 * 60,
+        quantity: 1,
+        unit_key: "month",
+    },
+    TextRetentionOption {
+        minutes: 365 * 24 * 60,
+        quantity: 1,
+        unit_key: "year",
+    },
+];
+
+/// Clamps a persisted text retention value defensively to `0..=MAX_TEXT_RETENTION_MINUTES`.
+pub const fn clamp_text_retention_minutes(minutes: i32) -> i32 {
+    if minutes < MIN_TEXT_RETENTION_MINUTES {
+        MIN_TEXT_RETENTION_MINUTES
+    } else if minutes > MAX_TEXT_RETENTION_MINUTES {
+        MAX_TEXT_RETENTION_MINUTES
+    } else {
+        minutes
+    }
+}
+
+/// Resolves a text retention duration (in minutes) into a display option, reducing custom
+/// CLI-configured values to their largest clean unit (`year` / `month` / `week` / `day` / `hour` /
+/// `minute`).
+pub fn text_retention_option_for_minutes(minutes: i32) -> TextRetentionOption {
+    let clamped = clamp_text_retention_minutes(minutes);
+    if let Some(&preset) = TEXT_RETENTION_OPTIONS
+        .iter()
+        .find(|opt| opt.minutes == clamped)
+    {
+        return preset;
+    }
+    const MINUTES_PER_YEAR: i32 = 365 * 24 * 60;
+    const MINUTES_PER_MONTH: i32 = 30 * 24 * 60;
+    const MINUTES_PER_WEEK: i32 = 7 * 24 * 60;
+    const MINUTES_PER_DAY: i32 = 24 * 60;
+    const MINUTES_PER_HOUR: i32 = 60;
+
+    if clamped % MINUTES_PER_YEAR == 0 {
+        TextRetentionOption {
+            minutes: clamped,
+            quantity: clamped / MINUTES_PER_YEAR,
+            unit_key: "year",
+        }
+    } else if clamped % MINUTES_PER_MONTH == 0 {
+        TextRetentionOption {
+            minutes: clamped,
+            quantity: clamped / MINUTES_PER_MONTH,
+            unit_key: "month",
+        }
+    } else if clamped % MINUTES_PER_WEEK == 0 {
+        TextRetentionOption {
+            minutes: clamped,
+            quantity: clamped / MINUTES_PER_WEEK,
+            unit_key: "week",
+        }
+    } else if clamped % MINUTES_PER_DAY == 0 {
+        TextRetentionOption {
+            minutes: clamped,
+            quantity: clamped / MINUTES_PER_DAY,
+            unit_key: "day",
+        }
+    } else if clamped % MINUTES_PER_HOUR == 0 {
+        TextRetentionOption {
+            minutes: clamped,
+            quantity: clamped / MINUTES_PER_HOUR,
+            unit_key: "hour",
+        }
+    } else {
+        TextRetentionOption {
+            minutes: clamped,
+            quantity: clamped,
+            unit_key: "minute",
+        }
+    }
+}
+
+/// Returns [`TEXT_RETENTION_OPTIONS`] plus a sorted custom entry if `selected_minutes` is a valid
+/// positive custom value not already present in the standard presets.
+pub fn text_retention_options_for_value(selected_minutes: i32) -> Vec<TextRetentionOption> {
+    let clamped = clamp_text_retention_minutes(selected_minutes);
+    let mut options = TEXT_RETENTION_OPTIONS.to_vec();
+    if clamped > 0 && !options.iter().any(|opt| opt.minutes == clamped) {
+        let custom = text_retention_option_for_minutes(clamped);
+        let pos = options
+            .iter()
+            .position(|opt| opt.minutes > clamped)
+            .unwrap_or(options.len());
+        options.insert(pos, custom);
+    }
+    options
+}
 
 /// Kotlin `CleanTime`: selectable retention periods for expiration-based cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,16 +326,100 @@ pub fn clean_time_by_index(index: i32) -> CleanTimeOption {
     CLEAN_TIME_OPTIONS[clamped]
 }
 
+/// Detailed outcome of a full expiration + threshold cleanup pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PasteCleanupOutcome {
+    queued_count: usize,
+    expired_text_paste_ids: Vec<i64>,
+    clear_system_clipboard: bool,
+}
+
+/// Marks untagged loaded text-based items (`TEXT`, `URL`, `HTML`, `RTF`, `COLOR`) whose age has
+/// reached `text_retention_minutes` as deleted and queues their physical deletion tasks.
+///
+/// Returns the marked paste row IDs (empty when expiration cleanup or text retention is disabled).
+pub fn run_text_expiration_cleanup(
+    paste_dao: &SqlPasteDao,
+    config_manager: &ConfigManager,
+    now_ms: i64,
+) -> Result<Vec<i64>, crosspaste_storage::Error> {
+    let config = config_manager.current();
+    if !config.storage.expiration_cleanup.enabled {
+        return Ok(Vec::new());
+    }
+    let minutes =
+        clamp_text_retention_minutes(config.storage.expiration_cleanup.text_retention_minutes);
+    if minutes <= 0 {
+        return Ok(Vec::new());
+    }
+    let retention_ms = i64::from(minutes).saturating_mul(MILLIS_PER_MINUTE);
+    let cutoff = now_ms.saturating_sub(retention_ms);
+    paste_dao.mark_delete_by_clean_time_for_types(cutoff, &TEXT_EXPIRATION_PASTE_TYPES)
+}
+
+/// Computes how long `CleanScheduler` should sleep until the earliest untagged text-based item
+/// expires, or `Ok(None)` when text expiration is disabled or no candidate items exist.
+pub fn compute_next_text_expiry_delay(
+    paste_dao: &SqlPasteDao,
+    config_manager: &ConfigManager,
+    now_ms: i64,
+) -> Result<Option<Duration>, crosspaste_storage::Error> {
+    let config = config_manager.current();
+    if !config.storage.expiration_cleanup.enabled {
+        return Ok(None);
+    }
+    let minutes =
+        clamp_text_retention_minutes(config.storage.expiration_cleanup.text_retention_minutes);
+    if minutes <= 0 {
+        return Ok(None);
+    }
+    let Some(earliest) =
+        paste_dao.earliest_untagged_loaded_create_time_for_types(&TEXT_EXPIRATION_PASTE_TYPES)?
+    else {
+        return Ok(None);
+    };
+    let retention_ms = i64::from(minutes).saturating_mul(MILLIS_PER_MINUTE);
+    let deadline_ms = earliest.saturating_add(retention_ms);
+    if deadline_ms <= now_ms {
+        Ok(Some(Duration::ZERO))
+    } else {
+        let wait_ms = (deadline_ms - now_ms) as u64;
+        Ok(Some(
+            Duration::from_millis(wait_ms).max(MIN_TEXT_EXPIRY_SLEEP),
+        ))
+    }
+}
+
 /// Runs one expiration + threshold cleanup pass (Kotlin `CleanPasteTaskExecutor.doExecuteTask`).
 pub fn run_paste_cleanup(
     paste_dao: &SqlPasteDao,
     config_manager: &ConfigManager,
     now_ms: i64,
 ) -> Result<usize, crosspaste_storage::Error> {
+    Ok(run_paste_cleanup_detailed(paste_dao, config_manager, now_ms)?.queued_count)
+}
+
+fn run_paste_cleanup_detailed(
+    paste_dao: &SqlPasteDao,
+    config_manager: &ConfigManager,
+    now_ms: i64,
+) -> Result<PasteCleanupOutcome, crosspaste_storage::Error> {
     let config = config_manager.current();
     let mut queued = 0usize;
+    let mut expired_text_paste_ids = Vec::new();
+    let clear_system_clipboard = config.storage.expiration_cleanup.clear_system_clipboard;
 
     if config.storage.expiration_cleanup.enabled {
+        let text_minutes =
+            clamp_text_retention_minutes(config.storage.expiration_cleanup.text_retention_minutes);
+        if text_minutes > 0 {
+            let text_cutoff =
+                now_ms.saturating_sub(i64::from(text_minutes).saturating_mul(MILLIS_PER_MINUTE));
+            expired_text_paste_ids = paste_dao
+                .mark_delete_by_clean_time_for_types(text_cutoff, &TEXT_EXPIRATION_PASTE_TYPES)?;
+            queued += expired_text_paste_ids.len();
+        }
+
         let image_days = i64::from(
             clean_time_by_index(config.storage.expiration_cleanup.image_clean_time_index).days,
         );
@@ -194,7 +465,11 @@ pub fn run_paste_cleanup(
         }
     }
 
-    Ok(queued)
+    Ok(PasteCleanupOutcome {
+        queued_count: queued,
+        expired_text_paste_ids,
+        clear_system_clipboard,
+    })
 }
 
 /// Runs one stale-task pruning pass (Kotlin `CleanTaskTaskExecutor.doExecuteTask`).
@@ -250,14 +525,45 @@ pub fn drain_delete_paste_tasks(
     Ok(reclaimed)
 }
 
-/// Background scheduler that runs expiration/threshold cleanup every 5 minutes, prunes old tasks,
-/// and drains queued `DELETE_PASTE_TASK` rows whenever signalled or on each tick.
+#[cfg(test)]
+type ClockOffset = Arc<std::sync::atomic::AtomicI64>;
+
+#[cfg(test)]
+fn current_scheduler_time_ms(offset: &ClockOffset) -> i64 {
+    now_epoch_millis().saturating_add(offset.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+#[cfg(not(test))]
+fn current_scheduler_time_ms() -> i64 {
+    now_epoch_millis()
+}
+
+/// Bounded retry state for an expired text item whose OS system clipboard clear failed
+/// transiently (such as Windows `OpenClipboard` lock contention).
+#[derive(Debug, Clone, Copy)]
+struct PendingClipboardClear {
+    paste_id: i64,
+    expected_change_count: i64,
+    attempts: usize,
+    next_attempt_at: tokio::time::Instant,
+}
+
+/// Background scheduler that runs expiration/threshold cleanup every 5 minutes, arms an
+/// event-driven exact deadline timer for minute-level text expiration (zero wakeups when idle or
+/// disabled), re-evaluates deadlines immediately on OS wake from sleep, retries transient OS
+/// clipboard clears with bounded backoff, prunes old tasks, and drains queued `DELETE_PASTE_TASK`
+/// rows whenever signalled.
 pub struct CleanScheduler {
     paste_dao: Arc<SqlPasteDao>,
     task_dao: Arc<SqlTaskDao>,
     config_manager: Arc<ConfigManager>,
+    pasteboard_service: Option<Arc<PasteboardService>>,
+    clipboard_retry_backoffs: &'static [Duration],
+    #[cfg(test)]
+    now_offset_ms: ClockOffset,
     clean_lock: Arc<Mutex<()>>,
     drain_notify: Arc<Notify>,
+    wake_notify: Arc<Notify>,
     stop_tx: Option<oneshot::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -272,16 +578,49 @@ impl CleanScheduler {
             paste_dao,
             task_dao,
             config_manager,
+            pasteboard_service: None,
+            clipboard_retry_backoffs: CLIPBOARD_CLEAR_RETRY_BACKOFFS,
+            #[cfg(test)]
+            now_offset_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             clean_lock: Arc::new(Mutex::new(())),
             drain_notify: Arc::new(Notify::new()),
+            wake_notify: Arc::new(Notify::new()),
             stop_tx: None,
             handle: None,
         }
     }
 
+    #[cfg(test)]
+    fn with_clipboard_retry_backoffs(mut self, backoffs: &'static [Duration]) -> Self {
+        self.clipboard_retry_backoffs = backoffs;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_clock_offset(mut self, now_offset_ms: ClockOffset) -> Self {
+        self.now_offset_ms = now_offset_ms;
+        self
+    }
+
+    /// Attaches the platform [`PasteboardService`] so text expiration can optionally clear the OS
+    /// system clipboard when the expired item is still the active unmodified clipboard content.
+    pub fn with_pasteboard_service(
+        mut self,
+        pasteboard_service: Option<Arc<PasteboardService>>,
+    ) -> Self {
+        self.pasteboard_service = pasteboard_service;
+        self
+    }
+
     /// Wakes the background worker to drain pending `DELETE_PASTE_TASK` rows promptly.
     pub fn trigger_delete_drain(&self) {
         self.drain_notify.notify_one();
+    }
+
+    /// Signals that the host machine woke from sleep/suspend so wall-clock expiration deadlines
+    /// are re-evaluated immediately without waiting for paused monotonic timers to finish.
+    pub fn notify_system_wake(&self) {
+        self.wake_notify.notify_one();
     }
 
     /// Returns a shareable handle to wake the background delete drainer.
@@ -297,12 +636,25 @@ impl CleanScheduler {
         let paste_dao = self.paste_dao.clone();
         let task_dao = self.task_dao.clone();
         let config_manager = self.config_manager.clone();
+        let pasteboard_service = self.pasteboard_service.clone();
+        let clipboard_retry_backoffs = self.clipboard_retry_backoffs;
+        #[cfg(test)]
+        let now_offset_ms = self.now_offset_ms.clone();
         let clean_lock = self.clean_lock.clone();
         let drain_notify = self.drain_notify.clone();
+        let wake_notify = self.wake_notify.clone();
 
         let handle = tokio::spawn(async move {
             info!("CleanScheduler started");
+            let mut config_rx = config_manager.subscribe();
+            let mut paste_changes_rx = paste_dao.subscribe_changes();
+            let mut config_open = true;
+            let mut paste_changes_open = true;
+            let mut text_expiration_active = is_text_expiration_active(&config_manager);
             let mut next_tick = tokio::time::Instant::now();
+            let mut next_text_expiry: Option<tokio::time::Instant> = None;
+            let mut pending_clipboard_clear: Option<PendingClipboardClear> = None;
+
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => {
@@ -325,15 +677,121 @@ impl CleanScheduler {
                             _ => {}
                         }
                     }
+                    _ = wake_notify.notified() => {
+                        text_expiration_active = is_text_expiration_active(&config_manager);
+                        if !is_clear_system_clipboard_active(&config_manager) {
+                            pending_clipboard_clear = None;
+                        } else {
+                            // Re-check any pre-sleep deferred clipboard clear immediately on wake.
+                            retry_pending_clipboard_clear(
+                                &config_manager,
+                                pasteboard_service.as_ref(),
+                                &mut pending_clipboard_clear,
+                                clipboard_retry_backoffs,
+                            ).await;
+                        }
+                        if !text_expiration_active {
+                            next_text_expiry = None;
+                            continue;
+                        }
+                        next_text_expiry = run_text_expiry_cycle(
+                            &clean_lock,
+                            &paste_dao,
+                            &task_dao,
+                            &config_manager,
+                            pasteboard_service.as_ref(),
+                            &mut paste_changes_rx,
+                            &mut pending_clipboard_clear,
+                            clipboard_retry_backoffs,
+                            #[cfg(test)]
+                            &now_offset_ms,
+                        ).await;
+                    }
+                    changed = wait_config_change(config_open, &mut config_rx) => {
+                        if !changed {
+                            config_open = false;
+                            continue;
+                        }
+                        text_expiration_active = is_text_expiration_active(&config_manager);
+                        if !is_clear_system_clipboard_active(&config_manager) {
+                            pending_clipboard_clear = None;
+                        }
+                        if !text_expiration_active {
+                            next_text_expiry = None;
+                            continue;
+                        }
+                        next_text_expiry = run_text_expiry_cycle(
+                            &clean_lock,
+                            &paste_dao,
+                            &task_dao,
+                            &config_manager,
+                            pasteboard_service.as_ref(),
+                            &mut paste_changes_rx,
+                            &mut pending_clipboard_clear,
+                            clipboard_retry_backoffs,
+                            #[cfg(test)]
+                            &now_offset_ms,
+                        ).await;
+                    }
+                    changed = wait_paste_change(
+                        text_expiration_active && paste_changes_open,
+                        &mut paste_changes_rx,
+                    ) => {
+                        if !changed {
+                            paste_changes_open = false;
+                            continue;
+                        }
+                        next_text_expiry = run_text_expiry_cycle(
+                            &clean_lock,
+                            &paste_dao,
+                            &task_dao,
+                            &config_manager,
+                            pasteboard_service.as_ref(),
+                            &mut paste_changes_rx,
+                            &mut pending_clipboard_clear,
+                            clipboard_retry_backoffs,
+                            #[cfg(test)]
+                            &now_offset_ms,
+                        ).await;
+                    }
+                    _ = sleep_until_optional(next_text_expiry) => {
+                        next_text_expiry = run_text_expiry_cycle(
+                            &clean_lock,
+                            &paste_dao,
+                            &task_dao,
+                            &config_manager,
+                            pasteboard_service.as_ref(),
+                            &mut paste_changes_rx,
+                            &mut pending_clipboard_clear,
+                            clipboard_retry_backoffs,
+                            #[cfg(test)]
+                            &now_offset_ms,
+                        ).await;
+                    }
+                    _ = sleep_until_optional(pending_clipboard_clear.map(|p| p.next_attempt_at)) => {
+                        retry_pending_clipboard_clear(
+                            &config_manager,
+                            pasteboard_service.as_ref(),
+                            &mut pending_clipboard_clear,
+                            clipboard_retry_backoffs,
+                        ).await;
+                    }
                     _ = tokio::time::sleep_until(next_tick) => {
                         let _guard = clean_lock.lock().await;
                         let pdao = paste_dao.clone();
                         let tdao = task_dao.clone();
                         let cm = config_manager.clone();
+                        #[cfg(test)]
+                        let tick_offset = now_offset_ms.clone();
                         let tick_result = tokio::task::spawn_blocking(move || {
-                            let now = now_epoch_millis();
+                            #[cfg(test)]
+                            let now = current_scheduler_time_ms(&tick_offset);
+                            #[cfg(not(test))]
+                            let now = current_scheduler_time_ms();
                             let cfg = cm.current();
                             let empty_extra = PasteTaskExtraInfo::Base(Default::default());
+                            let mut expired_text_ids = Vec::new();
+                            let mut clear_clipboard = false;
                             if cfg.storage.expiration_cleanup.enabled
                                 || cfg.storage.threshold_cleanup.enabled
                             {
@@ -343,12 +801,17 @@ impl CleanScheduler {
                                     &empty_extra,
                                 )?;
                                 let _ = tdao.executing_task(clean_task_id);
-                                match run_paste_cleanup(&pdao, &cm, now) {
-                                    Ok(queued) => {
+                                match run_paste_cleanup_detailed(&pdao, &cm, now) {
+                                    Ok(outcome) => {
                                         let _ = tdao.success_task(clean_task_id, None);
-                                        if queued > 0 {
-                                            info!(queued, "Automatic paste cleanup queued deletions");
+                                        if outcome.queued_count > 0 {
+                                            info!(
+                                                queued = outcome.queued_count,
+                                                "Automatic paste cleanup queued deletions"
+                                            );
                                         }
+                                        expired_text_ids = outcome.expired_text_paste_ids;
+                                        clear_clipboard = outcome.clear_system_clipboard;
                                     }
                                     Err(err) => {
                                         let _ = tdao.failure_task(clean_task_id, false, None);
@@ -376,20 +839,51 @@ impl CleanScheduler {
                                 }
                             }
                             pdao.shrink_memory();
-                            Ok::<(), crosspaste_storage::Error>(())
+                            let observed_rev = pdao.database().paste_change_revision();
+                            #[cfg(test)]
+                            let after_now = current_scheduler_time_ms(&tick_offset);
+                            #[cfg(not(test))]
+                            let after_now = current_scheduler_time_ms();
+                            let next_delay =
+                                compute_next_text_expiry_delay(&pdao, &cm, after_now)?;
+                            Ok::<(Vec<i64>, bool, Option<Duration>, u64), crosspaste_storage::Error>((
+                                expired_text_ids,
+                                clear_clipboard,
+                                next_delay,
+                                observed_rev,
+                            ))
                         }).await;
 
-                        next_tick = match tick_result {
-                            Ok(Ok(())) => tokio::time::Instant::now() + CLEAN_INTERVAL,
+                        text_expiration_active = is_text_expiration_active(&config_manager);
+                        if !is_clear_system_clipboard_active(&config_manager) {
+                            pending_clipboard_clear = None;
+                        }
+                        match tick_result {
+                            Ok(Ok((expired_text_ids, clear_clipboard, next_delay, observed_rev))) => {
+                                if *paste_changes_rx.borrow() == observed_rev {
+                                    paste_changes_rx.borrow_and_update();
+                                }
+                                handle_expired_clipboard_clear(
+                                    clear_clipboard,
+                                    &expired_text_ids,
+                                    pasteboard_service.as_ref(),
+                                    &mut pending_clipboard_clear,
+                                    clipboard_retry_backoffs,
+                                )
+                                .await;
+                                next_text_expiry =
+                                    next_delay.map(|wait| tokio::time::Instant::now() + wait);
+                                next_tick = tokio::time::Instant::now() + CLEAN_INTERVAL;
+                            }
                             Ok(Err(err)) => {
                                 error!(%err, "Unexpected error in clean scheduler cycle");
-                                tokio::time::Instant::now() + ERROR_RETRY_INTERVAL
+                                next_tick = tokio::time::Instant::now() + ERROR_RETRY_INTERVAL;
                             }
                             Err(err) => {
                                 error!(%err, "Clean scheduler worker panicked");
-                                tokio::time::Instant::now() + ERROR_RETRY_INTERVAL
+                                next_tick = tokio::time::Instant::now() + ERROR_RETRY_INTERVAL;
                             }
-                        };
+                        }
                     }
                 }
             }
@@ -416,6 +910,201 @@ impl CleanScheduler {
         let _ = drain_delete_paste_tasks(&self.paste_dao, &self.task_dao);
         self.drain_notify.notify_one();
         Ok(queued.len() as u64)
+    }
+}
+
+fn is_text_expiration_active(config_manager: &ConfigManager) -> bool {
+    let cfg = config_manager.current();
+    cfg.storage.expiration_cleanup.enabled
+        && clamp_text_retention_minutes(cfg.storage.expiration_cleanup.text_retention_minutes) > 0
+}
+
+fn is_clear_system_clipboard_active(config_manager: &ConfigManager) -> bool {
+    let cfg = config_manager.current();
+    cfg.storage.expiration_cleanup.enabled
+        && clamp_text_retention_minutes(cfg.storage.expiration_cleanup.text_retention_minutes) > 0
+        && cfg.storage.expiration_cleanup.clear_system_clipboard
+}
+
+async fn handle_expired_clipboard_clear(
+    clear_clipboard: bool,
+    expired_ids: &[i64],
+    pasteboard_service: Option<&Arc<PasteboardService>>,
+    pending_clipboard_clear: &mut Option<PendingClipboardClear>,
+    retry_backoffs: &'static [Duration],
+) {
+    if !clear_clipboard || expired_ids.is_empty() {
+        return;
+    }
+    let Some(pb) = pasteboard_service else {
+        return;
+    };
+    match pb.clear_if_matches_paste_ids(expired_ids).await {
+        ClearClipboardAttempt::Cleared | ClearClipboardAttempt::NotMatchedOrChanged => {
+            if pending_clipboard_clear.is_some_and(|p| expired_ids.contains(&p.paste_id)) {
+                *pending_clipboard_clear = None;
+            }
+        }
+        ClearClipboardAttempt::RetryableFailure {
+            paste_id,
+            expected_change_count,
+        } => {
+            if let Some(&delay) = retry_backoffs.first() {
+                *pending_clipboard_clear = Some(PendingClipboardClear {
+                    paste_id,
+                    expected_change_count,
+                    attempts: 1,
+                    next_attempt_at: tokio::time::Instant::now() + delay,
+                });
+            }
+        }
+    }
+}
+
+async fn retry_pending_clipboard_clear(
+    config_manager: &ConfigManager,
+    pasteboard_service: Option<&Arc<PasteboardService>>,
+    pending_clipboard_clear: &mut Option<PendingClipboardClear>,
+    retry_backoffs: &'static [Duration],
+) {
+    let Some(pending) = pending_clipboard_clear.take() else {
+        return;
+    };
+    if !is_clear_system_clipboard_active(config_manager) {
+        return;
+    }
+    let Some(pb) = pasteboard_service else {
+        return;
+    };
+    match pb
+        .retry_clear_if_matches(pending.paste_id, pending.expected_change_count)
+        .await
+    {
+        ClearClipboardAttempt::Cleared | ClearClipboardAttempt::NotMatchedOrChanged => {}
+        ClearClipboardAttempt::RetryableFailure {
+            paste_id,
+            expected_change_count,
+        } => {
+            if let Some(&delay) = retry_backoffs.get(pending.attempts) {
+                *pending_clipboard_clear = Some(PendingClipboardClear {
+                    paste_id,
+                    expected_change_count,
+                    attempts: pending.attempts + 1,
+                    next_attempt_at: tokio::time::Instant::now() + delay,
+                });
+            } else {
+                warn!(
+                    paste_id,
+                    attempts = pending.attempts,
+                    "Exhausted bounded retries clearing expired system clipboard item"
+                );
+            }
+        }
+    }
+}
+
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(instant) => tokio::time::sleep_until(instant).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_config_change(
+    enabled: bool,
+    rx: &mut tokio::sync::watch::Receiver<(u64, crate::config::AppConfig)>,
+) -> bool {
+    if !enabled {
+        return std::future::pending().await;
+    }
+    rx.changed().await.is_ok()
+}
+
+async fn wait_paste_change(enabled: bool, rx: &mut tokio::sync::watch::Receiver<u64>) -> bool {
+    if !enabled {
+        return std::future::pending().await;
+    }
+    rx.changed().await.is_ok()
+}
+
+/// Runs one short-lived text expiration pass (soft-delete + immediate physical deletion + optional
+/// system clipboard clear) and returns the next exact deadline instant, or `None` when idle.
+#[allow(clippy::too_many_arguments)]
+async fn run_text_expiry_cycle(
+    clean_lock: &Arc<Mutex<()>>,
+    paste_dao: &Arc<SqlPasteDao>,
+    task_dao: &Arc<SqlTaskDao>,
+    config_manager: &Arc<ConfigManager>,
+    pasteboard_service: Option<&Arc<PasteboardService>>,
+    paste_changes_rx: &mut tokio::sync::watch::Receiver<u64>,
+    pending_clipboard_clear: &mut Option<PendingClipboardClear>,
+    retry_backoffs: &'static [Duration],
+    #[cfg(test)] now_offset_ms: &ClockOffset,
+) -> Option<tokio::time::Instant> {
+    let _guard = clean_lock.lock().await;
+    let pdao = paste_dao.clone();
+    let tdao = task_dao.clone();
+    let cm = config_manager.clone();
+    #[cfg(test)]
+    let cycle_offset = now_offset_ms.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let now = current_scheduler_time_ms(&cycle_offset);
+        #[cfg(not(test))]
+        let now = current_scheduler_time_ms();
+        let clear_clipboard = cm
+            .current()
+            .storage
+            .expiration_cleanup
+            .clear_system_clipboard;
+        let expired_ids = run_text_expiration_cleanup(&pdao, &cm, now)?;
+        if !expired_ids.is_empty() {
+            let reclaimed = drain_delete_paste_tasks(&pdao, &tdao)?;
+            info!(
+                expired = expired_ids.len(),
+                reclaimed, "Text expiration cleanup removed expired items"
+            );
+        }
+        let observed_rev = pdao.database().paste_change_revision();
+        #[cfg(test)]
+        let after_now = current_scheduler_time_ms(&cycle_offset);
+        #[cfg(not(test))]
+        let after_now = current_scheduler_time_ms();
+        let next_delay = compute_next_text_expiry_delay(&pdao, &cm, after_now)?;
+        Ok::<(Vec<i64>, bool, Option<Duration>, u64), crosspaste_storage::Error>((
+            expired_ids,
+            clear_clipboard,
+            next_delay,
+            observed_rev,
+        ))
+    })
+    .await;
+
+    match result {
+        Ok(Ok((expired_ids, clear_clipboard, next_delay, observed_rev))) => {
+            // Only mark our observed revision as seen so any concurrent insert after
+            // `observed_rev` still wakes the scheduler on the next select iteration.
+            if *paste_changes_rx.borrow() == observed_rev {
+                paste_changes_rx.borrow_and_update();
+            }
+            handle_expired_clipboard_clear(
+                clear_clipboard,
+                &expired_ids,
+                pasteboard_service,
+                pending_clipboard_clear,
+                retry_backoffs,
+            )
+            .await;
+            next_delay.map(|wait| tokio::time::Instant::now() + wait)
+        }
+        Ok(Err(err)) => {
+            error!(%err, "Error in text expiration cleanup cycle");
+            Some(tokio::time::Instant::now() + ERROR_RETRY_INTERVAL)
+        }
+        Err(err) => {
+            error!(%err, "Text expiration cleanup task panicked");
+            Some(tokio::time::Instant::now() + ERROR_RETRY_INTERVAL)
+        }
     }
 }
 
@@ -1427,5 +2116,858 @@ mod tests {
         );
         coord.abort_all();
         assert!(coord.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn text_retention_options_include_short_presets_and_reduce_custom_minutes() {
+        assert_eq!(TEXT_RETENTION_OPTIONS[0].minutes, 0);
+        assert_eq!(TEXT_RETENTION_OPTIONS[0].unit_key, "forever");
+        assert!(TEXT_RETENTION_OPTIONS.iter().any(|o| o.minutes == 1));
+        assert!(TEXT_RETENTION_OPTIONS.iter().any(|o| o.minutes == 5));
+        assert!(TEXT_RETENTION_OPTIONS.iter().any(|o| o.minutes == 30));
+
+        assert_eq!(
+            text_retention_option_for_minutes(-10),
+            TEXT_RETENTION_OPTIONS[0]
+        );
+        assert_eq!(
+            text_retention_option_for_minutes(999_999),
+            TextRetentionOption {
+                minutes: MAX_TEXT_RETENTION_MINUTES,
+                quantity: 1,
+                unit_key: "year",
+            }
+        );
+        assert_eq!(
+            text_retention_option_for_minutes(7),
+            TextRetentionOption {
+                minutes: 7,
+                quantity: 7,
+                unit_key: "minute",
+            }
+        );
+        assert_eq!(
+            text_retention_option_for_minutes(120),
+            TextRetentionOption {
+                minutes: 120,
+                quantity: 2,
+                unit_key: "hour",
+            }
+        );
+        assert_eq!(
+            text_retention_option_for_minutes(2_880),
+            TextRetentionOption {
+                minutes: 2_880,
+                quantity: 2,
+                unit_key: "day",
+            }
+        );
+
+        let with_custom = text_retention_options_for_value(7);
+        assert_eq!(with_custom.len(), TEXT_RETENTION_OPTIONS.len() + 1);
+        assert!(
+            with_custom
+                .windows(2)
+                .all(|pair| pair[0].minutes < pair[1].minutes)
+        );
+        assert!(with_custom.iter().any(|o| o.minutes == 7));
+        assert_eq!(
+            text_retention_options_for_value(5).len(),
+            TEXT_RETENTION_OPTIONS.len()
+        );
+    }
+
+    #[test]
+    fn text_expiration_respects_minute_boundaries_types_and_tag_protection() {
+        let now = 1_700_000_000_000i64;
+        let mut cfg = AppConfig::default();
+        cfg.storage.expiration_cleanup.enabled = true;
+        cfg.storage.expiration_cleanup.text_retention_minutes = 5;
+        cfg.storage.threshold_cleanup.enabled = false;
+        let f = Fixture::new(cfg);
+
+        // Exact boundary: age == 5 minutes -> expires; age == 5 minutes - 1 ms -> kept.
+        let exact_expired_text = f.insert_item(PasteType::TEXT, 6, now - 5 * MILLIS_PER_MINUTE);
+        let just_under_text = f.insert_item(PasteType::TEXT, 6, now - 5 * MILLIS_PER_MINUTE + 1);
+        // 6-digit 2FA codes become PasteType::COLOR; browser/mail text becomes HTML/RTF; magic links become URL.
+        let expired_color_2fa = f.insert_item(PasteType::COLOR, 6, now - 6 * MILLIS_PER_MINUTE);
+        let expired_html = f.insert_item(PasteType::HTML, 12, now - 6 * MILLIS_PER_MINUTE);
+        let expired_rtf = f.insert_item(PasteType::RTF, 12, now - 6 * MILLIS_PER_MINUTE);
+        let expired_url = f.insert_item(PasteType::URL, 24, now - 6 * MILLIS_PER_MINUTE);
+        // Tagged text is strictly protected even when older than retention.
+        let tagged_old_text = f.insert_item(PasteType::TEXT, 6, now - 60 * MILLIS_PER_MINUTE);
+        let tag_id = f.tag_dao.create_paste_tag("Favorite", 0xFF00AA).unwrap();
+        f.tag_dao
+            .switch_pin_paste_tag(tagged_old_text, tag_id)
+            .unwrap();
+        // Images & files are governed only by their own day-based retention, never by text retention.
+        let fresh_img = f.insert_item(PasteType::IMAGE, 100, now - 60 * MILLIS_PER_MINUTE);
+        let fresh_file = f.insert_item(PasteType::FILE, 200, now - 60 * MILLIS_PER_MINUTE);
+        // Loading text row must not be prematurely expired.
+        let loading_paste = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: Some(PasteItem::Text(create::text(
+                Vec::new(),
+                "loading".into(),
+                None,
+            ))),
+            size: 7,
+            hash: "h-loading-text".into(),
+            create_time: now - 60 * MILLIS_PER_MINUTE,
+            paste_state: paste_state::LOADING,
+            ..PasteData::default()
+        };
+        let loading_id = f
+            .paste_dao
+            .create_paste_data(&loading_paste, Some(paste_state::LOADING))
+            .unwrap();
+
+        let expired_ids =
+            run_text_expiration_cleanup(&f.paste_dao, &f.config_manager, now).unwrap();
+        assert_eq!(expired_ids.len(), 5);
+        for id in [
+            exact_expired_text,
+            expired_color_2fa,
+            expired_html,
+            expired_rtf,
+            expired_url,
+        ] {
+            assert!(expired_ids.contains(&id), "expected paste {id} to expire");
+            assert!(f.paste_dao.get_no_delete_paste_data(id).unwrap().is_none());
+        }
+        for kept in [
+            just_under_text,
+            tagged_old_text,
+            fresh_img,
+            fresh_file,
+            loading_id,
+        ] {
+            assert!(
+                f.paste_dao
+                    .get_no_delete_paste_data(kept)
+                    .unwrap()
+                    .is_some(),
+                "expected paste {kept} to be preserved"
+            );
+        }
+
+        // Next deadline points cleanly to `just_under_text` (1ms remaining, clamped to MIN_TEXT_EXPIRY_SLEEP).
+        let delay = compute_next_text_expiry_delay(&f.paste_dao, &f.config_manager, now).unwrap();
+        assert_eq!(delay, Some(MIN_TEXT_EXPIRY_SLEEP));
+    }
+
+    #[test]
+    fn text_expiration_is_noop_when_disabled_or_zero_and_idle_delay_is_none() {
+        let now = 1_700_000_000_000i64;
+        let mut cfg = AppConfig::default();
+        cfg.storage.expiration_cleanup.enabled = true;
+        cfg.storage.expiration_cleanup.text_retention_minutes = 0;
+        let f = Fixture::new(cfg);
+        let old_text = f.insert_item(PasteType::TEXT, 10, now - 30 * MILLIS_PER_DAY);
+
+        assert!(
+            run_text_expiration_cleanup(&f.paste_dao, &f.config_manager, now)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            compute_next_text_expiry_delay(&f.paste_dao, &f.config_manager, now).unwrap(),
+            None
+        );
+        assert!(
+            f.paste_dao
+                .get_no_delete_paste_data(old_text)
+                .unwrap()
+                .is_some()
+        );
+
+        // Master switch off disables text expiration even if textRetentionMinutes > 0.
+        f.config_manager
+            .update(|c| {
+                c.storage.expiration_cleanup.enabled = false;
+                c.storage.expiration_cleanup.text_retention_minutes = 1;
+            })
+            .unwrap();
+        assert!(
+            run_text_expiration_cleanup(&f.paste_dao, &f.config_manager, now)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            compute_next_text_expiry_delay(&f.paste_dao, &f.config_manager, now).unwrap(),
+            None
+        );
+
+        // When enabled with no untagged text candidates (only tagged), next delay is None (zero polling).
+        let tag_id = f.tag_dao.create_paste_tag("Keep", 0x112233).unwrap();
+        f.tag_dao.switch_pin_paste_tag(old_text, tag_id).unwrap();
+        f.config_manager
+            .update(|c| {
+                c.storage.expiration_cleanup.enabled = true;
+                c.storage.expiration_cleanup.text_retention_minutes = 1;
+            })
+            .unwrap();
+        assert_eq!(
+            compute_next_text_expiry_delay(&f.paste_dao, &f.config_manager, now).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clean_scheduler_wakes_on_config_change_purges_fts_and_clears_matching_clipboard_only()
+    {
+        use crate::paste::paste_release_service::PasteReleaseService;
+        use crate::paste::pasteboard_service::{PasteboardConfig, PasteboardService};
+        use crate::paste::plugin::type_plugin::PasteWriteScope;
+        use crate::paste::source_exclusion::DesktopSourceExclusionService;
+        use crate::paste::transferable_consumer::TransferableConsumer;
+        use crate::paste::transferable_producer::TransferableProducer;
+        use crosspaste_platform::pasteboard::{
+            ActiveApp, ClearClipboardOutcome, Pasteboard, PasteboardChange, PasteboardContents,
+            RemoteSource, Representation,
+        };
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+        struct MockPasteboard {
+            count: AtomicI64,
+            cleared_calls: AtomicUsize,
+            contents: StdMutex<Option<PasteboardContents>>,
+        }
+
+        impl MockPasteboard {
+            fn new() -> Self {
+                Self {
+                    count: AtomicI64::new(10),
+                    cleared_calls: AtomicUsize::new(0),
+                    contents: StdMutex::new(None),
+                }
+            }
+
+            fn simulate_external_copy(&self, text: &str) -> i64 {
+                *self.contents.lock().unwrap() = Some(PasteboardContents {
+                    representations: vec![Representation::Text(text.to_owned())],
+                });
+                self.count.fetch_add(1, Ordering::SeqCst) + 1
+            }
+        }
+
+        impl Pasteboard for MockPasteboard {
+            fn change_count(&self) -> i64 {
+                self.count.load(Ordering::SeqCst)
+            }
+
+            fn change(&self, _known: i64) -> PasteboardChange {
+                PasteboardChange {
+                    change_count: self.change_count(),
+                    remote: RemoteSource::Local,
+                    from_crosspaste: false,
+                    concealed: false,
+                    types: Vec::new(),
+                }
+            }
+
+            fn read(&self) -> Option<PasteboardContents> {
+                self.contents.lock().unwrap().clone()
+            }
+
+            fn active_app(&self) -> Option<ActiveApp> {
+                None
+            }
+
+            fn write(&self, contents: &PasteboardContents, _local_only: bool) -> Option<i64> {
+                *self.contents.lock().unwrap() = Some(contents.clone());
+                Some(self.count.fetch_add(1, Ordering::SeqCst) + 1)
+            }
+
+            fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
+                if self
+                    .count
+                    .compare_exchange(
+                        expected_change_count,
+                        expected_change_count + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    self.cleared_calls.fetch_add(1, Ordering::SeqCst);
+                    *self.contents.lock().unwrap() = None;
+                    ClearClipboardOutcome::Cleared(expected_change_count + 1)
+                } else {
+                    ClearClipboardOutcome::Changed
+                }
+            }
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.storage.expiration_cleanup.enabled = true;
+        cfg.storage.expiration_cleanup.text_retention_minutes = 0; // start disabled
+        cfg.storage.expiration_cleanup.clear_system_clipboard = true;
+        cfg.storage.threshold_cleanup.enabled = false;
+        let f = Fixture::new(cfg);
+
+        let mock_pb = Arc::new(MockPasteboard::new());
+        let release = Arc::new(PasteReleaseService::new(
+            f.paste_dao.clone(),
+            f.provider.clone(),
+            Vec::new(),
+        ));
+        let consumer = Arc::new(TransferableConsumer::new(
+            "local".into(),
+            f.paste_dao.clone(),
+            release,
+            Vec::new(),
+        ));
+        let producer = Arc::new(TransferableProducer::new(vec![Arc::new(
+            crate::paste::plugin::type_plugin::DesktopTextTypePlugin,
+        )]));
+        let pb_service = Arc::new(PasteboardService::new(
+            mock_pb.clone(),
+            consumer,
+            producer,
+            DesktopSourceExclusionService::default(),
+            PasteboardConfig {
+                enable_pasteboard_listening: true,
+                last_pasteboard_change_count: 10,
+                paste_write_scope: PasteWriteScope::PrimaryCategory,
+                content_types: Default::default(),
+            },
+        ));
+
+        let now = now_epoch_millis();
+        let secret_item = PasteItem::Text(create::text(Vec::new(), "otp994821".into(), None));
+        let secret_paste = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: Some(secret_item.clone()),
+            size: 9,
+            hash: "h-otp994821".into(),
+            create_time: now - 2 * MILLIS_PER_MINUTE,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let secret_id = f
+            .paste_dao
+            .create_paste_data(&secret_paste, Some(paste_state::LOADED))
+            .unwrap();
+        assert!(
+            pb_service
+                .try_write_pasteboard_item_with_id(Some(secret_id), &secret_item, true)
+                .await
+        );
+        assert!(mock_pb.read().is_some());
+
+        let mut scheduler = CleanScheduler::new(
+            f.paste_dao.clone(),
+            f.task_dao.clone(),
+            f.config_manager.clone(),
+        )
+        .with_pasteboard_service(Some(pb_service.clone()));
+        scheduler.start();
+
+        // Enable 1-minute text expiration dynamically; scheduler wakes immediately via config watch.
+        f.config_manager
+            .update(|c| {
+                c.storage.expiration_cleanup.text_retention_minutes = 1;
+            })
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let gone_active = f
+                .paste_dao
+                .get_no_delete_paste_data(secret_id)
+                .unwrap()
+                .is_none();
+            let gone_deleted = f
+                .paste_dao
+                .get_delete_paste_data(secret_id)
+                .unwrap()
+                .is_none();
+            let cleared = mock_pb.cleared_calls.load(Ordering::SeqCst) == 1;
+            if gone_active && gone_deleted && cleared {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected expired text to be physically purged and clipboard cleared"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(mock_pb.read().is_none());
+        // Verify FTS5 index was also purged.
+        let fts_hits = f
+            .paste_dao
+            .search_paste_data(&crosspaste_storage::paste::PasteSearch::new(
+                vec!["otp994821".into()],
+                10,
+            ))
+            .unwrap();
+        assert!(fts_hits.is_empty());
+
+        // Now insert another expired item, write it to clipboard, then simulate user copying new
+        // content externally: history must expire, but the newer OS clipboard MUST NOT be cleared.
+        let second_item = PasteItem::Text(create::text(Vec::new(), "otp111222".into(), None));
+        let second_paste = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: Some(second_item.clone()),
+            size: 9,
+            hash: "h-otp111222".into(),
+            create_time: now_epoch_millis() - 2 * MILLIS_PER_MINUTE,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let second_id = f
+            .paste_dao
+            .create_paste_data(&second_paste, Some(paste_state::LOADED))
+            .unwrap();
+        assert!(
+            pb_service
+                .try_write_pasteboard_item_with_id(Some(second_id), &second_item, true)
+                .await
+        );
+        mock_pb.simulate_external_copy("brand-new-user-copy");
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if f.paste_dao
+                .get_no_delete_paste_data(second_id)
+                .unwrap()
+                .is_none()
+                && f.paste_dao
+                    .get_delete_paste_data(second_id)
+                    .unwrap()
+                    .is_none()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "expected second expired text to be purged via paste_changes wakeup"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(mock_pb.cleared_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            mock_pb.read().unwrap().representations,
+            vec![Representation::Text("brand-new-user-copy".into())]
+        );
+
+        scheduler.stop().await;
+    }
+
+    #[tokio::test]
+    async fn clean_scheduler_system_wake_immediately_expires_items_past_wall_clock() {
+        use crate::paste::paste_release_service::PasteReleaseService;
+        use crate::paste::pasteboard_service::{PasteboardConfig, PasteboardService};
+        use crate::paste::plugin::type_plugin::PasteWriteScope;
+        use crate::paste::source_exclusion::DesktopSourceExclusionService;
+        use crate::paste::transferable_consumer::TransferableConsumer;
+        use crate::paste::transferable_producer::TransferableProducer;
+        use crosspaste_platform::pasteboard::{
+            ActiveApp, ClearClipboardOutcome, Pasteboard, PasteboardChange, PasteboardContents,
+            RemoteSource,
+        };
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+        struct WakeMockPasteboard {
+            count: AtomicI64,
+            cleared_calls: AtomicUsize,
+            contents: StdMutex<Option<PasteboardContents>>,
+        }
+
+        impl Pasteboard for WakeMockPasteboard {
+            fn change_count(&self) -> i64 {
+                self.count.load(Ordering::SeqCst)
+            }
+            fn change(&self, _known: i64) -> PasteboardChange {
+                PasteboardChange {
+                    change_count: self.change_count(),
+                    remote: RemoteSource::Local,
+                    from_crosspaste: false,
+                    concealed: false,
+                    types: Vec::new(),
+                }
+            }
+            fn read(&self) -> Option<PasteboardContents> {
+                self.contents.lock().unwrap().clone()
+            }
+            fn active_app(&self) -> Option<ActiveApp> {
+                None
+            }
+            fn write(&self, contents: &PasteboardContents, _local_only: bool) -> Option<i64> {
+                *self.contents.lock().unwrap() = Some(contents.clone());
+                Some(self.count.fetch_add(1, Ordering::SeqCst) + 1)
+            }
+            fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
+                if self
+                    .count
+                    .compare_exchange(
+                        expected_change_count,
+                        expected_change_count + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    self.cleared_calls.fetch_add(1, Ordering::SeqCst);
+                    *self.contents.lock().unwrap() = None;
+                    ClearClipboardOutcome::Cleared(expected_change_count + 1)
+                } else {
+                    ClearClipboardOutcome::Changed
+                }
+            }
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.storage.expiration_cleanup.enabled = true;
+        cfg.storage.expiration_cleanup.text_retention_minutes = 1;
+        cfg.storage.expiration_cleanup.clear_system_clipboard = true;
+        cfg.storage.threshold_cleanup.enabled = false;
+        let f = Fixture::new(cfg);
+
+        let mock_pb = Arc::new(WakeMockPasteboard {
+            count: AtomicI64::new(10),
+            cleared_calls: AtomicUsize::new(0),
+            contents: StdMutex::new(None),
+        });
+        let release = Arc::new(PasteReleaseService::new(
+            f.paste_dao.clone(),
+            f.provider.clone(),
+            Vec::new(),
+        ));
+        let consumer = Arc::new(TransferableConsumer::new(
+            "local".into(),
+            f.paste_dao.clone(),
+            release,
+            Vec::new(),
+        ));
+        let producer = Arc::new(TransferableProducer::new(vec![Arc::new(
+            crate::paste::plugin::type_plugin::DesktopTextTypePlugin,
+        )]));
+        let pb_service = Arc::new(PasteboardService::new(
+            mock_pb.clone(),
+            consumer,
+            producer,
+            DesktopSourceExclusionService::default(),
+            PasteboardConfig {
+                enable_pasteboard_listening: true,
+                last_pasteboard_change_count: 10,
+                paste_write_scope: PasteWriteScope::PrimaryCategory,
+                content_types: Default::default(),
+            },
+        ));
+
+        // Create a fresh item (~50s remaining before expiry) so the scheduler arms a long
+        // monotonic timer.
+        let now = now_epoch_millis();
+        let item = PasteItem::Text(create::text(Vec::new(), "wake-otp-778899".into(), None));
+        let paste = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: Some(item.clone()),
+            size: 15,
+            hash: "h-wake-otp".into(),
+            create_time: now - 10_000,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let paste_id = f
+            .paste_dao
+            .create_paste_data(&paste, Some(paste_state::LOADED))
+            .unwrap();
+        assert!(
+            pb_service
+                .try_write_pasteboard_item_with_id(Some(paste_id), &item, true)
+                .await
+        );
+
+        let clock_offset = Arc::new(AtomicI64::new(0));
+        let mut scheduler = CleanScheduler::new(
+            f.paste_dao.clone(),
+            f.task_dao.clone(),
+            f.config_manager.clone(),
+        )
+        .with_pasteboard_service(Some(pb_service))
+        .with_clock_offset(clock_offset.clone());
+        scheduler.start();
+        // Give the initial tick a moment to arm the ~50s monotonic deadline.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            f.paste_dao
+                .get_no_delete_paste_data(paste_id)
+                .unwrap()
+                .is_some()
+        );
+
+        // Simulate OS suspend/resume where wall clock advanced by 5 minutes while the paused
+        // monotonic timer still has ~50s left and no DB/config events occur.
+        clock_offset.store(5 * MILLIS_PER_MINUTE, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            f.paste_dao
+                .get_no_delete_paste_data(paste_id)
+                .unwrap()
+                .is_some(),
+            "monotonic timer alone should still be sleeping before wake notification"
+        );
+
+        scheduler.notify_system_wake();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let gone = f
+                .paste_dao
+                .get_no_delete_paste_data(paste_id)
+                .unwrap()
+                .is_none()
+                && f.paste_dao
+                    .get_delete_paste_data(paste_id)
+                    .unwrap()
+                    .is_none();
+            if gone && mock_pb.cleared_calls.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "notify_system_wake should immediately purge wall-clock expired text and clear clipboard"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(mock_pb.read().is_none());
+        scheduler.stop().await;
+    }
+
+    #[tokio::test]
+    async fn clean_scheduler_retries_transient_clipboard_clear_and_aborts_if_superseded() {
+        use crate::paste::paste_release_service::PasteReleaseService;
+        use crate::paste::pasteboard_service::{PasteboardConfig, PasteboardService};
+        use crate::paste::plugin::type_plugin::PasteWriteScope;
+        use crate::paste::source_exclusion::DesktopSourceExclusionService;
+        use crate::paste::transferable_consumer::TransferableConsumer;
+        use crate::paste::transferable_producer::TransferableProducer;
+        use crosspaste_platform::pasteboard::{
+            ActiveApp, ClearClipboardOutcome, Pasteboard, PasteboardChange, PasteboardContents,
+            RemoteSource, Representation,
+        };
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+        static FAST_BACKOFFS: &[Duration] = &[
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        ];
+
+        struct FlakyPasteboard {
+            count: AtomicI64,
+            transient_failures_left: AtomicUsize,
+            clear_attempts: AtomicUsize,
+            cleared_calls: AtomicUsize,
+            contents: StdMutex<Option<PasteboardContents>>,
+        }
+
+        impl FlakyPasteboard {
+            fn simulate_external_copy(&self, text: &str) -> i64 {
+                *self.contents.lock().unwrap() = Some(PasteboardContents {
+                    representations: vec![Representation::Text(text.to_owned())],
+                });
+                self.count.fetch_add(1, Ordering::SeqCst) + 1
+            }
+        }
+
+        impl Pasteboard for FlakyPasteboard {
+            fn change_count(&self) -> i64 {
+                self.count.load(Ordering::SeqCst)
+            }
+            fn change(&self, _known: i64) -> PasteboardChange {
+                PasteboardChange {
+                    change_count: self.change_count(),
+                    remote: RemoteSource::Local,
+                    from_crosspaste: false,
+                    concealed: false,
+                    types: Vec::new(),
+                }
+            }
+            fn read(&self) -> Option<PasteboardContents> {
+                self.contents.lock().unwrap().clone()
+            }
+            fn active_app(&self) -> Option<ActiveApp> {
+                None
+            }
+            fn write(&self, contents: &PasteboardContents, _local_only: bool) -> Option<i64> {
+                *self.contents.lock().unwrap() = Some(contents.clone());
+                Some(self.count.fetch_add(1, Ordering::SeqCst) + 1)
+            }
+            fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
+                self.clear_attempts.fetch_add(1, Ordering::SeqCst);
+                if self.count.load(Ordering::SeqCst) != expected_change_count {
+                    return ClearClipboardOutcome::Changed;
+                }
+                let mut remaining = self.transient_failures_left.load(Ordering::SeqCst);
+                while remaining > 0 {
+                    match self.transient_failures_left.compare_exchange(
+                        remaining,
+                        remaining - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return ClearClipboardOutcome::TemporaryFailure,
+                        Err(actual) => remaining = actual,
+                    }
+                }
+                if self
+                    .count
+                    .compare_exchange(
+                        expected_change_count,
+                        expected_change_count + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    self.cleared_calls.fetch_add(1, Ordering::SeqCst);
+                    *self.contents.lock().unwrap() = None;
+                    ClearClipboardOutcome::Cleared(expected_change_count + 1)
+                } else {
+                    ClearClipboardOutcome::Changed
+                }
+            }
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.storage.expiration_cleanup.enabled = true;
+        cfg.storage.expiration_cleanup.text_retention_minutes = 1;
+        cfg.storage.expiration_cleanup.clear_system_clipboard = true;
+        cfg.storage.threshold_cleanup.enabled = false;
+        let f = Fixture::new(cfg);
+
+        // Part 1: first two OS clear attempts fail transiently (e.g. Windows clipboard lock),
+        // third attempt succeeds once unlocked even though the DB row is already purged.
+        let mock_pb = Arc::new(FlakyPasteboard {
+            count: AtomicI64::new(10),
+            transient_failures_left: AtomicUsize::new(2),
+            clear_attempts: AtomicUsize::new(0),
+            cleared_calls: AtomicUsize::new(0),
+            contents: StdMutex::new(None),
+        });
+        let release = Arc::new(PasteReleaseService::new(
+            f.paste_dao.clone(),
+            f.provider.clone(),
+            Vec::new(),
+        ));
+        let consumer = Arc::new(TransferableConsumer::new(
+            "local".into(),
+            f.paste_dao.clone(),
+            release,
+            Vec::new(),
+        ));
+        let producer = Arc::new(TransferableProducer::new(vec![Arc::new(
+            crate::paste::plugin::type_plugin::DesktopTextTypePlugin,
+        )]));
+        let pb_service = Arc::new(PasteboardService::new(
+            mock_pb.clone(),
+            consumer,
+            producer,
+            DesktopSourceExclusionService::default(),
+            PasteboardConfig {
+                enable_pasteboard_listening: true,
+                last_pasteboard_change_count: 10,
+                paste_write_scope: PasteWriteScope::PrimaryCategory,
+                content_types: Default::default(),
+            },
+        ));
+
+        let item1 = PasteItem::Text(create::text(Vec::new(), "retry-otp-1".into(), None));
+        let paste1 = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: Some(item1.clone()),
+            size: 11,
+            hash: "h-retry-otp-1".into(),
+            create_time: now_epoch_millis() - 2 * MILLIS_PER_MINUTE,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let id1 = f
+            .paste_dao
+            .create_paste_data(&paste1, Some(paste_state::LOADED))
+            .unwrap();
+        assert!(
+            pb_service
+                .try_write_pasteboard_item_with_id(Some(id1), &item1, true)
+                .await
+        );
+
+        let mut scheduler = CleanScheduler::new(
+            f.paste_dao.clone(),
+            f.task_dao.clone(),
+            f.config_manager.clone(),
+        )
+        .with_pasteboard_service(Some(pb_service.clone()))
+        .with_clipboard_retry_backoffs(FAST_BACKOFFS);
+        scheduler.start();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if mock_pb.cleared_calls.load(Ordering::SeqCst) == 1
+                && f.paste_dao.get_no_delete_paste_data(id1).unwrap().is_none()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected bounded retries to clear clipboard after transient failures"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(mock_pb.clear_attempts.load(Ordering::SeqCst), 3);
+        assert!(mock_pb.read().is_none());
+
+        // Part 2: transient failure followed by a new user copy before retry must stop retrying
+        // and leave the newer user copy untouched.
+        mock_pb.transient_failures_left.store(5, Ordering::SeqCst);
+        let attempts_before = mock_pb.clear_attempts.load(Ordering::SeqCst);
+        let item2 = PasteItem::Text(create::text(Vec::new(), "retry-otp-2".into(), None));
+        let paste2 = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: Some(item2.clone()),
+            size: 11,
+            hash: "h-retry-otp-2".into(),
+            create_time: now_epoch_millis() - 2 * MILLIS_PER_MINUTE,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let id2 = f
+            .paste_dao
+            .create_paste_data(&paste2, Some(paste_state::LOADED))
+            .unwrap();
+        assert!(
+            pb_service
+                .try_write_pasteboard_item_with_id(Some(id2), &item2, true)
+                .await
+        );
+
+        let wait_first_attempt = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if mock_pb.clear_attempts.load(Ordering::SeqCst) > attempts_before {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < wait_first_attempt);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        mock_pb.simulate_external_copy("user-copied-newer-content");
+
+        // Wait past the backoff window and verify the retry aborted cleanly as Changed.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(mock_pb.cleared_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            mock_pb.read().unwrap().representations,
+            vec![Representation::Text("user-copied-newer-content".into())]
+        );
+
+        scheduler.stop().await;
     }
 }

@@ -304,7 +304,9 @@ pub use shortcuts::{
 };
 pub use storage::{
     CleanTimeOptionViewModel, ExportRequest, ExportResult, ImportResult,
-    StorageStatisticsViewModel, TransferProgressListener, clean_time_options, format_storage_bytes,
+    StorageStatisticsViewModel, TextRetentionOptionViewModel, TransferProgressListener,
+    clean_time_options, format_storage_bytes, text_retention_options,
+    text_retention_options_for_selection,
 };
 pub use sync_progress::{
     PasteSyncProgressItem, SyncProgressListener, SyncProgressService, SyncProgressSnapshot,

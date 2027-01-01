@@ -207,6 +207,8 @@ pub struct SettingsSnapshot {
     pub enable_expiration_cleanup: bool,
     pub image_clean_time_index: i32,
     pub file_clean_time_index: i32,
+    pub text_retention_minutes: i32,
+    pub clear_system_clipboard_on_expire: bool,
     pub enable_threshold_cleanup: bool,
     pub max_storage_mib: i64,
     pub cleanup_percentage: i32,
@@ -276,6 +278,8 @@ pub struct SettingsPatch {
     pub enable_expiration_cleanup: Option<bool>,
     pub image_clean_time_index: Option<i32>,
     pub file_clean_time_index: Option<i32>,
+    pub text_retention_minutes: Option<i32>,
+    pub clear_system_clipboard_on_expire: Option<bool>,
     pub enable_threshold_cleanup: Option<bool>,
     pub max_storage_mib: Option<i64>,
     pub cleanup_percentage: Option<i32>,
@@ -441,6 +445,17 @@ impl SettingsService {
                 "max_storage_mib must be at least 256".into(),
             ));
         }
+        if let Some(v) = patch.text_retention_minutes
+            && !(crosspaste_app::clean::MIN_TEXT_RETENTION_MINUTES
+                ..=crosspaste_app::clean::MAX_TEXT_RETENTION_MINUTES)
+                .contains(&v)
+        {
+            return Err(UiError::InvalidInput(format!(
+                "text_retention_minutes must be between {} and {}",
+                crosspaste_app::clean::MIN_TEXT_RETENTION_MINUTES,
+                crosspaste_app::clean::MAX_TEXT_RETENTION_MINUTES
+            )));
+        }
         if let Some(ref v) = patch.proxy_port {
             let trimmed = v.trim();
             if !trimmed.is_empty() && !is_valid_proxy_port(trimmed) {
@@ -508,6 +523,8 @@ impl SettingsService {
             || patch.enable_expiration_cleanup.is_some()
             || patch.image_clean_time_index.is_some()
             || patch.file_clean_time_index.is_some()
+            || patch.text_retention_minutes.is_some()
+            || patch.clear_system_clipboard_on_expire.is_some()
             || patch.enable_threshold_cleanup.is_some()
             || patch.max_storage_mib.is_some()
             || patch.cleanup_percentage.is_some()
@@ -578,6 +595,8 @@ impl SettingsService {
             enable_expiration_cleanup,
             image_clean_time_index,
             file_clean_time_index,
+            text_retention_minutes,
+            clear_system_clipboard_on_expire,
             enable_threshold_cleanup,
             max_storage_mib,
             cleanup_percentage,
@@ -755,6 +774,13 @@ impl SettingsService {
                     (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
                 );
                 cfg.storage.expiration_cleanup.file_clean_time_index = clamped;
+            }
+            if let Some(v) = text_retention_minutes {
+                cfg.storage.expiration_cleanup.text_retention_minutes =
+                    crosspaste_app::clean::clamp_text_retention_minutes(v);
+            }
+            if let Some(v) = clear_system_clipboard_on_expire {
+                cfg.storage.expiration_cleanup.clear_system_clipboard = v;
             }
             if let Some(v) = enable_threshold_cleanup {
                 cfg.storage.threshold_cleanup.enabled = v;
@@ -1140,6 +1166,10 @@ fn snapshot_from_config(
         enable_expiration_cleanup: cfg.storage.expiration_cleanup.enabled,
         image_clean_time_index: cfg.storage.expiration_cleanup.image_clean_time_index,
         file_clean_time_index: cfg.storage.expiration_cleanup.file_clean_time_index,
+        text_retention_minutes: crosspaste_app::clean::clamp_text_retention_minutes(
+            cfg.storage.expiration_cleanup.text_retention_minutes,
+        ),
+        clear_system_clipboard_on_expire: cfg.storage.expiration_cleanup.clear_system_clipboard,
         enable_threshold_cleanup: cfg.storage.threshold_cleanup.enabled,
         max_storage_mib: cfg.storage.threshold_cleanup.max_storage_mib,
         cleanup_percentage: cfg.storage.threshold_cleanup.cleanup_percentage,
@@ -1231,6 +1261,30 @@ mod tests {
             ..Default::default()
         });
         assert!(matches!(invalid, Err(UiError::InvalidInput(_))));
+
+        assert!(matches!(
+            service.update(SettingsPatch {
+                text_retention_minutes: Some(-1),
+                ..Default::default()
+            }),
+            Err(UiError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            service.update(SettingsPatch {
+                text_retention_minutes: Some(crosspaste_app::clean::MAX_TEXT_RETENTION_MINUTES + 1),
+                ..Default::default()
+            }),
+            Err(UiError::InvalidInput(_))
+        ));
+        let text_updated = service
+            .update(SettingsPatch {
+                text_retention_minutes: Some(5),
+                clear_system_clipboard_on_expire: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(text_updated.text_retention_minutes, 5);
+        assert!(text_updated.clear_system_clipboard_on_expire);
 
         // Allow async subscriber task to receive the update.
         std::thread::sleep(Duration::from_millis(40));

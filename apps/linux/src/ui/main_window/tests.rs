@@ -66,6 +66,8 @@ fn dummy_settings_snapshot() -> SettingsSnapshot {
         enable_expiration_cleanup: true,
         image_clean_time_index: 0,
         file_clean_time_index: 0,
+        text_retention_minutes: 0,
+        clear_system_clipboard_on_expire: false,
         enable_threshold_cleanup: true,
         max_storage_mib: 1024,
         cleanup_percentage: 20,

@@ -3,7 +3,7 @@
 
 pub use crosspaste_cli_protocol::config_keys::flatten_config_json;
 
-use crate::clean::CLEAN_TIME_OPTIONS;
+use crate::clean::{CLEAN_TIME_OPTIONS, MAX_TEXT_RETENTION_MINUTES, MIN_TEXT_RETENTION_MINUTES};
 use crate::paste::source_exclusion::DesktopSourceExclusionService;
 
 use super::schema::{AppConfig, BlacklistEntry, PastePanelButtonSize, ProxyType, ThemeMode};
@@ -426,6 +426,19 @@ pub fn apply_cli_config_set(
             }
             cfg.storage.expiration_cleanup.file_clean_time_index = v;
         }
+        "storage.expirationCleanup.textRetentionMinutes" => {
+            let v = raw_value.parse::<i32>().map_err(|_| bad(key))?;
+            if !(MIN_TEXT_RETENTION_MINUTES..=MAX_TEXT_RETENTION_MINUTES).contains(&v) {
+                return Err(format!(
+                    "Config '{key}' must be between {MIN_TEXT_RETENTION_MINUTES} and {MAX_TEXT_RETENTION_MINUTES}."
+                ));
+            }
+            cfg.storage.expiration_cleanup.text_retention_minutes = v;
+        }
+        "storage.expirationCleanup.clearSystemClipboard" => {
+            cfg.storage.expiration_cleanup.clear_system_clipboard =
+                parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
         "storage.thresholdCleanup.enabled" => {
             cfg.storage.threshold_cleanup.enabled =
                 parse_bool(raw_value).ok_or_else(|| bad(key))?;
@@ -576,6 +589,8 @@ fn is_known_canonical_key(key: &str) -> bool {
             | "storage.expirationCleanup.enabled"
             | "storage.expirationCleanup.imageCleanTimeIndex"
             | "storage.expirationCleanup.fileCleanTimeIndex"
+            | "storage.expirationCleanup.textRetentionMinutes"
+            | "storage.expirationCleanup.clearSystemClipboard"
             | "storage.thresholdCleanup.enabled"
             | "storage.thresholdCleanup.maxStorageMib"
             | "storage.thresholdCleanup.cleanupPercentage"
@@ -654,5 +669,67 @@ mod tests {
         );
         assert!(!service.is_excluded(Some("Notes")));
         assert!(service.is_excluded(Some("Bitwarden")));
+    }
+
+    #[test]
+    fn cli_set_validates_text_expiration_and_clear_clipboard_keys() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.storage.expiration_cleanup.text_retention_minutes, 0);
+        assert!(!cfg.storage.expiration_cleanup.clear_system_clipboard);
+
+        apply_cli_config_set(
+            &mut cfg,
+            resolve_cli_key("storage.expirationCleanup.textRetentionMinutes").unwrap(),
+            "5",
+        )
+        .unwrap();
+        assert_eq!(cfg.storage.expiration_cleanup.text_retention_minutes, 5);
+
+        apply_cli_config_set(
+            &mut cfg,
+            resolve_cli_key("storage.expirationCleanup.textRetentionMinutes").unwrap(),
+            &MAX_TEXT_RETENTION_MINUTES.to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.storage.expiration_cleanup.text_retention_minutes,
+            MAX_TEXT_RETENTION_MINUTES
+        );
+
+        apply_cli_config_set(
+            &mut cfg,
+            resolve_cli_key("storage.expirationCleanup.textRetentionMinutes").unwrap(),
+            "0",
+        )
+        .unwrap();
+        assert_eq!(cfg.storage.expiration_cleanup.text_retention_minutes, 0);
+
+        for invalid in ["-1", "525601", "abc"] {
+            assert!(
+                apply_cli_config_set(
+                    &mut cfg,
+                    resolve_cli_key("storage.expirationCleanup.textRetentionMinutes").unwrap(),
+                    invalid,
+                )
+                .is_err(),
+                "expected invalid textRetentionMinutes '{invalid}' to fail"
+            );
+        }
+
+        apply_cli_config_set(
+            &mut cfg,
+            resolve_cli_key("storage.expirationCleanup.clearSystemClipboard").unwrap(),
+            "true",
+        )
+        .unwrap();
+        assert!(cfg.storage.expiration_cleanup.clear_system_clipboard);
+        assert!(
+            apply_cli_config_set(
+                &mut cfg,
+                resolve_cli_key("storage.expirationCleanup.clearSystemClipboard").unwrap(),
+                "yes",
+            )
+            .is_err()
+        );
     }
 }

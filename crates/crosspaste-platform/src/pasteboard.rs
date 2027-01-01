@@ -135,6 +135,22 @@ pub struct PasteboardSnapshot {
     pub skipped_image: bool,
 }
 
+/// Outcome of [`Pasteboard::clear_if_unchanged`], distinguishing an already-superseded clipboard
+/// from a transient OS lock or IPC failure so callers only retry when appropriate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearClipboardOutcome {
+    /// Clipboard matched `expected_change_count` and was cleared; holds the new change counter.
+    Cleared(i64),
+    /// Clipboard had already changed (or could not be confirmed unchanged), so clearing was
+    /// intentionally skipped and must not be retried.
+    Changed,
+    /// Clearing failed transiently (for example, Windows `OpenClipboard` lock contention or
+    /// backend IPC timeout); callers may retry with bounded backoff after re-checking identity.
+    TemporaryFailure,
+    /// Clearing is not supported by this pasteboard adapter.
+    Unsupported,
+}
+
 /// What the capture pipeline reads from the clipboard. At most one representation of each
 /// kind; an empty list is content of types CrossPaste does not record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -285,6 +301,13 @@ pub trait Pasteboard: Send + Sync {
         self.write(contents, local_only)
     }
 
+    /// Clears the system clipboard ONLY if its live change counter still equals
+    /// `expected_change_count`, distinguishing a cleared clipboard, an already-changed clipboard,
+    /// a transient OS/IPC failure, and unsupported adapters.
+    fn clear_if_unchanged(&self, _expected_change_count: i64) -> ClearClipboardOutcome {
+        ClearClipboardOutcome::Unsupported
+    }
+
     /// Subscribes to real-time OS clipboard change notifications (for example, Windows
     /// `AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`) when the platform supports push
     /// delivery.
@@ -402,6 +425,10 @@ impl Pasteboard for NamedPasteboard {
     ) -> Option<i64> {
         self.0
             .write_with_options(contents, local_only, supplement_ansi_text)
+    }
+
+    fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
+        self.0.clear_if_unchanged(expected_change_count)
     }
 
     fn subscribe_changes(

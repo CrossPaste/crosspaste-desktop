@@ -26,6 +26,23 @@ impl From<ui::CleanTimeOptionViewModel> for CleanTimeOptionViewModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TextRetentionOptionViewModel {
+    pub minutes: i32,
+    pub quantity: i32,
+    pub unit_key: String,
+}
+
+impl From<ui::TextRetentionOptionViewModel> for TextRetentionOptionViewModel {
+    fn from(o: ui::TextRetentionOptionViewModel) -> Self {
+        Self {
+            minutes: o.minutes,
+            quantity: o.quantity,
+            unit_key: o.unit_key,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct StorageStatisticsViewModel {
     pub paste_count: i64,
     pub paste_size_bytes: i64,
@@ -186,6 +203,24 @@ impl ui::TransferProgressListener for TransferProgressListenerBridge {
 #[uniffi::export]
 pub fn clean_time_options() -> Vec<CleanTimeOptionViewModel> {
     ui::clean_time_options()
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+#[uniffi::export]
+pub fn text_retention_options() -> Vec<TextRetentionOptionViewModel> {
+    ui::text_retention_options()
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+#[uniffi::export]
+pub fn text_retention_options_for_selection(
+    selected_minutes: i32,
+) -> Vec<TextRetentionOptionViewModel> {
+    ui::text_retention_options_for_selection(selected_minutes)
         .into_iter()
         .map(Into::into)
         .collect()

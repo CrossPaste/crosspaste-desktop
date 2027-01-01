@@ -106,6 +106,8 @@ public final class SettingsStore: ObservableObject {
             enableExpirationCleanup: true,
             imageCleanTimeIndex: 6,
             fileCleanTimeIndex: 6,
+            textRetentionMinutes: 0,
+            clearSystemClipboardOnExpire: false,
             enableThresholdCleanup: true,
             maxStorageMib: 2048,
             cleanupPercentage: 20,
@@ -540,6 +542,8 @@ public final class SettingsStore: ObservableObject {
         if let v = patch.enableExpirationCleanup { next.enableExpirationCleanup = v }
         if let v = patch.imageCleanTimeIndex { next.imageCleanTimeIndex = v }
         if let v = patch.fileCleanTimeIndex { next.fileCleanTimeIndex = v }
+        if let v = patch.textRetentionMinutes { next.textRetentionMinutes = v }
+        if let v = patch.clearSystemClipboardOnExpire { next.clearSystemClipboardOnExpire = v }
         if let v = patch.enableThresholdCleanup { next.enableThresholdCleanup = v }
         if let v = patch.maxStorageMib { next.maxStorageMib = v }
         if let v = patch.cleanupPercentage { next.cleanupPercentage = v }

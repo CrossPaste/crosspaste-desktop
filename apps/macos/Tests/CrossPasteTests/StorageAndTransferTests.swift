@@ -20,6 +20,15 @@ final class StorageAndTransferTests: XCTestCase {
         XCTAssertEqual(CrossPasteFFI.formatStorageBytes(bytes: 1024), "1 KB")
         XCTAssertEqual(CrossPasteFFI.formatStorageBytes(bytes: 1536), "1.5 KB")
         XCTAssertEqual(CrossPasteFFI.formatStorageBytes(bytes: 1_863_330), "1.7 MB")
+
+        let textOptions = CrossPasteFFI.textRetentionOptions()
+        XCTAssertEqual(textOptions.first?.minutes, 0)
+        XCTAssertEqual(textOptions.first?.unitKey, "forever")
+        XCTAssertTrue(textOptions.contains(where: { $0.minutes == 1 && $0.unitKey == "minute" }))
+        XCTAssertTrue(textOptions.contains(where: { $0.minutes == 30 && $0.unitKey == "minute" }))
+        let withCustom = CrossPasteFFI.textRetentionOptionsForSelection(selectedMinutes: 7)
+        XCTAssertEqual(withCustom.count, textOptions.count + 1)
+        XCTAssertTrue(withCustom.contains(where: { $0.minutes == 7 && $0.quantity == 7 && $0.unitKey == "minute" }))
     }
 
     @MainActor
