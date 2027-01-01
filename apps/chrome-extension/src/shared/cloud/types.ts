@@ -224,6 +224,7 @@ export const CloudFailureCode = {
   RATE_LIMITED: "rate_limited",
   DEVICE_MANAGE_FORBIDDEN: "device_manage_forbidden",
   STALE_SIGN_IN: "stale_sign_in",
+  SESSION_PERSIST_FAILED: "session_persist_failed",
   BAD_RESPONSE: "bad_response",
   CONTENT_KEY_ID_MISMATCH: "content_key_id_mismatch",
 } as const;

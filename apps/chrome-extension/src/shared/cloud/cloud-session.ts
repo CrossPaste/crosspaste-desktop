@@ -87,6 +87,12 @@ interface InFlightContentKeyFetch {
   readonly promise: Promise<CloudResult<CloudContentKey>>;
 }
 
+interface PendingSignInRollback {
+  readonly expectedEpoch: number;
+  readonly prevState: PersistedCloudSessionState;
+  readonly prevToken: PersistedAccessTokenRecord | null;
+}
+
 export interface CloudSessionOptions {
   readonly client?: CloudAuthClient;
   readonly identityProvider?: CloudDeviceIdentityProvider;
@@ -166,6 +172,7 @@ export class CloudSession {
   private inFlightRefresh: InFlightTokenRefresh | null = null;
   private inFlightContentKey: InFlightContentKeyFetch | null = null;
   private pendingSignOutRevoke: Promise<void> | null = null;
+  private pendingRollback: PendingSignInRollback | null = null;
   private signInGeneration = 0;
 
   constructor(options: CloudSessionOptions = {}) {
@@ -242,12 +249,29 @@ export class CloudSession {
     return matchesPinned(latest, pinned);
   }
 
+  private async flushPendingRollbackIfNeeded(): Promise<void> {
+    if (!this.pendingRollback) return;
+    await this.runSerialized(async () => {
+      const rb = this.pendingRollback;
+      if (!rb) return;
+      const latest = await this.sessionStore.loadState();
+      if (latest.sessionEpoch !== rb.expectedEpoch) {
+        this.pendingRollback = null;
+        return;
+      }
+      await this.sessionStore.saveStateAndToken(rb.prevState, rb.prevToken);
+      this.pendingRollback = null;
+      this.emitSnapshot(rb.prevState);
+    });
+  }
+
   /**
-   * Loads persisted state, flushes any pending content-key deletions from earlier
-   * storage failures, and clears active sessions cleanly to `LoggedOut` if the local
-   * ECDSA signing key was regenerated or erased since sign-in.
+   * Loads persisted state, completes any deferred sign-in rollback, flushes any
+   * pending content-key deletions from earlier storage failures, and clears active
+   * sessions cleanly to `LoggedOut` if the local ECDSA signing key was rotated.
    */
   private async loadCheckedState(): Promise<PersistedCloudSessionState> {
+    await this.flushPendingRollbackIfNeeded();
     let state = await this.sessionStore.loadState();
 
     if (state.pendingContentKeyDeletes.length > 0) {
@@ -299,7 +323,6 @@ export class CloudSession {
       if (latest.accountId) {
         pendingDeletes.add(latest.accountId.trim());
       }
-      await this.sessionStore.clearToken();
       const remainingDeletes = await this.flushPendingKeyDeletes(
         pendingDeletes,
         null,
@@ -325,7 +348,7 @@ export class CloudSession {
         clockOffsetSeconds: latest.clockOffsetSeconds,
         pendingContentKeyDeletes: remainingDeletes,
       };
-      await this.sessionStore.saveState(cleared);
+      await this.sessionStore.saveStateAndToken(cleared, null);
       this.emitSnapshot(cleared);
       return cleared;
     });
@@ -495,106 +518,180 @@ export class CloudSession {
     const nowMs = this.clockMs();
     const nowSecs = Math.floor(nowMs / 1000);
 
-    const committed = await this.runSerialized(async () => {
-      if (this.signInGeneration !== attempt) {
-        return null;
-      }
-      const prev = await this.sessionStore.loadState();
-      // Re-check after async loadState() in case cancellation occurred while reading storage.
-      if (this.signInGeneration !== attempt) {
-        return null;
-      }
-      const nextEpoch = prev.sessionEpoch + 1;
-      const prevAccountId = prev.accountId;
+    const commitResult = await this.runSerialized(
+      async (): Promise<
+        | {
+            outcome: "committed";
+            epoch: number;
+            accountId: string;
+            deviceId: string;
+            state: PersistedCloudSessionState;
+          }
+        | { outcome: "stale" }
+        | { outcome: "persist_failed"; message: string }
+      > => {
+        if (this.signInGeneration !== attempt) {
+          return { outcome: "stale" };
+        }
+        const prev = await this.sessionStore.loadState();
+        const prevToken = await this.sessionStore.loadToken();
+        // Re-check after async reads in case cancellation occurred while reading storage.
+        if (this.signInGeneration !== attempt) {
+          return { outcome: "stale" };
+        }
 
-      const pendingDeletes = new Set(prev.pendingContentKeyDeletes);
-      // Cancel any pending deletion for the account now signing in.
-      pendingDeletes.delete(auth.accountId.trim());
+        const pendingRb =
+          this.pendingRollback &&
+          this.pendingRollback.expectedEpoch === prev.sessionEpoch
+            ? this.pendingRollback
+            : null;
+        const rollbackState = pendingRb ? pendingRb.prevState : prev;
+        const rollbackToken = pendingRb
+          ? pendingRb.prevToken
+          : prevToken && tokenMatchesState(prevToken, prev)
+            ? prevToken
+            : null;
 
-      const entitlement: CloudEntitlement = {
-        plan: auth.token.plan,
-        entitlementEndsAt: null,
-        entitlementResolved: true,
-        quota: auth.token.quota,
-        usedBytes: 0,
-      };
-      const nextState: PersistedCloudSessionState = {
-        schemaVersion: 1,
-        status: deriveSignedInStatus(auth.token.plan),
-        sessionEpoch: nextEpoch,
-        accountId: auth.accountId,
-        deviceId: auth.deviceId,
-        keyFingerprint: deviceKey.fingerprint(),
-        email: normalizedEmail.length > 0 ? normalizedEmail : null,
-        entitlement,
-        canDeleteAccount: false,
-        lastCheckedAt: nowMs,
-        revokedReason: null,
-        revokedAt: null,
-        resendCooldownUntil: null,
-        resendCooldownEmail: null,
-        clockOffsetSeconds: prev.clockOffsetSeconds,
-        pendingContentKeyDeletes: [...pendingDeletes],
-      };
-      const tokenRecord: PersistedAccessTokenRecord = {
-        schemaVersion: 1,
-        sessionEpoch: nextEpoch,
-        accountId: auth.accountId,
-        deviceId: auth.deviceId,
-        accessToken: auth.token.accessToken,
-        issuedAtSecs: nowSecs,
-        expiresAtSecs: nowSecs + Math.max(0, auth.token.expiresIn),
-      };
+        const nextEpoch = prev.sessionEpoch + 1;
 
-      await this.sessionStore.saveToken(tokenRecord);
-      if (this.signInGeneration !== attempt) {
-        await this.sessionStore.clearToken().catch(() => {});
-        return null;
-      }
-      await this.sessionStore.saveState(nextState);
-      if (this.signInGeneration !== attempt) {
-        await this.sessionStore.clearToken().catch(() => {});
-        await this.sessionStore.saveState(prev).catch(() => {});
-        return null;
-      }
+        // WAL durability: record replaced account(s) in pendingContentKeyDeletes BEFORE
+        // the first write so an abrupt SW termination or double failure can never
+        // lose track of an old account's content key.
+        const pendingDeletes = new Set([
+          ...prev.pendingContentKeyDeletes,
+          ...(rollbackState.pendingContentKeyDeletes ?? []),
+        ]);
+        pendingDeletes.delete(auth.accountId.trim());
+        for (const oldId of [prev.accountId, rollbackState.accountId]) {
+          if (oldId && oldId !== auth.accountId) {
+            pendingDeletes.add(oldId.trim());
+          }
+        }
 
-      if (prevAccountId && prevAccountId !== auth.accountId) {
-        pendingDeletes.add(prevAccountId.trim());
-      }
-      const remainingDeletes = await this.flushPendingKeyDeletes(
-        pendingDeletes,
-        auth.accountId,
-      );
-      let finalState = nextState;
-      if (
-        !stringArraysEqual(remainingDeletes, nextState.pendingContentKeyDeletes)
-      ) {
-        finalState = {
-          ...nextState,
-          pendingContentKeyDeletes: remainingDeletes,
+        const entitlement: CloudEntitlement = {
+          plan: auth.token.plan,
+          entitlementEndsAt: null,
+          entitlementResolved: true,
+          quota: auth.token.quota,
+          usedBytes: 0,
         };
-        await this.sessionStore.saveState(finalState);
-      }
+        const nextState: PersistedCloudSessionState = {
+          schemaVersion: 1,
+          status: deriveSignedInStatus(auth.token.plan),
+          sessionEpoch: nextEpoch,
+          accountId: auth.accountId,
+          deviceId: auth.deviceId,
+          keyFingerprint: deviceKey.fingerprint(),
+          email: normalizedEmail.length > 0 ? normalizedEmail : null,
+          entitlement,
+          canDeleteAccount: false,
+          lastCheckedAt: nowMs,
+          revokedReason: null,
+          revokedAt: null,
+          resendCooldownUntil: null,
+          resendCooldownEmail: null,
+          clockOffsetSeconds: prev.clockOffsetSeconds,
+          pendingContentKeyDeletes: [...pendingDeletes],
+        };
+        const tokenRecord: PersistedAccessTokenRecord = {
+          schemaVersion: 1,
+          sessionEpoch: nextEpoch,
+          accountId: auth.accountId,
+          deviceId: auth.deviceId,
+          accessToken: auth.token.accessToken,
+          issuedAtSecs: nowSecs,
+          expiresAtSecs: nowSecs + Math.max(0, auth.token.expiresIn),
+        };
 
-      this.inFlightRefresh = null;
-      this.inFlightContentKey = null;
-      this.emitSnapshot(finalState);
-      return {
-        epoch: nextEpoch,
-        accountId: auth.accountId,
-        deviceId: auth.deviceId,
-        state: finalState,
-      };
-    });
+        try {
+          await this.sessionStore.saveStateAndToken(nextState, tokenRecord);
+        } catch (err) {
+          return {
+            outcome: "persist_failed",
+            message:
+              err instanceof Error
+                ? err.message
+                : "failed to persist cloud session",
+          };
+        }
 
-    if (!committed) {
+        if (this.signInGeneration !== attempt) {
+          // Cancelled while the atomic write was in flight: restore BOTH the
+          // previous state AND its valid token so account switches remain intact.
+          try {
+            await this.sessionStore.saveStateAndToken(
+              rollbackState,
+              rollbackToken,
+            );
+            this.pendingRollback = null;
+            return { outcome: "stale" };
+          } catch (err) {
+            this.pendingRollback = {
+              expectedEpoch: nextEpoch,
+              prevState: rollbackState,
+              prevToken: rollbackToken,
+            };
+            console.error(
+              "[CloudSession] Failed to roll back cancelled sign-in commit",
+            );
+            return {
+              outcome: "persist_failed",
+              message:
+                err instanceof Error
+                  ? err.message
+                  : "failed to roll back cancelled sign-in",
+            };
+          }
+        }
+
+        // Now committed: delete previous account's content key (and any prior
+        // pending deletes) and prune succeeded entries from pendingContentKeyDeletes.
+        const remainingDeletes = await this.flushPendingKeyDeletes(
+          pendingDeletes,
+          auth.accountId,
+        );
+        let finalState = nextState;
+        if (
+          !stringArraysEqual(remainingDeletes, nextState.pendingContentKeyDeletes)
+        ) {
+          finalState = {
+            ...nextState,
+            pendingContentKeyDeletes: remainingDeletes,
+          };
+          await this.sessionStore.saveState(finalState).catch(() => {
+            // Non-fatal: the already-deleted keys remain idempotent on future wakeup.
+            finalState = nextState;
+          });
+        }
+
+        this.pendingRollback = null;
+        this.inFlightRefresh = null;
+        this.inFlightContentKey = null;
+        this.emitSnapshot(finalState);
+        return {
+          outcome: "committed",
+          epoch: nextEpoch,
+          accountId: auth.accountId,
+          deviceId: auth.deviceId,
+          state: finalState,
+        };
+      },
+    );
+
+    if (commitResult.outcome === "stale") {
       return cloudFailed({ code: CloudFailureCode.STALE_SIGN_IN });
+    }
+    if (commitResult.outcome === "persist_failed") {
+      return cloudFailed({
+        code: CloudFailureCode.SESSION_PERSIST_FAILED,
+        message: commitResult.message,
+      });
     }
 
     const pinned: PinnedSession = {
-      epoch: committed.epoch,
-      accountId: committed.accountId,
-      deviceId: committed.deviceId,
+      epoch: commitResult.epoch,
+      accountId: commitResult.accountId,
+      deviceId: commitResult.deviceId,
     };
 
     // Immediately pull & persist the 32B AES-256-GCM account content key BEFORE
@@ -802,8 +899,7 @@ export class CloudSession {
           issuedAtSecs: nowSecs,
           expiresAtSecs: nowSecs + Math.max(0, token.expiresIn),
         };
-        await this.sessionStore.saveToken(tokenRecord);
-        await this.sessionStore.saveState(nextState);
+        await this.sessionStore.saveStateAndToken(nextState, tokenRecord);
         this.emitSnapshot(nextState);
         return true;
       });
@@ -1174,8 +1270,10 @@ export class CloudSession {
         if (latest.accountId) {
           pendingDeletes.add(latest.accountId.trim());
         }
+        if (this.pendingRollback?.prevState.accountId) {
+          pendingDeletes.add(this.pendingRollback.prevState.accountId.trim());
+        }
 
-        await this.sessionStore.clearToken();
         const remainingDeletes = await this.flushPendingKeyDeletes(
           pendingDeletes,
           null,
@@ -1202,7 +1300,8 @@ export class CloudSession {
           clockOffsetSeconds: latest.clockOffsetSeconds,
           pendingContentKeyDeletes: remainingDeletes,
         };
-        await this.sessionStore.saveState(loggedOut);
+        await this.sessionStore.saveStateAndToken(loggedOut, null);
+        this.pendingRollback = null;
         this.inFlightRefresh = null;
         this.inFlightContentKey = null;
         const snapshot = this.emitSnapshot(loggedOut);
@@ -1329,7 +1428,6 @@ export class CloudSession {
         return { transitioned: false, snapshot: toSessionSnapshot(latest) };
       }
       this.signInGeneration += 1;
-      await this.sessionStore.clearToken();
       const pendingDeletes = new Set(latest.pendingContentKeyDeletes);
       pendingDeletes.add(pinned.accountId.trim());
       const remainingDeletes = await this.flushPendingKeyDeletes(
@@ -1358,7 +1456,8 @@ export class CloudSession {
         clockOffsetSeconds: latest.clockOffsetSeconds,
         pendingContentKeyDeletes: remainingDeletes,
       };
-      await this.sessionStore.saveState(revokedState);
+      await this.sessionStore.saveStateAndToken(revokedState, null);
+      this.pendingRollback = null;
       this.inFlightRefresh = null;
       this.inFlightContentKey = null;
       return { transitioned: true, snapshot: this.emitSnapshot(revokedState) };
@@ -1374,7 +1473,6 @@ export class CloudSession {
         return toSessionSnapshot(latest);
       }
       this.signInGeneration += 1;
-      await this.sessionStore.clearToken();
       const pendingDeletes = new Set(latest.pendingContentKeyDeletes);
       pendingDeletes.add(pinned.accountId.trim());
       const remainingDeletes = await this.flushPendingKeyDeletes(
@@ -1403,7 +1501,8 @@ export class CloudSession {
         clockOffsetSeconds: latest.clockOffsetSeconds,
         pendingContentKeyDeletes: remainingDeletes,
       };
-      await this.sessionStore.saveState(loggedOut);
+      await this.sessionStore.saveStateAndToken(loggedOut, null);
+      this.pendingRollback = null;
       this.inFlightRefresh = null;
       this.inFlightContentKey = null;
       return this.emitSnapshot(loggedOut);

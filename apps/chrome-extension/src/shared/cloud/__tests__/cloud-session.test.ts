@@ -1100,13 +1100,14 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
       saveState: (s) => baseStore.saveState(s),
       loadToken: () => baseStore.loadToken(),
       saveToken: (t) => baseStore.saveToken(t),
-      clearToken: async () => {
-        if (pauseNextClearToken) {
+      clearToken: () => baseStore.clearToken(),
+      saveStateAndToken: async (s, t) => {
+        if (pauseNextClearToken && t === null) {
           pauseNextClearToken = false;
           signalClearPaused();
           await clearRelease;
         }
-        return baseStore.clearToken();
+        return baseStore.saveStateAndToken(s, t);
       },
     };
 
@@ -1505,5 +1506,264 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
       expect(res.failure.message).toBe("request timed out");
     }
     expect(elapsed).toBeLessThan(100);
+  });
+
+  it("preserves previous account token on cancelled switch and surfaces rollback failure cleanly", async () => {
+    installChromeStorageMock({ local_app_instance_id: "ext-inst-rb" });
+    const nowMs = 1_766_716_800_000;
+    const deviceKey = await CloudDeviceKey.generate(false);
+    const keyStore = new InMemoryDeviceKeyStore(deviceKey);
+    const baseStore = new ChromeStorageCloudSessionStore();
+    const contentKeyStore = new ChromeStorageCloudContentKeyStore();
+
+    let pauseCommitWrite = false;
+    let failRollbackWrite = false;
+    let signalCommitPaused!: () => void;
+    let commitPaused = new Promise<void>((resolve) => {
+      signalCommitPaused = resolve;
+    });
+    let releaseCommit!: () => void;
+    let commitRelease = new Promise<void>((resolve) => {
+      releaseCommit = resolve;
+    });
+
+    const resetCommitPause = () => {
+      commitPaused = new Promise<void>((resolve) => {
+        signalCommitPaused = resolve;
+      });
+      commitRelease = new Promise<void>((resolve) => {
+        releaseCommit = resolve;
+      });
+    };
+
+    const wrappedStore: CloudSessionStore = {
+      loadState: () => baseStore.loadState(),
+      saveState: (s) => baseStore.saveState(s),
+      loadToken: () => baseStore.loadToken(),
+      saveToken: (t) => baseStore.saveToken(t),
+      clearToken: () => baseStore.clearToken(),
+      saveStateAndToken: async (s, t) => {
+        if (pauseCommitWrite && s.accountId === "acc-B") {
+          pauseCommitWrite = false;
+          await baseStore.saveStateAndToken(s, t);
+          signalCommitPaused();
+          await commitRelease;
+          return;
+        }
+        if (failRollbackWrite && s.accountId === "acc-A") {
+          failRollbackWrite = false;
+          throw new Error("simulated rollback write failure");
+        }
+        return baseStore.saveStateAndToken(s, t);
+      },
+    };
+
+    let verifyTarget = "acc-A";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url.endsWith("/v1/auth/code/verify")) {
+        const acc = verifyTarget;
+        return jsonResponse(200, {
+          accountId: acc,
+          deviceId: `dev-${acc}`,
+          isNewAccount: false,
+          token: {
+            accessToken: `jwt-${acc}`,
+            expiresIn: 3600,
+            plan: "cloud_monthly",
+            quota: TEST_QUOTA,
+          },
+        });
+      }
+      if (url.endsWith("/v1/account/content-key")) {
+        return jsonResponse(200, {
+          keyId: "ck_rb",
+          algorithm: "AES-256-GCM",
+          key: TEST_CONTENT_KEY_B64,
+          createdAt: 1_766_716_000,
+        });
+      }
+      if (url.endsWith("/v1/account")) {
+        return jsonResponse(200, {
+          accountId: verifyTarget,
+          identities: [{ provider: "email", subject: `${verifyTarget}@example.com` }],
+          plan: "cloud_monthly",
+          entitlementEndsAt: null,
+          entitlements: [],
+          quota: TEST_QUOTA,
+          usedBytes: 0,
+          createdAt: 1_766_716_000,
+          canDeleteAccount: true,
+        });
+      }
+      if (url.endsWith("/v1/devices")) {
+        expect(auth).toBe("Bearer jwt-acc-A");
+        return jsonResponse(200, {
+          devices: [],
+          maxDevices: 5,
+          canManageDevices: true,
+        });
+      }
+      if (url.endsWith("/v1/auth/device-token")) {
+        // Renewal endpoint unavailable -> proves Account A kept its valid JWT!
+        return jsonResponse(503, {
+          error: { code: "upstream_unavailable", message: "down" },
+        });
+      }
+      return jsonResponse(404, { error: { code: "not_found", message: "404" } });
+    });
+
+    const session = new CloudSession({
+      client: new HttpCloudAuthClient({
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        nowMs: () => nowMs,
+      }),
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore: wrappedStore,
+      contentKeyStore,
+      clockMs: () => nowMs,
+    });
+
+    // Sign in as Account A.
+    expect((await session.verifyEmailCode("a@example.com", "chg-a", "111111")).ok).toBe(true);
+
+    // 1. Cancel switch to Account B while commit write is in flight (rollback succeeds) ->
+    //    Account A's state AND valid JWT are preserved even while device-token is down!
+    verifyTarget = "acc-B";
+    pauseCommitWrite = true;
+    const switch1 = session.verifyEmailCode("b@example.com", "chg-b1", "222222");
+    await commitPaused;
+    session.cancelPendingSignIn();
+    releaseCommit();
+    const res1 = await switch1;
+    expect(res1.ok).toBe(false);
+    if (!res1.ok && res1.kind === "failed") {
+      expect(res1.failure.code).toBe(CloudFailureCode.STALE_SIGN_IN);
+    }
+    expect((await session.getSnapshot()).accountId).toBe("acc-A");
+    expect((await session.refreshDevices()).ok).toBe(true);
+
+    // 2. Cancel switch to Account B when rollback write fails -> returns SESSION_PERSIST_FAILED
+    //    (NOT stale_sign_in!) and deferred rollback restores Account A on next wakeup!
+    resetCommitPause();
+    pauseCommitWrite = true;
+    failRollbackWrite = true;
+    const switch2 = session.verifyEmailCode("b@example.com", "chg-b2", "333333");
+    await commitPaused;
+    session.cancelPendingSignIn();
+    releaseCommit();
+    const res2 = await switch2;
+    expect(res2.ok).toBe(false);
+    if (!res2.ok && res2.kind === "failed") {
+      expect(res2.failure.code).toBe(CloudFailureCode.SESSION_PERSIST_FAILED);
+    }
+
+    // Storage recovered -> restoreOnWakeup completes deferred rollback to Account A.
+    const recovered = await session.restoreOnWakeup();
+    expect(recovered.accountId).toBe("acc-A");
+    expect((await session.refreshDevices()).ok).toBe(true);
+  });
+
+  it("persists previous account in pendingContentKeyDeletes before deleting during account switch (WAL)", async () => {
+    const { backing } = installChromeStorageMock({
+      local_app_instance_id: "ext-inst-wal",
+    });
+    const nowMs = 1_766_716_800_000;
+    const deviceKey = await CloudDeviceKey.generate(false);
+    const keyStore = new InMemoryDeviceKeyStore(deviceKey);
+    const baseStore = new ChromeStorageCloudSessionStore();
+    const contentKeyStore = new ChromeStorageCloudContentKeyStore();
+
+    let verifyTarget = "acc-old-wal";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/v1/auth/code/verify")) {
+        const acc = verifyTarget;
+        return jsonResponse(200, {
+          accountId: acc,
+          deviceId: `dev-${acc}`,
+          isNewAccount: false,
+          token: {
+            accessToken: `jwt-${acc}`,
+            expiresIn: 3600,
+            plan: "cloud_monthly",
+            quota: TEST_QUOTA,
+          },
+        });
+      }
+      if (url.endsWith("/v1/account/content-key")) {
+        return jsonResponse(200, {
+          keyId: `ck_${verifyTarget}`,
+          algorithm: "AES-256-GCM",
+          key: TEST_CONTENT_KEY_B64,
+          createdAt: 1_766_716_000,
+        });
+      }
+      if (url.endsWith("/v1/account")) {
+        return jsonResponse(200, {
+          accountId: verifyTarget,
+          identities: [{ provider: "email", subject: `${verifyTarget}@example.com` }],
+          plan: "cloud_monthly",
+          entitlementEndsAt: null,
+          entitlements: [],
+          quota: TEST_QUOTA,
+          usedBytes: 0,
+          createdAt: 1_766_716_000,
+          canDeleteAccount: true,
+        });
+      }
+      return jsonResponse(404, { error: { code: "not_found", message: "404" } });
+    });
+
+    const client = new HttpCloudAuthClient({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      nowMs: () => nowMs,
+    });
+    const session = new CloudSession({
+      client,
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore: baseStore,
+      contentKeyStore,
+      clockMs: () => nowMs,
+    });
+
+    // Sign in as acc-old-wal.
+    expect((await session.verifyEmailCode("old@example.com", "chg-1", "111111")).ok).toBe(true);
+    const oldCkKey = contentKeyStorageKey("acc-old-wal");
+    expect(backing[oldCkKey]).toBeDefined();
+
+    // Fail BOTH deleting old account's key AND any follow-up saveState after initial commit.
+    let failOldKeyDelete = true;
+    vi.spyOn(chrome.storage.local, "remove").mockImplementation(async (keys) => {
+      const list = Array.isArray(keys) ? keys : [keys];
+      if (failOldKeyDelete && list.some((k) => k === oldCkKey)) {
+        throw new Error("storage remove failed");
+      }
+      for (const k of list) delete backing[k];
+    });
+
+    // Switch to acc-new-wal -> first atomic commit ALREADY includes acc-old-wal in pendingContentKeyDeletes!
+    verifyTarget = "acc-new-wal";
+    expect((await session.verifyEmailCode("new@example.com", "chg-2", "222222")).ok).toBe(true);
+    expect((await baseStore.loadState()).pendingContentKeyDeletes).toEqual([
+      "acc-old-wal",
+    ]);
+    expect(backing[oldCkKey]).toBeDefined();
+
+    // Simulate fresh SW restart after storage recovers -> old account's key is cleaned up, new key stays!
+    failOldKeyDelete = false;
+    const restarted = new CloudSession({
+      client,
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore: new ChromeStorageCloudSessionStore(),
+      contentKeyStore: new ChromeStorageCloudContentKeyStore(),
+      clockMs: () => nowMs,
+    });
+    const restored = await restarted.restoreOnWakeup();
+    expect(restored.accountId).toBe("acc-new-wal");
+    expect(backing[oldCkKey]).toBeUndefined();
+    expect(backing[contentKeyStorageKey("acc-new-wal")]).toBeDefined();
+    expect((await baseStore.loadState()).pendingContentKeyDeletes).toEqual([]);
   });
 });

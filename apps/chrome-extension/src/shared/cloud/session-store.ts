@@ -64,6 +64,11 @@ export interface CloudSessionStore {
   loadToken(): Promise<PersistedAccessTokenRecord | null>;
   saveToken(token: PersistedAccessTokenRecord): Promise<void>;
   clearToken(): Promise<void>;
+  /** Atomically persists state together with token (or wipes token when `null`). */
+  saveStateAndToken(
+    state: PersistedCloudSessionState,
+    token: PersistedAccessTokenRecord | null,
+  ): Promise<void>;
 }
 
 export function createInitialSessionState(
@@ -339,6 +344,26 @@ export class ChromeStorageCloudSessionStore implements CloudSessionStore {
   async clearToken(): Promise<void> {
     await chrome.storage.local.remove(STORAGE_KEY_CLOUD_SESSION_TOKEN);
   }
+
+  async saveStateAndToken(
+    state: PersistedCloudSessionState,
+    token: PersistedAccessTokenRecord | null,
+  ): Promise<void> {
+    if (token !== null) {
+      await chrome.storage.local.set({
+        [STORAGE_KEY_CLOUD_SESSION_STATE]: state,
+        [STORAGE_KEY_CLOUD_SESSION_TOKEN]: token,
+      });
+      return;
+    }
+    await chrome.storage.local.set({
+      [STORAGE_KEY_CLOUD_SESSION_STATE]: state,
+      [STORAGE_KEY_CLOUD_SESSION_TOKEN]: null,
+    });
+    await chrome.storage.local
+      .remove(STORAGE_KEY_CLOUD_SESSION_TOKEN)
+      .catch(() => {});
+  }
 }
 
 export class InMemoryCloudSessionStore implements CloudSessionStore {
@@ -371,5 +396,13 @@ export class InMemoryCloudSessionStore implements CloudSessionStore {
 
   async clearToken(): Promise<void> {
     this.token = null;
+  }
+
+  async saveStateAndToken(
+    state: PersistedCloudSessionState,
+    token: PersistedAccessTokenRecord | null,
+  ): Promise<void> {
+    this.state = structuredClone(state);
+    this.token = token ? structuredClone(token) : null;
   }
 }
