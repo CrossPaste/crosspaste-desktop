@@ -271,7 +271,7 @@ public sealed class SettingsStore : IDisposable
                 ShellLogger.Warn("SettingsStore", $"Async settings update failed: {error}");
             }
 
-            _dispatcher.TryEnqueue(() =>
+            if (!_dispatcher.TryEnqueue(() =>
             {
                 if (next is not null)
                 {
@@ -286,7 +286,10 @@ public sealed class SettingsStore : IDisposable
                     completion?.Invoke(false);
                     tcs.TrySetResult(false);
                 }
-            });
+            }))
+            {
+                tcs.TrySetResult(false);
+            }
         });
 
         return tcs.Task;

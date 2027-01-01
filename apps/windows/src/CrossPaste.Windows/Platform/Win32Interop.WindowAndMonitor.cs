@@ -564,7 +564,12 @@ internal static unsafe partial class Win32Interop
     public static bool InstallWindowMessageHook(nint hWnd, Func<uint, nuint, nint, bool> handler)
     {
         SubclassHandlers[hWnd] = handler;
-        return SetWindowSubclass(hWnd, &WindowSubclassProc, SubclassId, 0);
+        if (!SetWindowSubclass(hWnd, &WindowSubclassProc, SubclassId, 0))
+        {
+            SubclassHandlers.TryRemove(hWnd, out _);
+            return false;
+        }
+        return true;
     }
 
     public static void RemoveWindowMessageHook(nint hWnd)
@@ -582,10 +587,34 @@ internal static unsafe partial class Win32Interop
         nuint uIdSubclass,
         nuint dwRefData)
     {
-        if (SubclassHandlers.TryGetValue(hWnd, out var handler) && handler(uMsg, wParam, lParam))
+        if (uMsg == WmNcDestroy)
         {
-            return 0;
+            SubclassHandlers.TryRemove(hWnd, out _);
+            RemoveWindowSubclass(hWnd, &WindowSubclassProc, uIdSubclass);
+            return DefSubclassProc(hWnd, uMsg, wParam, lParam);
         }
+
+        try
+        {
+            if (SubclassHandlers.TryGetValue(hWnd, out var handler) && handler(uMsg, wParam, lParam))
+            {
+                return 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                ShellLogger.Warn(
+                    "Win32Interop",
+                    $"WindowSubclassProc handler failed for msg 0x{uMsg:X}: {ex.Message}");
+            }
+            catch
+            {
+                // Never throw out of an UnmanagedCallersOnly Win32 subclass callback.
+            }
+        }
+
         return DefSubclassProc(hWnd, uMsg, wParam, lParam);
     }
 }

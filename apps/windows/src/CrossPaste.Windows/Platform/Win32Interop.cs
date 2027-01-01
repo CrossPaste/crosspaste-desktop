@@ -36,6 +36,7 @@ internal static unsafe partial class Win32Interop
 
     public const uint WmNull = 0x0000;
     public const uint WmSettingChange = 0x001A;
+    public const uint WmNcDestroy = 0x0082;
     public const nuint SpiSetWorkArea = 0x002F;
     public const uint WmKeyDown = 0x0100;
     public const uint WmKeyUp = 0x0101;

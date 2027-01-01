@@ -1525,6 +1525,102 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    public async Task AppLifecycleController_ShutdownAsync_SharesInFlightShutdownWithShutdownSynchronously()
+    {
+        using var shutdownEntered = new ManualResetEventSlim(false);
+        using var allowShutdownFinish = new ManualResetEventSlim(false);
+        var fakeHost = new FakeHost
+        {
+            OnShutdown = () =>
+            {
+                shutdownEntered.Set();
+                allowShutdownFinish.Wait(TimeSpan.FromSeconds(5));
+            },
+        };
+        var startedTcs = new TaskCompletionSource<HostLifecycleState>();
+        using var controller = new AppLifecycleController(ImmediateUiDispatcher.Instance, () => fakeHost);
+
+        try
+        {
+            controller.Start(state =>
+            {
+                if (state is not HostLifecycleState.Starting)
+                {
+                    startedTcs.TrySetResult(state);
+                }
+            });
+
+            _ = Assert.IsType<HostLifecycleState.Running>(await startedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            var asyncShutdown = controller.ShutdownAsync(TimeSpan.FromSeconds(5));
+            Assert.True(shutdownEntered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(asyncShutdown.IsCompleted);
+
+            // Simulate AppDomain.ProcessExit racing with an in-flight UI-initiated async shutdown:
+            // ShutdownSynchronously must join the shared shutdown task instead of returning early
+            // before host.Shutdown() releases app.lock.
+            var syncShutdown = Task.Run(() => controller.ShutdownSynchronously(TimeSpan.FromSeconds(5)));
+            var completedEarly = await Task.WhenAny(syncShutdown, Task.Delay(TimeSpan.FromMilliseconds(100))) == syncShutdown;
+            Assert.False(completedEarly);
+
+            allowShutdownFinish.Set();
+            await Task.WhenAll(asyncShutdown, syncShutdown).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(1, fakeHost.ShutdownCount);
+            Assert.Equal(1, fakeHost.DisposeCount);
+            Assert.Null(controller.ActiveHost);
+        }
+        finally
+        {
+            allowShutdownFinish.Set();
+        }
+    }
+
+    [Fact]
+    public async Task AppLifecycleController_ShutdownAsync_HandlesTimeoutAndInvalidTimeoutWithoutThrowing()
+    {
+        using var shutdownEntered = new ManualResetEventSlim(false);
+        using var allowShutdownFinish = new ManualResetEventSlim(false);
+        var fakeHost = new FakeHost
+        {
+            OnShutdown = () =>
+            {
+                shutdownEntered.Set();
+                allowShutdownFinish.Wait(TimeSpan.FromSeconds(5));
+            },
+        };
+        var startedTcs = new TaskCompletionSource<HostLifecycleState>();
+        using var controller = new AppLifecycleController(ImmediateUiDispatcher.Instance, () => fakeHost);
+
+        try
+        {
+            controller.Start(state =>
+            {
+                if (state is not HostLifecycleState.Starting)
+                {
+                    startedTcs.TrySetResult(state);
+                }
+            });
+
+            _ = Assert.IsType<HostLifecycleState.Running>(await startedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            var timeoutException = await Record.ExceptionAsync(() =>
+                controller.ShutdownAsync(TimeSpan.FromMilliseconds(50)));
+            Assert.Null(timeoutException);
+            Assert.True(shutdownEntered.Wait(TimeSpan.FromSeconds(5)));
+
+            var invalidTimeoutException = await Record.ExceptionAsync(() =>
+                controller.ShutdownAsync(TimeSpan.FromSeconds(-2)));
+            Assert.Null(invalidTimeoutException);
+            Assert.Null(controller.ActiveHost);
+        }
+        finally
+        {
+            allowShutdownFinish.Set();
+        }
+    }
+
+    [Fact]
     public async Task HistoryStore_GetPasteDetailAsync_ReturnsNullOnNonCrossPasteException()
     {
         var dispatcher = new ManualUiDispatcher();

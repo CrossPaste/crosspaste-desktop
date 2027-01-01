@@ -18,7 +18,7 @@ internal sealed class WindowsSystemThemeMonitor : IDisposable
     private readonly IUiDispatcher _dispatcher;
     private readonly UISettings? _uiSettings;
     private readonly SystemThemeTracker _tracker;
-    private bool _disposed;
+    private int _disposed;
 
     public WindowsSystemThemeMonitor(IUiDispatcher dispatcher)
     {
@@ -55,7 +55,7 @@ internal sealed class WindowsSystemThemeMonitor : IDisposable
     /// </summary>
     public void Refresh()
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
@@ -65,12 +65,11 @@ internal sealed class WindowsSystemThemeMonitor : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         if (_uiSettings is not null)
         {
             _uiSettings.ColorValuesChanged -= OnColorValuesChanged;
@@ -79,7 +78,7 @@ internal sealed class WindowsSystemThemeMonitor : IDisposable
 
     private void OnColorValuesChanged(UISettings sender, object args)
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
