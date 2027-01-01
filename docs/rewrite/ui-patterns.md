@@ -225,7 +225,7 @@ apps/windows/src/
     Controllers/                            # L3 AppShellCoordinator, TrayController, PastePanelWindowController
     Icons/                                  # CrossPasteIcons.g.cs, CrossPasteIconView.cs
     Platform/                               # Win32Interop.*, DispatcherQueueUiDispatcher, HotKey, NetworkMonitor, SystemThemeMonitor, Ocr, RichEditAdapter,
-                                            # ThemeBrushHelper, CardImageCache, CardMediaServices, AlwaysActiveDesktopAcrylicBackdrop, MemoryPressureReleaser
+                                            # ThemeBrushHelper, CardImageCache, CardMediaServices.*, AlwaysActiveDesktopAcrylicBackdrop, MemoryPressureReleaser
     Views/                                  # L4 WinUI 3 views: Search/ (MainWindow*.cs, PasteCardControl*.cs, ...), MainWindow/, BubbleEditor/, PastePanel/, Overlays/, Components/
 
 apps/linux/src/
