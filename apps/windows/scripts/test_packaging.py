@@ -493,6 +493,19 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("<AssemblyName>CrossPaste</AssemblyName>", csproj)
         self.assertIn("<RootNamespace>CrossPaste.Windows</RootNamespace>", csproj)
+        # Target .NET 10 LTS + CsWinRT 2.3.1 so NativeAOT includes dotnet/runtime#110762
+        # (C/C++ ComWrappers AddRef without GC transition, preventing WinUI ReferenceTracker deadlocks).
+        self.assertIn("<TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>", csproj)
+        self.assertIn("<WindowsSdkPackageVersion>10.0.26100.87</WindowsSdkPackageVersion>", csproj)
+        self.assertIn('Include="Microsoft.Windows.CsWinRT" Version="2.3.1"', csproj)
+        core_csproj = (
+            WINDOWS_DIR / "src" / "CrossPaste.Core" / "CrossPaste.Core.csproj"
+        ).read_text(encoding="utf-8")
+        self.assertIn("<TargetFramework>net10.0</TargetFramework>", core_csproj)
+        tests_csproj = (
+            WINDOWS_DIR / "tests" / "CrossPaste.Core.Tests" / "CrossPaste.Core.Tests.csproj"
+        ).read_text(encoding="utf-8")
+        self.assertIn("<TargetFramework>net10.0</TargetFramework>", tests_csproj)
         # Modular Windows App SDK 1.8 packages omit unused ML (onnxruntime/DirectML), AI, Widgets, and DWriteCore DLLs.
         self.assertIn('Include="Microsoft.WindowsAppSDK.WinUI"', csproj)
         self.assertIn('Include="Microsoft.WindowsAppSDK.Foundation"', csproj)
@@ -505,7 +518,11 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             self.assertNotIn("\n  push:", text, f"{wf.name} must not trigger on push")
             self.assertNotIn("\n  pull_request:", text, f"{wf.name} must not trigger on pull_request")
 
+        win_proto_wf = (workflows_dir / "windows-prototype.yml").read_text(encoding="utf-8")
+        self.assertIn('dotnet-version: "10.0.x"', win_proto_wf)
+
         win_release_wf = (workflows_dir / "windows-release.yml").read_text(encoding="utf-8")
+        self.assertIn('dotnet-version: "10.0.x"', win_release_wf)
         self.assertIn(
             'ARM64_ENTRY=\'{"platform":"ARM64","arch":"arm64","zip_arch":"arm64","rust_target":"aarch64-pc-windows-msvc","formats":"PortableZip,Installer,Msix","build_msix":true,"run_native_e2e":false}\'',
             win_release_wf,

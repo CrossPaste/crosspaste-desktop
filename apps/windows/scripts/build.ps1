@@ -76,6 +76,60 @@ function Resolve-InnoSetupCompiler {
     return $null
 }
 
+function Resolve-CsWinRTWindowsMetadata {
+    param([string]$CsprojPath)
+    if (-not [string]::IsNullOrWhiteSpace($env:WindowsSDKVersion) -or -not [string]::IsNullOrWhiteSpace($env:CsWinRTWindowsMetadata)) {
+        return ""
+    }
+
+    $csprojText = [System.IO.File]::ReadAllText($CsprojPath, [System.Text.UTF8Encoding]::new($false))
+    $desiredVersion = ""
+    if ($csprojText -match '<TargetFramework>[^<]*windows(\d+\.\d+\.\d+\.\d+)[^<]*</TargetFramework>') {
+        $desiredVersion = $Matches[1]
+    }
+
+    $kitRoots = @()
+    foreach ($baseDir in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if (-not [string]::IsNullOrWhiteSpace($baseDir)) {
+            $uapRoot = Join-Path $baseDir "Windows Kits\10\Platforms\UAP"
+            if (Test-Path -LiteralPath $uapRoot -PathType Container) {
+                $kitRoots += $uapRoot
+            }
+        }
+    }
+
+    if (-not [string]::IsNullOrEmpty($desiredVersion)) {
+        foreach ($root in $kitRoots) {
+            $desiredPlatformXml = Join-Path (Join-Path $root $desiredVersion) "Platform.xml"
+            if (Test-Path -LiteralPath $desiredPlatformXml -PathType Leaf) {
+                return ""
+            }
+        }
+    }
+
+    $candidates = @()
+    foreach ($root in $kitRoots) {
+        foreach ($verDir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+            $parsedVer = $null
+            if (-not [System.Version]::TryParse($verDir.Name, [ref]$parsedVer)) {
+                continue
+            }
+            $platformXml = Join-Path $verDir.FullName "Platform.xml"
+            if (Test-Path -LiteralPath $platformXml -PathType Leaf) {
+                $candidates += [PSCustomObject]@{
+                    Version = $parsedVer
+                    Name    = $verDir.Name
+                }
+            }
+        }
+    }
+
+    if ($candidates.Count -gt 0) {
+        return ($candidates | Sort-Object -Property Version -Descending | Select-Object -First 1).Name
+    }
+    return ""
+}
+
 $WorkspaceVersion = Resolve-WorkspaceVersion -CargoTomlPath (Join-Path $RepoRoot "Cargo.toml")
 if ($WorkspaceVersion -notmatch '^\d+\.\d+\.\d+$') {
     throw "Workspace version in Cargo.toml must be three-part SemVer (x.y.z), got '$WorkspaceVersion'."
@@ -164,14 +218,26 @@ if (-not $SkipBuild) {
         }
     }
 
+    $CsWinRTMetadataOverride = Resolve-CsWinRTWindowsMetadata -CsprojPath $WinProj
+    if (-not [string]::IsNullOrWhiteSpace($CsWinRTMetadataOverride)) {
+        Write-Host "==> Using installed Windows SDK metadata $CsWinRTMetadataOverride for CsWinRT..."
+    }
+
     if ($PublishMode -eq "None") {
         Write-Host "==> Building CrossPaste ($Configuration | $Platform | v$QuadVersion)..."
-        & dotnet build $WinProj -c $Configuration `
-            "-p:Platform=$Platform" `
-            "-p:RuntimeIdentifier=$Rid" `
-            "-p:Version=$AppVersion" `
-            "-p:AssemblyVersion=$QuadVersion" `
+        $BuildArgs = @(
+            "build", $WinProj,
+            "-c", $Configuration,
+            "-p:Platform=$Platform",
+            "-p:RuntimeIdentifier=$Rid",
+            "-p:Version=$AppVersion",
+            "-p:AssemblyVersion=$QuadVersion",
             "-p:FileVersion=$QuadVersion"
+        )
+        if (-not [string]::IsNullOrWhiteSpace($CsWinRTMetadataOverride)) {
+            $BuildArgs += "-p:CsWinRTWindowsMetadata=$CsWinRTMetadataOverride"
+        }
+        & dotnet @BuildArgs
         if ($LASTEXITCODE -ne 0) {
             throw "dotnet build failed."
         }
@@ -201,6 +267,9 @@ if (-not $SkipBuild) {
         $PublishArgs += "-p:OptimizationPreference=Size"
     } else {
         $PublishArgs += "-p:PublishAot=false"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CsWinRTMetadataOverride)) {
+        $PublishArgs += "-p:CsWinRTWindowsMetadata=$CsWinRTMetadataOverride"
     }
 
     Write-Host "==> Publishing CrossPaste ($PublishMode | $Configuration | $Rid | v$QuadVersion) -> $OutDir"
