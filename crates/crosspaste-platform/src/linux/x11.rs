@@ -28,7 +28,8 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
 use crate::pasteboard::{
-    PasteboardChange, PasteboardContents, PasteboardReadOptions, PasteboardSnapshot, RemoteSource,
+    ClearClipboardOutcome, PasteboardChange, PasteboardContents, PasteboardReadOptions,
+    PasteboardSnapshot, RemoteSource,
 };
 
 use super::active_app::{ActiveAppResolver, LinuxActiveApp};
@@ -152,7 +153,7 @@ enum Command {
     },
     ClearSelection {
         expected_change_count: i64,
-        reply: mpsc::SyncSender<Option<i64>>,
+        reply: mpsc::SyncSender<ClearClipboardOutcome>,
     },
     ReadOwnPayloads {
         reply: mpsc::SyncSender<Option<SharedMimePayloads>>,
@@ -454,16 +455,23 @@ impl X11Backend {
         reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
     }
 
-    pub(crate) fn clear_if_unchanged(&self, expected_change_count: i64) -> Option<i64> {
+    pub(crate) fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
         if !self.is_alive() {
-            return None;
+            return ClearClipboardOutcome::TemporaryFailure;
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.send_command(Command::ClearSelection {
-            expected_change_count,
-            reply: reply_tx,
-        })?;
-        reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
+        if self
+            .send_command(Command::ClearSelection {
+                expected_change_count,
+                reply: reply_tx,
+            })
+            .is_none()
+        {
+            return ClearClipboardOutcome::TemporaryFailure;
+        }
+        reply_rx
+            .recv_timeout(CMD_TIMEOUT)
+            .unwrap_or(ClearClipboardOutcome::TemporaryFailure)
     }
 
     pub(crate) fn subscribe_changes(
@@ -574,17 +582,24 @@ fn run_x11_loop(
                         &conn,
                         owner_window,
                         &atoms,
+                        xfixes_active,
+                        &mut last_polled_identity,
                         &meta,
+                        &subscribers,
+                        &active_app_resolver,
                         expected_change_count,
                         &mut owned_by_atom,
                         &mut owned_order,
                         &mut deferred_events,
                     );
-                    if result.is_some() {
+                    if matches!(result, ClearClipboardOutcome::Cleared(_)) {
                         pending_own_clear = xfixes_active;
                         if let Some(polled) = last_polled_identity.as_mut() {
                             polled.owner = x11rb::NONE;
                             polled.timestamp = None;
+                        }
+                        if !xfixes_active {
+                            last_poll_at = Instant::now();
                         }
                     }
                     let _ = reply.send(result);
@@ -940,51 +955,172 @@ fn handle_write_selection(
     Some(guard.change_count)
 }
 
+/// Result of verifying the live X11 `CLIPBOARD` selection against the last polled identity
+/// before clearing in non-XFixes fallback polling mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoXfixesClearPrecheck {
+    /// Live owner and (for external owners) ICCCM `TIMESTAMP` match the last polled snapshot.
+    Unchanged,
+    /// Selection owner or `TIMESTAMP` changed since the last poll; `record_external_owner` is
+    /// `Some(owner)` when an external change should be recorded into snapshot metadata.
+    Changed {
+        record_external_owner: Option<Window>,
+    },
+    /// Could not confirm the selection is unchanged (for example, an external owner did not
+    /// provide an ICCCM `TIMESTAMP`), so clearing must be skipped conservatively.
+    Unverifiable,
+}
+
+fn evaluate_no_xfixes_clear_precheck(
+    last_polled_identity: Option<SelectionIdentity>,
+    live_identity: SelectionIdentity,
+    owner_window: Window,
+) -> NoXfixesClearPrecheck {
+    let Some(expected) = last_polled_identity else {
+        return NoXfixesClearPrecheck::Unverifiable;
+    };
+
+    if live_identity.owner == owner_window {
+        if expected.owner == owner_window {
+            NoXfixesClearPrecheck::Unchanged
+        } else {
+            NoXfixesClearPrecheck::Changed {
+                record_external_owner: None,
+            }
+        }
+    } else if live_identity.owner == x11rb::NONE {
+        NoXfixesClearPrecheck::Changed {
+            record_external_owner: (expected.owner != x11rb::NONE).then_some(x11rb::NONE),
+        }
+    } else if expected.owner != live_identity.owner {
+        NoXfixesClearPrecheck::Changed {
+            record_external_owner: Some(live_identity.owner),
+        }
+    } else {
+        match (expected.timestamp, live_identity.timestamp) {
+            (Some(exp_ts), Some(live_ts)) if exp_ts == live_ts => NoXfixesClearPrecheck::Unchanged,
+            (_, Some(_)) => NoXfixesClearPrecheck::Changed {
+                record_external_owner: Some(live_identity.owner),
+            },
+            _ => NoXfixesClearPrecheck::Unverifiable,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_clear_selection(
     conn: &RustConnection,
     owner_window: Window,
     atoms: &X11Atoms,
+    xfixes_active: bool,
+    last_polled_identity: &mut Option<SelectionIdentity>,
     meta: &Arc<Mutex<X11SnapshotMeta>>,
+    subscribers: &Arc<SubscriberRegistry>,
+    active_app_resolver: &Arc<ActiveAppResolver>,
     expected_change_count: i64,
     owned_by_atom: &mut HashMap<Atom, Arc<Vec<u8>>>,
     owned_order: &mut Vec<(String, Atom, Arc<Vec<u8>>)>,
     deferred_events: &mut VecDeque<Event>,
-) -> Option<i64> {
+) -> ClearClipboardOutcome {
     if meta.lock().unwrap_or_else(|e| e.into_inner()).change_count != expected_change_count {
-        return None;
+        return ClearClipboardOutcome::Changed;
     }
 
+    // Acquire a server timestamp BEFORE re-verifying the live selection so that any external copy
+    // landing after `ts` will carry a newer X server last-change time and cause
+    // `SetSelectionOwner(NONE, CLIPBOARD, ts)` to be atomically ignored by the X server.
     let ts = acquire_server_timestamp(
         conn,
         owner_window,
         atoms.server_timestamp_prop,
         deferred_events,
     );
-
-    // Abort if an external clipboard change arrived while waiting for the server timestamp.
-    let saw_external_change = deferred_events.iter().any(|ev| {
-        matches!(
-            ev,
-            Event::XfixesSelectionNotify(n)
-                if n.selection == atoms.clipboard && n.owner != owner_window
-        )
-    });
-    if saw_external_change {
-        return None;
+    if ts == x11rb::CURRENT_TIME {
+        warn!("Timed out acquiring X11 server timestamp before clearing CLIPBOARD");
+        return ClearClipboardOutcome::TemporaryFailure;
     }
 
-    conn.set_selection_owner(x11rb::NONE, atoms.clipboard, ts)
-        .ok()?;
-    let current_owner = conn
+    if xfixes_active {
+        // Buffer any X11 events that arrived on the socket so we notice an external copy before
+        // issuing `SetSelectionOwner(NONE)`.
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            deferred_events.push_back(ev);
+        }
+        let saw_external_change = deferred_events.iter().any(|ev| {
+            matches!(
+                ev,
+                Event::XfixesSelectionNotify(n)
+                    if n.selection == atoms.clipboard && n.owner != owner_window
+            ) || matches!(ev, Event::SelectionClear(c) if c.selection == atoms.clipboard)
+        });
+        if saw_external_change {
+            return ClearClipboardOutcome::Changed;
+        }
+    } else {
+        // Without XFixes, poll notifications lag up to `NO_XFIXES_POLL_INTERVAL`. Re-query the
+        // live owner and external ICCCM `TIMESTAMP` right before clearing so an unpolled copy is
+        // never wiped.
+        let Ok(live_owner) = conn
+            .get_selection_owner(atoms.clipboard)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.owner)
+            .ok_or(())
+        else {
+            return ClearClipboardOutcome::TemporaryFailure;
+        };
+        let live_identity = SelectionIdentity {
+            owner: live_owner,
+            timestamp: probe_external_clipboard_timestamp(live_owner, owner_window),
+        };
+        match evaluate_no_xfixes_clear_precheck(*last_polled_identity, live_identity, owner_window)
+        {
+            NoXfixesClearPrecheck::Unchanged => {}
+            NoXfixesClearPrecheck::Changed {
+                record_external_owner,
+            } => {
+                *last_polled_identity = Some(live_identity);
+                if let Some(ext_owner) = record_external_owner {
+                    record_external_clipboard_change(
+                        ext_owner,
+                        meta,
+                        subscribers,
+                        active_app_resolver,
+                    );
+                }
+                return ClearClipboardOutcome::Changed;
+            }
+            NoXfixesClearPrecheck::Unverifiable => {
+                return ClearClipboardOutcome::Changed;
+            }
+        }
+    }
+
+    if conn
+        .set_selection_owner(x11rb::NONE, atoms.clipboard, ts)
+        .is_err()
+    {
+        return ClearClipboardOutcome::TemporaryFailure;
+    }
+    let Ok(current_owner) = conn
         .get_selection_owner(atoms.clipboard)
-        .ok()?
-        .reply()
-        .ok()?
-        .owner;
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.owner)
+        .ok_or(())
+    else {
+        return ClearClipboardOutcome::TemporaryFailure;
+    };
     if current_owner != x11rb::NONE {
-        warn!("Failed to clear X11 CLIPBOARD selection ownership");
-        return None;
+        warn!(
+            current_owner,
+            "Skipped clearing X11 CLIPBOARD because ownership was superseded"
+        );
+        return if current_owner == owner_window {
+            ClearClipboardOutcome::TemporaryFailure
+        } else {
+            ClearClipboardOutcome::Changed
+        };
     }
 
     owned_by_atom.clear();
@@ -992,13 +1128,13 @@ fn handle_clear_selection(
 
     let mut guard = meta.lock().unwrap_or_else(|e| e.into_inner());
     if guard.change_count != expected_change_count {
-        return None;
+        return ClearClipboardOutcome::Changed;
     }
     guard.change_count += 1;
     guard.own_written = false;
     guard.own_local_only = false;
     guard.active_app = None;
-    Some(guard.change_count)
+    ClearClipboardOutcome::Cleared(guard.change_count)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2137,5 +2273,128 @@ mod tests {
             Some(u32::MAX),
             64 * 1024 * 1024
         ));
+    }
+
+    #[test]
+    fn no_xfixes_clear_precheck_blocks_unpolled_and_unverifiable_changes() {
+        let our_win: Window = 100;
+        let app_a: Window = 200;
+        let app_b: Window = 300;
+
+        // Matching external owner + TIMESTAMP allows clear.
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                }),
+                SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Unchanged
+        );
+
+        // Matching own window allows clear even if polled timestamp is None vs Some(ts).
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: our_win,
+                    timestamp: Some(1234),
+                }),
+                SelectionIdentity {
+                    owner: our_win,
+                    timestamp: None,
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Unchanged
+        );
+
+        // Different external owner between polls is detected as changed and reported.
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                }),
+                SelectionIdentity {
+                    owner: app_b,
+                    timestamp: Some(1100),
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Changed {
+                record_external_owner: Some(app_b),
+            }
+        );
+
+        // Same external owner with newer TIMESTAMP is detected as changed and reported.
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                }),
+                SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1050),
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Changed {
+                record_external_owner: Some(app_a),
+            }
+        );
+
+        // External owner without verifiable TIMESTAMP must conservatively skip clearing.
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: None,
+                }),
+                SelectionIdentity {
+                    owner: app_a,
+                    timestamp: None,
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Unverifiable
+        );
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                }),
+                SelectionIdentity {
+                    owner: app_a,
+                    timestamp: None,
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Unverifiable
+        );
+
+        // Already-cleared selection skips clearing and records change if previously owned.
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                }),
+                SelectionIdentity {
+                    owner: x11rb::NONE,
+                    timestamp: None,
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Changed {
+                record_external_owner: Some(x11rb::NONE),
+            }
+        );
     }
 }

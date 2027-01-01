@@ -183,6 +183,10 @@ impl PasteSubsystem {
             .resume_pending(&tokio::runtime::Handle::current());
     }
 
+    pub(super) fn notify_system_wake(&self) {
+        self.clean_scheduler.notify_system_wake();
+    }
+
     pub(super) fn stop_pasteboard(&self) {
         if let Some(pasteboard_service) = &self.pasteboard_service {
             pasteboard_service.stop();

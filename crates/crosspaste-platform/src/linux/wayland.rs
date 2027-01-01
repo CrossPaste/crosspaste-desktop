@@ -30,7 +30,8 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 use crate::pasteboard::{
-    PasteboardChange, PasteboardContents, PasteboardReadOptions, PasteboardSnapshot, RemoteSource,
+    ClearClipboardOutcome, PasteboardChange, PasteboardContents, PasteboardReadOptions,
+    PasteboardSnapshot, RemoteSource,
 };
 
 use super::active_app::{ActiveAppResolver, LinuxActiveApp};
@@ -130,7 +131,7 @@ enum Command {
     },
     ClearSelection {
         expected_change_count: i64,
-        reply: mpsc::SyncSender<Option<i64>>,
+        reply: mpsc::SyncSender<ClearClipboardOutcome>,
     },
     Shutdown,
 }
@@ -319,16 +320,23 @@ impl WaylandBackend {
         reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
     }
 
-    pub(crate) fn clear_if_unchanged(&self, expected_change_count: i64) -> Option<i64> {
+    pub(crate) fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
         if !self.is_alive() {
-            return None;
+            return ClearClipboardOutcome::TemporaryFailure;
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.send_command(Command::ClearSelection {
-            expected_change_count,
-            reply: reply_tx,
-        })?;
-        reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
+        if self
+            .send_command(Command::ClearSelection {
+                expected_change_count,
+                reply: reply_tx,
+            })
+            .is_none()
+        {
+            return ClearClipboardOutcome::TemporaryFailure;
+        }
+        reply_rx
+            .recv_timeout(CMD_TIMEOUT)
+            .unwrap_or(ClearClipboardOutcome::TemporaryFailure)
     }
 
     pub(crate) fn subscribe_changes(
@@ -1077,23 +1085,23 @@ impl WaylandState {
         Some(new_count)
     }
 
-    fn handle_clear_selection(&mut self, expected_change_count: i64) -> Option<i64> {
+    fn handle_clear_selection(&mut self, expected_change_count: i64) -> ClearClipboardOutcome {
         let matches = {
             let guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             guard.change_count == expected_change_count
                 || guard.own_write_origin_change_count == Some(expected_change_count)
         };
         if !matches {
-            return None;
+            return ClearClipboardOutcome::Changed;
         }
         match &self.device {
             Some(ActiveDevice::Ext(dev)) => dev.set_selection(None),
             Some(ActiveDevice::Wlr(dev)) => dev.set_selection(None),
-            None => return None,
+            None => return ClearClipboardOutcome::TemporaryFailure,
         }
         if let Err(e) = self.conn.flush() {
             warn!("Failed to flush Wayland selection clear: {e}");
-            return None;
+            return ClearClipboardOutcome::TemporaryFailure;
         }
         if let Some(old) = self.current_offer.take() {
             old.destroy();
@@ -1107,7 +1115,7 @@ impl WaylandState {
         guard.from_crosspaste = false;
         guard.concealed = false;
         guard.active_app = None;
-        Some(guard.change_count)
+        ClearClipboardOutcome::Cleared(guard.change_count)
     }
 
     fn teardown(&mut self) {

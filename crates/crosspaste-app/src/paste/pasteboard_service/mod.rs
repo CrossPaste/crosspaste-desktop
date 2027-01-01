@@ -22,8 +22,8 @@ use std::time::Duration;
 use crosspaste_core::app_info::APP_NAME;
 use crosspaste_core::paste::{PasteData, PasteItem};
 use crosspaste_platform::pasteboard::{
-    ActiveApp, FullscreenState, Pasteboard, PasteboardChange, PasteboardReadOptions,
-    PasteboardSnapshot,
+    ActiveApp, ClearClipboardOutcome, FullscreenState, Pasteboard, PasteboardChange,
+    PasteboardReadOptions, PasteboardSnapshot,
 };
 use crosspaste_storage::path::UserDataPathProvider;
 use tokio::sync::Notify;
@@ -60,6 +60,23 @@ const MIN_SOURCE_LOOKUP: Duration = Duration::from_millis(20);
 /// (Kotlin `exponentialBackoffUntilValid(20, 1000)`).
 const READ_RETRY_INITIAL: Duration = Duration::from_millis(20);
 const READ_RETRY_BUDGET: Duration = Duration::from_millis(1000);
+
+/// Result of attempting to clear the live OS system clipboard for expired text paste IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearClipboardAttempt {
+    /// The live OS clipboard matched an expired paste ID and was cleared.
+    Cleared,
+    /// The live OS clipboard did not match any expired paste ID, had already changed, or
+    /// clearing is unsupported on this backend — no retry is needed.
+    NotMatchedOrChanged,
+    /// The live OS clipboard still matched an expired paste ID, but the OS clear failed
+    /// transiently (for example, Windows `OpenClipboard` lock contention). Callers may retry
+    /// with bounded backoff using `paste_id` and `expected_change_count`.
+    RetryableFailure {
+        paste_id: i64,
+        expected_change_count: i64,
+    },
+}
 
 /// The pasteboard settings of `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,27 +439,54 @@ impl PasteboardService {
     /// Clears the OS system clipboard ONLY if its live content still corresponds to one of
     /// `expired_paste_ids` (matching the tracked `change_count` or resynced Wayland own-write
     /// origin). Never touches the clipboard when the user has already copied newer content.
-    pub async fn clear_if_matches_paste_ids(&self, expired_paste_ids: &[i64]) -> bool {
+    pub async fn clear_if_matches_paste_ids(
+        &self,
+        expired_paste_ids: &[i64],
+    ) -> ClearClipboardAttempt {
+        self.clear_matching_paste_ids(expired_paste_ids, None).await
+    }
+
+    /// Retries a previously failed system clipboard clear for a specific `(paste_id,
+    /// expected_change_count)` pair, aborting immediately if the tracked or live clipboard has
+    /// moved on to newer content.
+    pub async fn retry_clear_if_matches(
+        &self,
+        paste_id: i64,
+        expected_change_count: i64,
+    ) -> ClearClipboardAttempt {
+        self.clear_matching_paste_ids(&[paste_id], Some(expected_change_count))
+            .await
+    }
+
+    async fn clear_matching_paste_ids(
+        &self,
+        expired_paste_ids: &[i64],
+        required_change_count: Option<i64>,
+    ) -> ClearClipboardAttempt {
         if expired_paste_ids.is_empty() {
-            return false;
+            return ClearClipboardAttempt::NotMatchedOrChanged;
         }
         // Fast path: avoid acquiring `write_lock` or probing the OS clipboard when the active
         // tracked paste ID is not among the expired rows.
         let maybe_matches = {
             let current = *crate::concurrency::lock(&self.current_paste);
             let last_own = *crate::concurrency::lock(&self.last_own_write);
-            current.is_some_and(|(_, id)| expired_paste_ids.contains(&id))
-                || matches!(last_own, Some((_, Some(id))) if expired_paste_ids.contains(&id))
+            current.is_some_and(|(count, id)| {
+                expired_paste_ids.contains(&id)
+                    && required_change_count.is_none_or(|req| req == count)
+            }) || matches!(last_own, Some((_, Some(id))) if expired_paste_ids.contains(&id))
         };
         if !maybe_matches {
-            return false;
+            return ClearClipboardAttempt::NotMatchedOrChanged;
         }
 
         let _guard = self.write_lock.lock().await;
         let current = *crate::concurrency::lock(&self.current_paste);
         let last_own = *crate::concurrency::lock(&self.last_own_write);
 
-        let direct_match = current.filter(|(_, id)| expired_paste_ids.contains(id));
+        let direct_match = current.filter(|&(count, id)| {
+            expired_paste_ids.contains(&id) && required_change_count.is_none_or(|req| req == count)
+        });
         let resync_match = match last_own {
             Some((write_count, Some(id))) if expired_paste_ids.contains(&id) => {
                 Some((write_count, id))
@@ -450,39 +494,66 @@ impl PasteboardService {
             _ => None,
         };
         if direct_match.is_none() && resync_match.is_none() {
-            return false;
+            return ClearClipboardAttempt::NotMatchedOrChanged;
         }
 
-        let cleared = blocking(&self.pasteboard, move |p| {
-            if let Some((expected_count, paste_id)) = direct_match
-                && let Some(new_count) = p.clear_if_unchanged(expected_count)
-            {
-                return Some((new_count, paste_id));
+        let outcome = blocking(&self.pasteboard, move |p| {
+            if let Some((expected_count, paste_id)) = direct_match {
+                match p.clear_if_unchanged(expected_count) {
+                    ClearClipboardOutcome::Cleared(new_count) => {
+                        return Ok((new_count, paste_id));
+                    }
+                    ClearClipboardOutcome::TemporaryFailure => {
+                        return Err(Some((paste_id, expected_count)));
+                    }
+                    ClearClipboardOutcome::Changed | ClearClipboardOutcome::Unsupported => {}
+                }
             }
             if let Some((write_count, paste_id)) = resync_match {
                 let live = p.change_count();
-                if p.own_write_origin_change_count(live) == Some(write_count)
-                    && let Some(new_count) = p.clear_if_unchanged(live)
+                let resync_count_matches =
+                    required_change_count.is_none_or(|req| req == write_count || req == live);
+                if resync_count_matches
+                    && p.own_write_origin_change_count(live) == Some(write_count)
                 {
-                    return Some((new_count, paste_id));
+                    match p.clear_if_unchanged(live) {
+                        ClearClipboardOutcome::Cleared(new_count) => {
+                            return Ok((new_count, paste_id));
+                        }
+                        ClearClipboardOutcome::TemporaryFailure => {
+                            return Err(Some((paste_id, live)));
+                        }
+                        ClearClipboardOutcome::Changed | ClearClipboardOutcome::Unsupported => {}
+                    }
                 }
             }
-            None
+            Err(None)
         })
         .await;
 
-        if let Some((new_change_count, paste_id)) = cleared {
-            self.change_count.store(new_change_count, Ordering::Relaxed);
-            *crate::concurrency::lock(&self.owner_change_count) = None;
-            *crate::concurrency::lock(&self.current_paste) = None;
-            *crate::concurrency::lock(&self.last_own_write) = None;
-            info!(
-                paste_id,
-                "Cleared system clipboard for expired text history item"
-            );
-            true
-        } else {
-            false
+        match outcome {
+            Ok((new_change_count, paste_id)) => {
+                self.change_count.store(new_change_count, Ordering::Relaxed);
+                *crate::concurrency::lock(&self.owner_change_count) = None;
+                *crate::concurrency::lock(&self.current_paste) = None;
+                *crate::concurrency::lock(&self.last_own_write) = None;
+                info!(
+                    paste_id,
+                    "Cleared system clipboard for expired text history item"
+                );
+                ClearClipboardAttempt::Cleared
+            }
+            Err(Some((paste_id, expected_change_count))) => {
+                warn!(
+                    paste_id,
+                    "System clipboard clear temporarily failed; eligible for bounded retry"
+                );
+                ClearClipboardAttempt::RetryableFailure {
+                    paste_id,
+                    expected_change_count,
+                }
+            }
+            Err(None) => ClearClipboardAttempt::NotMatchedOrChanged,
         }
     }
 

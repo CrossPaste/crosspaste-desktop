@@ -31,8 +31,8 @@ use crate::pasteboard::markers::{
     MACOS_PASTEBOARD_SOURCE_TYPE as PASTEBOARD_SOURCE,
 };
 use crate::pasteboard::{
-    ActiveApp, NativeClipboardFlavor, Pasteboard, PasteboardChange, PasteboardContents,
-    PasteboardReadOptions, PasteboardSnapshot, RemoteSource, Representation,
+    ActiveApp, ClearClipboardOutcome, NativeClipboardFlavor, Pasteboard, PasteboardChange,
+    PasteboardContents, PasteboardReadOptions, PasteboardSnapshot, RemoteSource, Representation,
 };
 
 const UTF8_TEXT: &str = "public.utf8-plain-text";
@@ -755,14 +755,15 @@ impl Pasteboard for MacosPasteboard {
         })
     }
 
-    fn clear_if_unchanged(&self, expected_change_count: i64) -> Option<i64> {
+    fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
         autoreleasepool(|_| {
             let pasteboard = self.pasteboard();
             if pasteboard.changeCount() as i64 != expected_change_count {
-                return None;
+                return ClearClipboardOutcome::Changed;
             }
-            pasteboard.clearContents();
-            Some(pasteboard.changeCount() as i64)
+            // `clearContents()` returns the exact changeCount produced by our clear, avoiding a
+            // second `changeCount` read that could race with another app copying right after clear.
+            ClearClipboardOutcome::Cleared(pasteboard.clearContents() as i64)
         })
     }
 }
@@ -1487,19 +1488,35 @@ mod tests {
                 .set_items(&[vec![entry(UTF8_TEXT, b"2fa-482910")]])
                 .unwrap();
             // Mismatched expected count must leave clipboard intact.
-            assert_eq!(pasteboard.clear_if_unchanged(count1 - 1), None);
+            assert_eq!(
+                pasteboard.clear_if_unchanged(count1 - 1),
+                ClearClipboardOutcome::Changed
+            );
             assert_eq!(
                 pasteboard.read().unwrap().representations,
                 vec![Representation::Text("2fa-482910".into())]
             );
 
-            // Matching expected count clears clipboard and advances change_count.
-            let cleared_count = pasteboard
-                .clear_if_unchanged(count1)
-                .expect("matching change_count should clear pasteboard");
+            // Matching expected count clears clipboard and returns the exact clearContents() count.
+            let ClearClipboardOutcome::Cleared(cleared_count) =
+                pasteboard.clear_if_unchanged(count1)
+            else {
+                panic!("matching change_count should clear pasteboard");
+            };
             assert_ne!(cleared_count, count1);
             assert_eq!(pasteboard.change_count(), cleared_count);
             assert!(pasteboard.read().is_none());
+
+            // A subsequent write advances change_count past the returned clear count so capture
+            // never confuses it with our own clear.
+            let count2 = pasteboard
+                .set_items(&[vec![entry(UTF8_TEXT, b"after-clear")]])
+                .unwrap();
+            assert_eq!(count2, cleared_count + 1);
+            assert_eq!(
+                pasteboard.read().unwrap().representations,
+                vec![Representation::Text("after-clear".into())]
+            );
         });
     }
 }
