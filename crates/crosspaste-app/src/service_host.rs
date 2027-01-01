@@ -129,6 +129,13 @@ pub struct ServiceHostOptions {
     /// Tests can disable this explicitly so `--release` test runs never touch the host user's
     /// login items.
     pub apply_launch_at_login: bool,
+    /// Whether GUI startup should register the `com.crosspaste.desktop` Chrome Native Messaging
+    /// Host manifests / Windows HKCU registry keys.
+    ///
+    /// Defaults to `true` for [`LaunchMode::Gui`] (unless disabled via
+    /// `CROSSPASTE_DISABLE_NATIVE_MESSAGING_HOST_REGISTRATION`) and `false` for
+    /// [`LaunchMode::Headless`].
+    pub register_native_messaging_host: bool,
     /// Optional clipboard backend override. When `None`, uses the platform system clipboard.
     /// Tests can pass an isolated or mock [`crosspaste_platform::pasteboard::Pasteboard`] so test
     /// runs never overwrite the host user's clipboard.
@@ -163,6 +170,8 @@ impl ServiceHostOptions {
     pub fn for_mode(mode: LaunchMode) -> Self {
         Self {
             apply_launch_at_login: mode == LaunchMode::Gui && !auto_start_sync_disabled_by_env(),
+            register_native_messaging_host: mode == LaunchMode::Gui
+                && !crate::native_messaging::native_messaging_registration_disabled_by_env(),
             pasteboard: None,
             allow_storage_migration: !cfg!(debug_assertions),
         }
@@ -276,6 +285,7 @@ impl ServiceHost {
 
         app.cli_server()
             .set_apply_launch_at_login(options.apply_launch_at_login);
+        app.set_register_native_messaging_host(options.register_native_messaging_host);
         let sync_state = match runtime.block_on(app.start_with_mode(mode)) {
             Ok(sync_state) => sync_state,
             Err(error) => {
@@ -489,6 +499,7 @@ mod tests {
             single,
             ServiceHostOptions {
                 apply_launch_at_login: false,
+                register_native_messaging_host: false,
                 pasteboard: None,
                 allow_storage_migration: !cfg!(debug_assertions),
             },
@@ -505,6 +516,7 @@ mod tests {
             single,
             ServiceHostOptions {
                 apply_launch_at_login: false,
+                register_native_messaging_host: false,
                 pasteboard: None,
                 allow_storage_migration: !cfg!(debug_assertions),
             },

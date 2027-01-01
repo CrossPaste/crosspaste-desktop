@@ -936,3 +936,57 @@ fn device_channel_badge_and_lan_controls_match_transport_channel() {
     };
     assert!(dual_cloud_down_lan_connecting.is_lan_connecting());
 }
+
+#[test]
+fn cloud_extension_device_maps_icon_cloud_badge_hides_allow_send_and_keeps_allow_receive() {
+    let mut ext_cloud = CloudAccountDevice::from_wire_platform(
+        "ext-cloud-1",
+        "dev-ext-1",
+        "Chrome on MacBook",
+        "extension",
+        "",
+        "",
+    );
+    ext_cloud.allow_receive = true;
+
+    assert_eq!(ext_cloud.platform_kind, DevicePlatformKind::ChromeExtension);
+
+    let online_state = CloudDevicesState {
+        devices: vec![ext_cloud.clone()],
+        link_state: CloudLinkState::Connected,
+        presence: HashSet::from(["ext-cloud-1".to_owned()]),
+    };
+
+    let merged_online = merge_device_ui_models(&[], &online_state, "local-mac", "local-dev");
+    assert_eq!(merged_online.len(), 1);
+    let dev = &merged_online[0];
+    assert_eq!(dev.platform_kind, DevicePlatformKind::ChromeExtension);
+    assert_eq!(dev.channel, DeviceTransportChannel::Cloud);
+    assert_eq!(dev.channel_badge(), DeviceChannelBadgeKind::CloudOnline);
+    assert!(dev.online);
+    assert!(dev.cloud_online);
+    assert!(!dev.lan_online);
+    assert!(dev.lan.is_none());
+    assert!(dev.cloud.is_some());
+    assert!(!dev.show_allow_send_control());
+    assert!(!dev.show_lan_device_actions());
+    assert!(dev.allow_receive);
+
+    // Offline + allowReceive=false preserves ChromeExtension icon, CloudOffline badge, hidden allowSend.
+    ext_cloud.allow_receive = false;
+    let offline_state = CloudDevicesState {
+        devices: vec![ext_cloud],
+        link_state: CloudLinkState::Connected,
+        presence: HashSet::new(),
+    };
+    let merged_offline = merge_device_ui_models(&[], &offline_state, "local-mac", "local-dev");
+    let dev_off = &merged_offline[0];
+    assert_eq!(dev_off.platform_kind, DevicePlatformKind::ChromeExtension);
+    assert_eq!(
+        dev_off.channel_badge(),
+        DeviceChannelBadgeKind::CloudOffline
+    );
+    assert!(!dev_off.online);
+    assert!(!dev_off.show_allow_send_control());
+    assert!(!dev_off.allow_receive);
+}

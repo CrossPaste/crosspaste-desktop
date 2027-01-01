@@ -838,6 +838,11 @@ if [ "${1:-}" = "--cli" ]; then
     shift
     exec "${HERE}/usr/bin/crosspaste" "$@"
 fi
+case "${1:-}" in
+    native-messaging-host|chrome-extension://*)
+        exec "${HERE}/usr/bin/crosspaste" "$@"
+        ;;
+esac
 if [ ! -f "${HERE}/usr/lib/.rpath-patched" ]; then
     export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi

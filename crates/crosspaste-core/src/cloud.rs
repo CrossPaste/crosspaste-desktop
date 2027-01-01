@@ -262,4 +262,30 @@ mod tests {
         assert_eq!(CloudTargetScope::All.merge(&inc_a), CloudTargetScope::All);
         assert_eq!(inc_a.merge(&CloudTargetScope::All), CloudTargetScope::All);
     }
+
+    #[test]
+    fn extension_platform_aliases_match_and_merge_consistently() {
+        let exclude_ext = CloudTargetScope::ExcludePlatforms {
+            platforms: IndexSet::from(["extension".to_owned()]),
+            include_device_ids: IndexSet::from(["ext-override".to_owned()]),
+        };
+
+        assert!(!exclude_ext.matches("ext-1", &Platform::named(Platform::CHROME_EXTENSION)));
+        assert!(!exclude_ext.matches_platform_name("ext-1", "extension"));
+        assert!(!exclude_ext.matches_platform_name("ext-1", "chrome_extension"));
+        assert!(exclude_ext.matches("ext-override", &Platform::named(Platform::CHROME_EXTENSION)));
+        assert!(exclude_ext.matches("mac-1", &Platform::named(Platform::MACOS)));
+
+        let exclude_legacy = CloudTargetScope::exclude_platforms(["chrome_extension", "macos"]);
+        assert_eq!(
+            exclude_ext.merge(&exclude_legacy),
+            CloudTargetScope::ExcludePlatforms {
+                platforms: IndexSet::from(["extension".to_owned()]),
+                include_device_ids: IndexSet::from(["ext-override".to_owned()]),
+            }
+        );
+
+        let exclude_apple = CloudTargetScope::exclude_platforms(["macos", "ios", "ipados"]);
+        assert!(exclude_apple.matches_platform_name("ext-1", "extension"));
+    }
 }

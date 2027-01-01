@@ -140,6 +140,7 @@ fn start_test_host_with_pasteboard(
         single_instance_for(dir, port),
         ServiceHostOptions {
             apply_launch_at_login: false,
+            register_native_messaging_host: false,
             pasteboard: Some(pasteboard),
             allow_storage_migration: !cfg!(debug_assertions),
         },
@@ -370,6 +371,7 @@ fn negative_search_window_height_clamps_to_minimum() {
         single,
         ServiceHostOptions {
             apply_launch_at_login: false,
+            register_native_messaging_host: false,
             pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
             allow_storage_migration: !cfg!(debug_assertions),
         },
@@ -1137,6 +1139,7 @@ fn concurrent_import_and_migration_preserves_all_reported_imported_records() {
             single_for_migration,
             ServiceHostOptions {
                 apply_launch_at_login: false,
+                register_native_messaging_host: false,
                 pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
                 allow_storage_migration: true,
             },
@@ -1309,6 +1312,7 @@ fn universal_clipboard_saves_one_time_hint_when_apple_peer_is_paired() {
         single,
         ServiceHostOptions {
             apply_launch_at_login: false,
+            register_native_messaging_host: false,
             pasteboard: Some(pasteboard.clone()),
             allow_storage_migration: false,
         },
@@ -1440,6 +1444,7 @@ fn consume_dropped_content_records_paste_and_warns_when_oversized() {
         single,
         ServiceHostOptions {
             apply_launch_at_login: false,
+            register_native_messaging_host: false,
             pasteboard: None,
             allow_storage_migration: false,
         },
@@ -1516,6 +1521,7 @@ fn mcp_server_settings_start_restart_preserve_on_busy_port_and_stop() {
         single,
         ServiceHostOptions {
             apply_launch_at_login: false,
+            register_native_messaging_host: false,
             pasteboard: None,
             allow_storage_migration: false,
         },
@@ -1609,6 +1615,7 @@ fn concurrent_storage_statistics_and_migration_preserves_uncheckpointed_wal_reco
             single,
             ServiceHostOptions {
                 apply_launch_at_login: false,
+                register_native_messaging_host: false,
                 pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
                 allow_storage_migration: true,
             },
@@ -1726,6 +1733,7 @@ fn first_launch_seeds_guide_cards_and_locale_switch_updates_them() {
         single_instance_for_launch(dir.path(), 0, true),
         ServiceHostOptions {
             apply_launch_at_login: false,
+            register_native_messaging_host: false,
             pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
             allow_storage_migration: false,
         },
@@ -1804,6 +1812,7 @@ fn startup_installs_crosspaste_source_icon_and_supports_color_rtf_and_ocr_record
         single_instance_for_launch(dir.path(), 0, false),
         ServiceHostOptions {
             apply_launch_at_login: false,
+            register_native_messaging_host: false,
             pasteboard: Some(pasteboard.clone()),
             allow_storage_migration: false,
         },
