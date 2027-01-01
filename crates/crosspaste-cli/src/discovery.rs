@@ -357,13 +357,53 @@ pub(crate) fn resolve_gui_launch_target_from_exe(resolved_exe: &Path) -> Option<
     }
 }
 
-/// Resolved Linux GUI launch command for CLI auto-start (`crosspaste --start`).
+/// Resolved Linux GUI or headless launch command for CLI auto-start (`crosspaste --start`).
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LinuxGuiLaunchSpec {
     pub executable: PathBuf,
     pub args: Vec<String>,
     pub clear_argv0: bool,
+}
+
+/// Resolves the Linux headless daemon launch command from the running CLI binary.
+///
+/// Inside a validated AppImage, routes headless auto-start through the outer `$APPIMAGE`
+/// (preserving `--appimage-extract-and-run` when active and clearing `ARGV0`) so the background
+/// daemon owns an independent AppImage mount/extraction lifecycle instead of referencing the
+/// parent CLI invocation's ephemeral `/tmp/.mount_*` or `/tmp/appimage_extracted_*` directory.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn resolve_linux_headless_launch_spec(
+    resolved_exe: &Path,
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+    extract_env: Option<&std::ffi::OsStr>,
+) -> LinuxGuiLaunchSpec {
+    let persistent = crosspaste_cli_protocol::linux_exec::resolve_linux_persistent_executable_info(
+        resolved_exe,
+        appimage,
+        appdir,
+        extract_env,
+    );
+    if persistent.is_appimage {
+        let mut args = Vec::new();
+        if persistent.appimage_extract_and_run {
+            args.push("--appimage-extract-and-run".to_owned());
+        }
+        // Pass `--headless` directly (without `--cli`) so `AppRun` handles it regardless of
+        // whether the outer AppImage file is named `CrossPaste-*.AppImage` or `crosspaste`.
+        args.push("--headless".to_owned());
+        return LinuxGuiLaunchSpec {
+            executable: persistent.path,
+            args,
+            clear_argv0: true,
+        };
+    }
+    LinuxGuiLaunchSpec {
+        executable: resolved_exe.to_path_buf(),
+        args: vec!["--headless".to_owned()],
+        clear_argv0: false,
+    }
 }
 
 /// Resolves the Linux GUI launch command from the running CLI binary.
@@ -479,13 +519,22 @@ pub fn launch_app(gui_environment: bool) -> bool {
             let Ok(exe) = std::env::current_exe() else {
                 return false;
             };
-            Command::new(&exe)
-                .arg("--headless")
+            let resolved_exe = fs::canonicalize(&exe).unwrap_or(exe);
+            let spec = resolve_linux_headless_launch_spec(
+                &resolved_exe,
+                std::env::var_os("APPIMAGE").as_deref(),
+                std::env::var_os("APPDIR").as_deref(),
+                std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").as_deref(),
+            );
+            let mut cmd = Command::new(&spec.executable);
+            cmd.args(&spec.args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .is_ok()
+                .stderr(Stdio::null());
+            if spec.clear_argv0 {
+                cmd.env_remove("ARGV0");
+            }
+            cmd.spawn().is_ok()
         }
     }
 
@@ -495,7 +544,8 @@ pub fn launch_app(gui_environment: bool) -> bool {
         let Some(target) = resolve_gui_launch_target() else {
             return false;
         };
-        Command::new(&target)
+        let launch_target = normalize_windows_spawn_path(&target);
+        Command::new(&launch_target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -507,6 +557,38 @@ pub fn launch_app(gui_environment: bool) -> bool {
     {
         let _ = gui_environment;
         false
+    }
+}
+
+/// Strips Windows `\\?\` verbatim drive/UNC prefixes when the resulting Win32 path fits within
+/// `MAX_PATH` (`< 260` UTF-16 code units) so child WinUI 3 / MSIX processes receive a standard
+/// executable path in `GetModuleFileNameW` instead of a verbatim prefix.
+#[cfg(any(windows, test))]
+fn normalize_windows_spawn_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() > 4
+            && rest
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            format!(r"\\{}", &rest[4..])
+        } else if rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\'
+        {
+            rest.to_owned()
+        } else {
+            return path.to_path_buf();
+        }
+    } else {
+        return path.to_path_buf();
+    };
+    if stripped.encode_utf16().count() < 260 {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -663,5 +745,79 @@ mod tests {
         assert_eq!(direct_spec.executable, gui);
         assert!(direct_spec.args.is_empty());
         assert!(!direct_spec.clear_argv0);
+    }
+
+    #[test]
+    fn linux_appimage_headless_launch_routes_through_outer_appimage() {
+        let dir = tempfile::tempdir().unwrap();
+        let extracted = dir.path().join("appimage_extracted_xyz");
+        let usr_bin = extracted.join("usr/bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        let cli = usr_bin.join("crosspaste");
+        fs::write(&cli, b"cli").unwrap();
+
+        let outer = dir.path().join("测试 应用 CrossPaste.AppImage");
+        fs::write(&outer, b"appimage").unwrap();
+
+        let spec = resolve_linux_headless_launch_spec(
+            &cli,
+            Some(outer.as_os_str()),
+            Some(extracted.as_os_str()),
+            None,
+        );
+        assert_eq!(spec.executable, outer);
+        assert_eq!(spec.args, vec!["--appimage-extract-and-run", "--headless"]);
+        assert!(spec.clear_argv0);
+
+        let mount_dir = dir.path().join(".mount_CrossP123");
+        let mount_bin = mount_dir.join("usr/bin");
+        fs::create_dir_all(&mount_bin).unwrap();
+        let mount_cli = mount_bin.join("crosspaste");
+        fs::write(&mount_cli, b"cli").unwrap();
+
+        let fuse_spec = resolve_linux_headless_launch_spec(
+            &mount_cli,
+            Some(outer.as_os_str()),
+            Some(mount_dir.as_os_str()),
+            None,
+        );
+        assert_eq!(fuse_spec.executable, outer);
+        assert_eq!(fuse_spec.args, vec!["--headless"]);
+        assert!(fuse_spec.clear_argv0);
+
+        let direct_spec = resolve_linux_headless_launch_spec(&cli, None, None, None);
+        assert_eq!(direct_spec.executable, cli);
+        assert_eq!(direct_spec.args, vec!["--headless"]);
+        assert!(!direct_spec.clear_argv0);
+    }
+
+    #[test]
+    fn windows_spawn_path_strips_short_verbatim_drive_and_unc_but_keeps_long_or_volume() {
+        assert_eq!(
+            normalize_windows_spawn_path(Path::new(r"\\?\C:\Program Files\测试\CrossPaste.exe")),
+            PathBuf::from(r"C:\Program Files\测试\CrossPaste.exe")
+        );
+        // Non-ASCII first directory component right after `<drive>:\` (byte index 3..4 sits
+        // inside a multi-byte UTF-8 character and must never panic).
+        assert_eq!(
+            normalize_windows_spawn_path(Path::new(r"\\?\D:\应用\CrossPaste.exe")),
+            PathBuf::from(r"D:\应用\CrossPaste.exe")
+        );
+        assert_eq!(
+            normalize_windows_spawn_path(Path::new(r"\\?\C:\équipe\CrossPaste.exe")),
+            PathBuf::from(r"C:\équipe\CrossPaste.exe")
+        );
+        assert_eq!(
+            normalize_windows_spawn_path(Path::new(r"\\?\UNC\server\share\CrossPaste.exe")),
+            PathBuf::from(r"\\server\share\CrossPaste.exe")
+        );
+        assert_eq!(
+            normalize_windows_spawn_path(Path::new(r"\\?\Unc\服务器\共享\CrossPaste.exe")),
+            PathBuf::from(r"\\服务器\共享\CrossPaste.exe")
+        );
+        let volume = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\CrossPaste.exe");
+        assert_eq!(normalize_windows_spawn_path(volume), volume);
+        let long = PathBuf::from(format!(r"\\?\C:\{}\CrossPaste.exe", "a".repeat(260)));
+        assert_eq!(normalize_windows_spawn_path(&long), long);
     }
 }

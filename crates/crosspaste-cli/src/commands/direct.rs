@@ -48,6 +48,7 @@ pub(super) fn run_direct_send_file(args: SendFileArgs) -> ExitCode {
 pub(super) fn run_headless() -> ExitCode {
     #[cfg(feature = "embedded-daemon")]
     {
+        crosspaste_app::logging::init_early_stderr();
         crosspaste_app::cli::direct::run_headless()
     }
 
@@ -299,6 +300,124 @@ fn strip_windows_verbatim_prefix_wide(wide: Vec<u16>) -> Vec<u16> {
     wide
 }
 
+#[cfg(any(all(not(feature = "embedded-daemon"), windows), test))]
+const WINDOWS_MAX_PATH_UTF16: usize = 260;
+
+#[cfg(any(all(not(feature = "embedded-daemon"), windows), test))]
+fn is_windows_verbatim_wide(wide: &[u16]) -> bool {
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    wide.len() >= 4 && wide[..4] == VERBATIM
+}
+
+#[cfg(any(all(not(feature = "embedded-daemon"), windows), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsDllLoadAttempt {
+    wide_nul: Vec<u16>,
+    use_altered_search_path: bool,
+}
+
+/// Builds an ordered list of `LoadLibraryExW` attempts for loading sibling `crosspaste_ffi.dll`.
+///
+/// - Prefers `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` with a
+///   normalized non-verbatim `< MAX_PATH` path so dependency lookup stays scoped to the DLL's
+///   directory and Windows system directories (never CWD/`PATH`).
+/// - When `fs::canonicalize` produces a volume-GUID path (`\\?\Volume{...}\`) or a deep
+///   non-ASCII/space path (`>= 260` UTF-16 code units), tries a non-canonicalized `< MAX_PATH`
+///   sibling first (if present), then the normalized path (which succeeds when `LongPathsEnabled`
+///   is active), and finally falls back to the verbatim path with `LOAD_WITH_ALTERED_SEARCH_PATH`
+///   because `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` rejects `\\?\` paths with
+///   `ERROR_INVALID_PARAMETER`.
+#[cfg(any(all(not(feature = "embedded-daemon"), windows), test))]
+fn build_windows_dll_load_plan<F>(
+    canonical_wide: Vec<u16>,
+    resolve_raw_fallback: F,
+) -> Vec<WindowsDllLoadAttempt>
+where
+    F: FnOnce() -> Option<Vec<u16>>,
+{
+    let mut plan = Vec::new();
+    let push_unique = |plan: &mut Vec<WindowsDllLoadAttempt>,
+                       mut wide: Vec<u16>,
+                       use_altered_search_path: bool| {
+        if wide.last() != Some(&0) {
+            wide.push(0);
+        }
+        let attempt = WindowsDllLoadAttempt {
+            wide_nul: wide,
+            use_altered_search_path,
+        };
+        if !plan.contains(&attempt) {
+            plan.push(attempt);
+        }
+    };
+
+    let stripped = strip_windows_verbatim_prefix_wide(canonical_wide.clone());
+    let stripped_is_verbatim = is_windows_verbatim_wide(&stripped);
+    let stripped_fits_max_path = !stripped_is_verbatim && stripped.len() < WINDOWS_MAX_PATH_UTF16;
+
+    if stripped_fits_max_path {
+        push_unique(&mut plan, stripped, false);
+        return plan;
+    }
+
+    if let Some(raw_wide) = resolve_raw_fallback() {
+        let raw_stripped = strip_windows_verbatim_prefix_wide(raw_wide);
+        if !is_windows_verbatim_wide(&raw_stripped) && raw_stripped.len() < WINDOWS_MAX_PATH_UTF16 {
+            push_unique(&mut plan, raw_stripped, false);
+        }
+    }
+
+    if !stripped_is_verbatim {
+        push_unique(&mut plan, stripped, false);
+    }
+
+    push_unique(&mut plan, canonical_wide, true);
+    plan
+}
+
+/// Formats a user-facing error when `LoadLibraryExW` fails to load `crosspaste_ffi.dll`,
+/// stripping noisy `\\?\` prefixes and surfacing actionable hints for missing runtime dependencies
+/// (`ERROR_MOD_NOT_FOUND` = 126) or architecture mismatches (`ERROR_BAD_EXE_FORMAT` = 193).
+#[cfg(any(all(not(feature = "embedded-daemon"), windows), test))]
+fn format_windows_dll_load_error(
+    dll_path: &Path,
+    raw_os_error: Option<i32>,
+    err_display: &str,
+) -> String {
+    let raw_display = dll_path.to_string_lossy();
+    let display_path = if let Some(rest) = raw_display.strip_prefix(r"\\?\") {
+        if rest.len() > 4
+            && rest
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            format!(r"\\{}", &rest[4..])
+        } else if rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\'
+        {
+            rest.to_owned()
+        } else {
+            raw_display.into_owned()
+        }
+    } else {
+        raw_display.into_owned()
+    };
+
+    match raw_os_error {
+        Some(126) => format!(
+            "Error: failed to load '{display_path}': {err_display} \
+             (a required native dependency may be missing; try reinstalling CrossPaste or installing the Microsoft Visual C++ Redistributable)"
+        ),
+        Some(193) => format!(
+            "Error: failed to load '{display_path}': {err_display} \
+             (architecture mismatch between crosspaste-cli.exe and crosspaste_ffi.dll; try reinstalling CrossPaste)"
+        ),
+        _ => format!("Error: failed to load '{display_path}': {err_display}"),
+    }
+}
+
 #[cfg(all(not(feature = "embedded-daemon"), windows))]
 fn invoke_windows_ffi_dll<F>(call: F) -> ExitCode
 where
@@ -306,14 +425,15 @@ where
 {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
-        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
     };
 
     let Ok(exe) = std::env::current_exe() else {
         eprintln!("Error: unable to determine current CLI executable path");
         return ExitCode::from(EXIT_ERROR);
     };
-    let resolved_exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let resolved_exe = fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
     let Some(dll_path) = resolve_windows_ffi_dll_from_exe(&resolved_exe) else {
         eprintln!(
             "Error: crosspaste_ffi.dll not found beside '{}'. \
@@ -322,24 +442,44 @@ where
         );
         return ExitCode::from(EXIT_ERROR);
     };
-    let mut wide = strip_windows_verbatim_prefix_wide(dll_path.as_os_str().encode_wide().collect());
-    wide.push(0);
-    let module = unsafe {
-        LoadLibraryExW(
-            wide.as_ptr(),
-            std::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        )
-    };
-    if module.is_null() {
-        let err = std::io::Error::last_os_error();
-        eprintln!("Error: failed to load '{}': {err}", dll_path.display());
+    let plan = build_windows_dll_load_plan(dll_path.as_os_str().encode_wide().collect(), || {
+        if exe == resolved_exe {
+            return None;
+        }
+        resolve_windows_ffi_dll_from_exe(&exe)
+            .filter(|raw_dll| raw_dll != &dll_path)
+            .map(|raw_dll| raw_dll.as_os_str().encode_wide().collect())
+    });
+
+    let mut loaded_module = std::ptr::null_mut();
+    let mut last_error: Option<std::io::Error> = None;
+    for attempt in &plan {
+        let flags = if attempt.use_altered_search_path {
+            LOAD_WITH_ALTERED_SEARCH_PATH
+        } else {
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        };
+        let module =
+            unsafe { LoadLibraryExW(attempt.wide_nul.as_ptr(), std::ptr::null_mut(), flags) };
+        if !module.is_null() {
+            loaded_module = module;
+            break;
+        }
+        last_error = Some(std::io::Error::last_os_error());
+    }
+
+    if loaded_module.is_null() {
+        let err = last_error.unwrap_or_else(std::io::Error::last_os_error);
+        eprintln!(
+            "{}",
+            format_windows_dll_load_error(&dll_path, err.raw_os_error(), &err.to_string())
+        );
         return ExitCode::from(EXIT_ERROR);
     }
     // Intentionally leave `crosspaste_ffi.dll` mapped until process exit: unloading a Rust DLL
     // with worker threads / TLS state via `FreeLibrary` right before exit can deadlock under the
     // Windows loader lock.
-    let code = call(module);
+    let code = call(loaded_module);
     ExitCode::from(u8::try_from(code).unwrap_or(EXIT_ERROR))
 }
 
@@ -450,5 +590,96 @@ mod tests {
             ))),
             r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\crosspaste_ffi.dll"
         );
+    }
+
+    #[test]
+    fn windows_dll_load_plan_handles_non_ascii_volume_guid_and_long_paths() {
+        let to_utf16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        let from_nul_utf16 = |w: &[u16]| {
+            assert_eq!(w.last(), Some(&0));
+            String::from_utf16(&w[..w.len() - 1]).unwrap()
+        };
+
+        // 1. Standard non-ASCII + space path (< MAX_PATH): single secure DLL-load-dir attempt
+        //    and the lazy raw-fallback resolver must NOT be invoked.
+        let mut fallback_called = false;
+        let normal = build_windows_dll_load_plan(
+            to_utf16(r"\\?\C:\Users\测试 用户\Cross Paste\crosspaste_ffi.dll"),
+            || {
+                fallback_called = true;
+                None
+            },
+        );
+        assert!(!fallback_called);
+        assert_eq!(normal.len(), 1);
+        assert!(!normal[0].use_altered_search_path);
+        assert_eq!(
+            from_nul_utf16(&normal[0].wide_nul),
+            r"C:\Users\测试 用户\Cross Paste\crosspaste_ffi.dll"
+        );
+
+        // 2. Volume GUID path with a normal drive-letter raw fallback: tries drive-letter path
+        //    with secure flags first, then falls back to volume GUID with altered search path.
+        let volume_plan = build_windows_dll_load_plan(
+            to_utf16(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\CrossPaste\crosspaste_ffi.dll",
+            ),
+            || Some(to_utf16(r"D:\CrossPaste\crosspaste_ffi.dll")),
+        );
+        assert_eq!(volume_plan.len(), 2);
+        assert!(!volume_plan[0].use_altered_search_path);
+        assert_eq!(
+            from_nul_utf16(&volume_plan[0].wide_nul),
+            r"D:\CrossPaste\crosspaste_ffi.dll"
+        );
+        assert!(volume_plan[1].use_altered_search_path);
+        assert_eq!(
+            from_nul_utf16(&volume_plan[1].wide_nul),
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\CrossPaste\crosspaste_ffi.dll"
+        );
+
+        // 3. Long path (>= 260 UTF-16 code units): tries stripped path first (for LongPathsEnabled),
+        //    then falls back to verbatim path with LOAD_WITH_ALTERED_SEARCH_PATH.
+        let deep = format!(r"\\?\C:\{}\crosspaste_ffi.dll", "目录/".repeat(90));
+        let long_plan = build_windows_dll_load_plan(to_utf16(&deep), || None);
+        assert_eq!(long_plan.len(), 2);
+        assert!(!long_plan[0].use_altered_search_path);
+        assert_eq!(from_nul_utf16(&long_plan[0].wide_nul), &deep[4..]);
+        assert!(long_plan[1].use_altered_search_path);
+        assert_eq!(from_nul_utf16(&long_plan[1].wide_nul), deep);
+    }
+
+    #[test]
+    fn windows_dll_load_error_formats_clean_path_and_actionable_hints() {
+        let missing_dep = format_windows_dll_load_error(
+            Path::new(r"\\?\C:\Program Files\CrossPaste\crosspaste_ffi.dll"),
+            Some(126),
+            "The specified module could not be found. (os error 126)",
+        );
+        assert!(missing_dep.contains(r"'C:\Program Files\CrossPaste\crosspaste_ffi.dll'"));
+        assert!(!missing_dep.contains(r"\\?\"));
+        assert!(missing_dep.contains("Visual C++ Redistributable"));
+
+        // Non-ASCII first directory component immediately after `<drive>:\` must never panic.
+        let cjk_root = format_windows_dll_load_error(
+            Path::new(r"\\?\D:\应用\CrossPaste\crosspaste_ffi.dll"),
+            Some(126),
+            "os error 126",
+        );
+        assert!(cjk_root.contains(r"'D:\应用\CrossPaste\crosspaste_ffi.dll'"));
+        let accented_root = format_windows_dll_load_error(
+            Path::new(r"\\?\C:\équipe\CrossPaste\crosspaste_ffi.dll"),
+            Some(5),
+            "access denied",
+        );
+        assert!(accented_root.contains(r"'C:\équipe\CrossPaste\crosspaste_ffi.dll'"));
+
+        let bad_arch = format_windows_dll_load_error(
+            Path::new(r"\\?\UNC\server\share\CrossPaste\crosspaste_ffi.dll"),
+            Some(193),
+            "%1 is not a valid Win32 application. (os error 193)",
+        );
+        assert!(bad_arch.contains(r"'\\server\share\CrossPaste\crosspaste_ffi.dll'"));
+        assert!(bad_arch.contains("architecture mismatch"));
     }
 }

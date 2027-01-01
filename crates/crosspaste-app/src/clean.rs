@@ -872,7 +872,7 @@ impl CleanScheduler {
                                 )
                                 .await;
                                 next_text_expiry =
-                                    next_delay.map(|wait| tokio::time::Instant::now() + wait);
+                                    next_delay.and_then(|wait| tokio::time::Instant::now().checked_add(wait));
                                 next_tick = tokio::time::Instant::now() + CLEAN_INTERVAL;
                             }
                             Ok(Err(err)) => {
@@ -1095,7 +1095,7 @@ async fn run_text_expiry_cycle(
                 retry_backoffs,
             )
             .await;
-            next_delay.map(|wait| tokio::time::Instant::now() + wait)
+            next_delay.and_then(|wait| tokio::time::Instant::now().checked_add(wait))
         }
         Ok(Err(err)) => {
             error!(%err, "Error in text expiration cleanup cycle");
