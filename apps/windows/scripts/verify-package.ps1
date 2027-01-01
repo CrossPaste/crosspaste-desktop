@@ -52,6 +52,62 @@ function Assert-Condition {
     }
 }
 
+$ForbiddenWindowsAppSdkDlls = @(
+    "onnxruntime.dll",
+    "onnxruntime_providers_shared.dll",
+    "DirectML.dll",
+    "Microsoft.Windows.AI.MachineLearning.dll",
+    "Microsoft.Windows.AI.Imaging.dll",
+    "Microsoft.Windows.AI.Text.dll",
+    "Microsoft.Windows.AI.AICapabilities.dll",
+    "Microsoft.Windows.AI.ContentSafety.dll",
+    "Microsoft.Windows.Workloads.dll",
+    "Microsoft.Graphics.Imaging.dll",
+    "NPUDetect.dll",
+    "Microsoft.Windows.Widgets.dll",
+    "DWriteCore.dll"
+)
+
+function Assert-NoForbiddenArchiveEntries {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$Entries,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Label
+    )
+
+    $forbiddenSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $script:ForbiddenWindowsAppSdkDlls) {
+        $null = $forbiddenSet.Add($name)
+    }
+    $leaked = @($Entries | Where-Object {
+        $leaf = [System.IO.Path]::GetFileName($_)
+        -not [string]::IsNullOrWhiteSpace($leaf) -and $forbiddenSet.Contains($leaf)
+    } | Sort-Object -Unique)
+    Assert-Condition ($leaked.Count -eq 0) "$Label must not bundle unused Windows App SDK runtime DLL(s): $($leaked -join ', ')"
+}
+
+function Assert-NoForbiddenDirectoryFiles {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RootDir,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Label
+    )
+
+    $forbiddenSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $script:ForbiddenWindowsAppSdkDlls) {
+        $null = $forbiddenSet.Add($name)
+    }
+    $leaked = @(Get-ChildItem -LiteralPath $RootDir -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $forbiddenSet.Contains($_.Name) } |
+        ForEach-Object { $_.Name } |
+        Sort-Object -Unique)
+    Assert-Condition ($leaked.Count -eq 0) "$Label must not bundle unused Windows App SDK runtime DLL(s): $($leaked -join ', ')"
+}
+
 function Resolve-WindowsSdkTool {
     param(
         [Parameter(Mandatory = $true)]
@@ -231,6 +287,7 @@ function Assert-MsixArchive {
             Assert-Condition ($entries -contains $req) "$Label missing '$req'"
         }
         Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "Store $Label must not contain NetSparkle_Ed25519.pub"
+        Assert-NoForbiddenArchiveEntries -Entries $entries -Label $Label
 
         $manifestEntry = $msix.GetEntry("AppxManifest.xml")
         $reader = New-Object System.IO.StreamReader($manifestEntry.Open(), [System.Text.Encoding]::UTF8)
@@ -337,6 +394,7 @@ if ($HasPublishDir) {
     foreach ($required in @($ExePath, $DllPath, $CliPath, $LicensePath, $IconPath)) {
         Assert-Condition (Test-Path -LiteralPath $required -PathType Leaf) "missing required file '$required'"
     }
+    Assert-NoForbiddenDirectoryFiles -RootDir $ResolvedPublishDir -Label "PublishDir"
 
     $verInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($ExePath)
     Write-Host "    ProductName:         $($verInfo.ProductName)"
@@ -404,6 +462,7 @@ if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
             }
         }
         Assert-Condition (-not ($entries | Where-Object { $_.EndsWith(".pdb", [StringComparison]::OrdinalIgnoreCase) })) "portable ZIP must not contain .pdb symbols"
+        Assert-NoForbiddenArchiveEntries -Entries $entries -Label "portable ZIP"
     } finally {
         $zip.Dispose()
     }
@@ -598,7 +657,28 @@ if ($TestInstallerLifecycle) {
         $installerSig = Get-AuthenticodeSignature -LiteralPath $ResolvedInstallerPath
         $expectSignedInstall = $installerSig.Status -eq [System.Management.Automation.SignatureStatus]::Valid
 
-        Write-Host "==> Running silent Inno Setup install test -> $tempInstallDir"
+        # Pre-seed representative legacy 3.0.1 monolithic Windows App SDK files to verify that
+        # in-place Inno Setup upgrades remove obsolete AI/ML/Widgets/DWrite/deployment payloads.
+        $legacyUpgradeRelPaths = @(
+            "onnxruntime.dll",
+            "DirectML.dll",
+            "DWriteCore.dll",
+            "Microsoft.Windows.Widgets.dll",
+            "Microsoft.Windows.AI.MachineLearning.dll",
+            "WindowsAppSdk.AppxDeploymentExtensions.Desktop.dll",
+            "workloads.json",
+            "NpuDetect\NPUDetect.dll"
+        )
+        foreach ($legacyRel in $legacyUpgradeRelPaths) {
+            $legacyFull = Join-Path $tempInstallDir $legacyRel
+            $legacyParent = Split-Path -Parent $legacyFull
+            if (-not [string]::IsNullOrWhiteSpace($legacyParent)) {
+                New-Item -ItemType Directory -Force -Path $legacyParent | Out-Null
+            }
+            [System.IO.File]::WriteAllText($legacyFull, "legacy-wasdk-placeholder")
+        }
+
+        Write-Host "==> Running silent Inno Setup install test (with legacy upgrade cleanup) -> $tempInstallDir"
         $installProc = Start-Process -FilePath $ResolvedInstallerPath -ArgumentList @(
             "/VERYSILENT",
             "/SUPPRESSMSGBOXES",
@@ -611,6 +691,12 @@ if ($TestInstallerLifecycle) {
 
         $uninstaller = Join-Path $tempInstallDir "unins000.exe"
         Assert-Condition (Test-Path -LiteralPath $uninstaller -PathType Leaf) "expected unins000.exe after silent install"
+        Assert-NoForbiddenDirectoryFiles -RootDir $tempInstallDir -Label "Installed"
+        foreach ($legacyRel in $legacyUpgradeRelPaths) {
+            $legacyFull = Join-Path $tempInstallDir $legacyRel
+            Assert-Condition (-not (Test-Path -LiteralPath $legacyFull)) "in-place upgrade failed to remove legacy file '$legacyRel'"
+        }
+        Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $tempInstallDir "NpuDetect"))) "in-place upgrade failed to remove empty legacy 'NpuDetect' directory"
 
         if ($expectSignedInstall) {
             foreach ($relBin in @("unins000.exe", "CrossPaste.exe", "crosspaste_ffi.dll", "bin\crosspaste-cli.exe")) {
@@ -724,6 +810,7 @@ if ($TestMsixSideload) {
             $fullFile = Join-Path $pkg.InstallLocation $relFile
             Assert-Condition (Test-Path -LiteralPath $fullFile -PathType Leaf) "Sideloaded MSIX missing '$relFile' under '$($pkg.InstallLocation)'"
         }
+        Assert-NoForbiddenDirectoryFiles -RootDir $pkg.InstallLocation -Label "MsixSideload"
 
         $null = & (Join-Path $pkg.InstallLocation "bin\crosspaste-cli.exe") --help
         Assert-Condition ($LASTEXITCODE -eq 0) "Sideloaded crosspaste-cli.exe --help failed with exit code $LASTEXITCODE"

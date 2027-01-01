@@ -8,7 +8,8 @@ Native C# + WinUI 3 shell for CrossPaste Desktop on Windows, wired to `crosspast
 |---|---|
 | `uniffi` (Rust, `crates/crosspaste-ffi`) | `0.32` |
 | `uniffi-bindgen-cs` | `v0.12.0+v0.32.0` (`NordSecurity/uniffi-bindgen-cs`) |
-| `Microsoft.WindowsAppSDK` | `1.8.260921001` |
+| `Microsoft.WindowsAppSDK.WinUI` | `1.8.260803003` (modular WASDK 1.8, aligned with `1.8.260921001`; omits unused ML/AI/Widgets/DWrite) |
+| `Microsoft.WindowsAppSDK.Foundation` | `1.8.260803002` (modular WASDK 1.8, aligned with `1.8.260921001`) |
 | `Microsoft.Windows.SDK.BuildTools` | `10.0.28000.2957` |
 | `Microsoft.Windows.CsWinRT` | `2.2.0` (with `CsWinRTAotOptimizerEnabled=true`) |
 | `WindowsSdkPackageVersion` | `10.0.26100.56` |
