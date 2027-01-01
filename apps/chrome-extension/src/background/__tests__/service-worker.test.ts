@@ -165,6 +165,13 @@ describe("service-worker message handling and clipboard polling", () => {
       expect(localStore.connection_config).toBeUndefined();
       expect(localStore.sync_retired_notice_pending).toBeUndefined();
     });
+
+    // Cloud session endpoint returns sanitized LoggedOut snapshot without error.
+    const cloudSessionResp = (await dispatch({ type: "CLOUD_GET_SESSION" })) as {
+      session: { status: string; accountId: string | null };
+    };
+    expect(cloudSessionResp.session.status).toBe("LoggedOut");
+    expect(cloudSessionResp.session.accountId).toBeNull();
   });
 
   it("detects renamed files with identical bytes and replaces stale blob keys", async () => {
