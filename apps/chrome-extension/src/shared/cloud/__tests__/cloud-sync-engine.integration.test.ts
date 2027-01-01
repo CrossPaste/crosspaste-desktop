@@ -1802,11 +1802,15 @@ describe("Pure-cloud bidirectional clipboard sync engine integration", () => {
     batch1.commit();
 
     const batch2 = beginClipboardStagingBatch();
+    const jsHashSpy = vi.spyOn(CrossPasteHash, "hashFileBytes");
     for (const f of batchFiles) {
       const out = await stageLargeClipboardFile(f, { batch: batch2, nowMs: 2_000 });
       expect(out?.reusedCachedHash).toBe(true);
       expect(out?.stagedBlobId).toBeUndefined();
     }
+    // Cache hit via native WebCrypto SHA-256 skips synchronous JS CrossPasteHash completely!
+    expect(jsHashSpy).not.toHaveBeenCalled();
+    jsHashSpy.mockRestore();
     batch2.commit();
 
     // 4. Orphaned staged blobs older than TTL are pruned while fresh ones remain.

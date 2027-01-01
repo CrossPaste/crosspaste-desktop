@@ -7,11 +7,13 @@
  * - Keeps IPC `chrome.runtime.sendMessage` responses well below Chrome's 64 MiB limit
  *   by capping cumulative inline base64 payloads (`MAX_IPC_INLINE_BYTES = 4 MiB`) and
  *   routing overflow / large items directly into `BlobStore`.
- * - Computes exact full-content `CrossPasteHash` values (never head/tail sampling) so
- *   middle-byte mutations are never misclassified as duplicates.
- * - Retains the entire previous clipboard batch's exact content keys (unbounded by a tiny
- *   fixed LRU size, replaced atomically per clipboard batch) so polling 20+ unchanged
- *   large files never re-writes IndexedDB.
+ * - Uses hardware-accelerated native WebCrypto `SHA-256` (`crypto.subtle.digest`) as the
+ *   exact full-content cache key so unchanged large files on repeated 1-second polls neither
+ *   block the JS main thread with synchronous MurmurHash3 nor rewrite IndexedDB, while
+ *   still detecting even a 1-bit middle-byte mutation.
+ * - Computes protocol-compatible `CrossPasteHash` only on cache miss (new or modified content)
+ *   and retains the entire previous clipboard batch's exact key map (replaced atomically per
+ *   clipboard batch) so polling 20+ unchanged large files never thrashes cache or disk.
  */
 
 import { CrossPasteHash } from "@/shared/core";
@@ -30,26 +32,27 @@ import { BlobStore } from "@/shared/storage/blob-store";
  */
 export const MAX_IPC_INLINE_BYTES = 4 * 1024 * 1024;
 
-let lastObservedBatchKeys = new Set<string>();
+/** Maps exact native full-content key (`kind:name:size:sha256Hex`) -> protocol CrossPasteHash. */
+let lastObservedBatchHashes = new Map<string, string>();
 
 export interface ClipboardStagingBatch {
-  readonly keys: Set<string>;
-  /** Replaces the previous batch's exact key set once the read cycle completes cleanly. */
+  readonly entries: Map<string, string>;
+  /** Replaces the previous batch's exact hash map once the read cycle completes cleanly. */
   commit(): void;
 }
 
 export function beginClipboardStagingBatch(): ClipboardStagingBatch {
-  const keys = new Set<string>();
+  const entries = new Map<string, string>();
   return {
-    keys,
+    entries,
     commit() {
-      lastObservedBatchKeys = keys;
+      lastObservedBatchHashes = entries;
     },
   };
 }
 
 export function clearLargeMediaFingerprintCache(): void {
-  lastObservedBatchKeys = new Set<string>();
+  lastObservedBatchHashes = new Map<string, string>();
 }
 
 function generateStageId(): string {
@@ -57,6 +60,16 @@ function generateStageId(): string {
     return crypto.randomUUID();
   }
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function computeNativeSha256Hex(buf: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  const bytes = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
 }
 
 export interface StagedBlobOutcome {
@@ -97,8 +110,8 @@ export function planClipboardFileReads(
 
 /**
  * Stages a clipboard image (`<= CLOUD_MAX_IMAGE_BYTES`) directly into `BlobStore`.
- * Computes the exact full-content hash (`CrossPasteHash.hashBytes`) and skips redundant
- * IndexedDB writes when the exact content matches the previous clipboard batch.
+ * Uses async native WebCrypto SHA-256 as the exact full-content cache key and computes
+ * `CrossPasteHash.hashBytes` + writes IndexedDB only when the image content changed.
  */
 export async function stageLargeClipboardImage(
   blob: Blob,
@@ -113,17 +126,19 @@ export async function stageLargeClipboardImage(
   if (buf.byteLength > CLOUD_MAX_IMAGE_BYTES) {
     return null;
   }
-  const contentHash = CrossPasteHash.hashBytes(new Uint8Array(buf));
-  const exactKey = `img:${fileName}:${buf.byteLength}:${contentHash}`;
+  const shaHex = await computeNativeSha256Hex(buf);
+  const exactKey = `img:${fileName}:${buf.byteLength}:${shaHex}`;
 
-  const alreadyObserved = lastObservedBatchKeys.has(exactKey);
+  const cachedHash = lastObservedBatchHashes.get(exactKey);
+  const contentHash = cachedHash ?? CrossPasteHash.hashBytes(new Uint8Array(buf));
+
   if (options?.batch) {
-    options.batch.keys.add(exactKey);
+    options.batch.entries.set(exactKey, contentHash);
   } else {
-    lastObservedBatchKeys.add(exactKey);
+    lastObservedBatchHashes.set(exactKey, contentHash);
   }
 
-  if (!options?.forceStage && alreadyObserved) {
+  if (!options?.forceStage && cachedHash !== undefined) {
     return { contentHash, reusedCachedHash: true };
   }
 
@@ -142,8 +157,8 @@ export async function stageLargeClipboardImage(
 /**
  * Stages a clipboard file (`<= CLOUD_MAX_FILE_BYTES`) directly into `BlobStore`.
  * Supports both large files (`> 1 MiB`) and small files overflowed from the inline IPC budget.
- * Computes the exact full-content hash (`CrossPasteHash.hashFileBytes`) and skips redundant
- * IndexedDB writes when the exact content matches the previous clipboard batch.
+ * Uses async native WebCrypto SHA-256 as the exact full-content cache key and computes
+ * `CrossPasteHash.hashFileBytes` + writes IndexedDB only when the file content changed.
  */
 export async function stageLargeClipboardFile(
   file: File,
@@ -157,17 +172,20 @@ export async function stageLargeClipboardFile(
   if (buf.byteLength > CLOUD_MAX_FILE_BYTES) {
     return null;
   }
-  const contentHash = CrossPasteHash.hashFileBytes(new Uint8Array(buf));
-  const exactKey = `file:${file.name}:${buf.byteLength}:${contentHash}`;
+  const shaHex = await computeNativeSha256Hex(buf);
+  const exactKey = `file:${file.name}:${buf.byteLength}:${shaHex}`;
 
-  const alreadyObserved = lastObservedBatchKeys.has(exactKey);
+  const cachedHash = lastObservedBatchHashes.get(exactKey);
+  const contentHash =
+    cachedHash ?? CrossPasteHash.hashFileBytes(new Uint8Array(buf));
+
   if (options?.batch) {
-    options.batch.keys.add(exactKey);
+    options.batch.entries.set(exactKey, contentHash);
   } else {
-    lastObservedBatchKeys.add(exactKey);
+    lastObservedBatchHashes.set(exactKey, contentHash);
   }
 
-  if (!options?.forceStage && alreadyObserved) {
+  if (!options?.forceStage && cachedHash !== undefined) {
     return { contentHash, reusedCachedHash: true };
   }
 
