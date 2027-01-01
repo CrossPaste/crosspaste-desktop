@@ -30,11 +30,23 @@ import {
   extractOffscreenWritePayload,
   generateUuidV7,
   getRemoteClipboardSuppression,
+  loadCloudSyncSettings,
   matchesRemoteSuppression,
   setRemoteClipboardSuppression,
   type CloudSyncSettings,
 } from "@/shared/cloud";
-import { initNativeHost, isDesktopConnected } from "./native-host";
+import { CloudSyncStore } from "@/shared/storage/cloud-sync-store";
+import { DESKTOP_CONFLICT_NOTIFICATION_ID } from "@/shared/conflict/desktop-conflict-types";
+import { LANGUAGE_STORAGE_KEY } from "@/shared/i18n/i18n-core";
+import { DesktopConflictManager } from "./desktop-conflict-manager";
+import {
+  NATIVE_HOST_RECONNECT_ALARM,
+  initNativeHost,
+  probeNativeHostNow,
+  pushLatestExtensionStatusToNativeHost,
+  sendExtensionStatusToNativeHost,
+  stopNativeHost,
+} from "./native-host";
 
 // ─── Clipboard monitoring ───────────────────────────────────────────────
 
@@ -358,6 +370,12 @@ export async function writeRemotePasteToClipboard(
   if (!payload) return false;
 
   return withClipboardLock(async () => {
+    // Re-check desktop conflict pause AFTER acquiring the clipboard lock so a remote
+    // write queued while a poll was running cannot overwrite the clipboard once desktop
+    // protection has activated.
+    if (await getDesktopConflictManager().isCapturePaused()) {
+      return false;
+    }
     const now = Date.now();
     const suppression = buildRemoteSuppressionRecord(paste, now);
     await setLastSignature(suppression.signature);
@@ -402,7 +420,17 @@ export async function writeRemotePasteToClipboard(
 }
 
 export async function pollClipboard(): Promise<void> {
+  let capturedForCloud: {
+    paste: PasteData;
+    pasteUuid: string;
+    capturedAt: number;
+    expectedAccountId: string | null;
+  } | null = null;
+
   await withClipboardLock(async () => {
+    if (await getDesktopConflictManager().isCapturePaused()) {
+      return;
+    }
     const stagedIdsToClean = new Set<string>();
     try {
       let { response, collected } = await readClipboardSnapshot();
@@ -506,11 +534,19 @@ export async function pollClipboard(): Promise<void> {
         storeFileBlobs(collected, stagedIdsToClean),
       );
       if (storedId !== null) {
-        void getCloudSyncEngine()
-          .onLocalPasteCaptured({ ...pasteData, _id: storedId })
-          .catch((err) => {
-            console.error("[CloudOutbox] enqueueLocalPaste error:", err);
-          });
+        const sessionSnap = await getCloudSession()
+          .getSnapshot()
+          .catch(() => null);
+        const expectedAccountId =
+          sessionSnap?.status === "Ready" && sessionSnap.accountId
+            ? sessionSnap.accountId
+            : null;
+        capturedForCloud = {
+          paste: { ...pasteData, _id: storedId },
+          pasteUuid,
+          capturedAt: now,
+          expectedAccountId,
+        };
       }
     } catch (e) {
       console.error("[pollClipboard] error:", e);
@@ -524,18 +560,86 @@ export async function pollClipboard(): Promise<void> {
       }
     }
   });
+
+  // Run heuristic conflict detection and cloud outbox enqueue AFTER releasing
+  // `withClipboardLock` to avoid AB-BA lock inversion with resume signature priming,
+  // while preserving strict detection-before-upload order and capture-time account pinning.
+  if (capturedForCloud) {
+    const captured = capturedForCloud as {
+      paste: PasteData;
+      pasteUuid: string;
+      capturedAt: number;
+      expectedAccountId: string | null;
+    };
+    const conflictManager = getDesktopConflictManager();
+    if (captured.expectedAccountId) {
+      const captureInfo = {
+        accountId: captured.expectedAccountId,
+        hash: captured.paste.hash,
+        pasteType: captured.paste.pasteType,
+        pasteUuid: captured.pasteUuid,
+        capturedAt: captured.capturedAt,
+      };
+      await conflictManager.onLocalPasteCaptured(captureInfo).catch(() => {});
+
+      // If an unknown-device remote lookup matching this exact capture is currently
+      // in flight, defer ONLY this matching upload until classification finishes so
+      // we neither duplicate-upload nor block clipboard polling for unrelated items.
+      if (conflictManager.hasMatchingPendingRemoteLookup(captureInfo)) {
+        void (async () => {
+          await conflictManager
+            .waitForMatchingPendingRemoteLookups(captureInfo)
+            .catch(() => {});
+          await getCloudSyncEngine()
+            .onLocalPasteCaptured(captured.paste, {
+              expectedAccountId: captured.expectedAccountId,
+            })
+            .catch((err) => {
+              console.error("[CloudOutbox] enqueueLocalPaste error:", err);
+            });
+        })();
+        return;
+      }
+    }
+    await getCloudSyncEngine()
+      .onLocalPasteCaptured(captured.paste, {
+        expectedAccountId: captured.expectedAccountId,
+      })
+      .catch((err) => {
+        console.error("[CloudOutbox] enqueueLocalPaste error:", err);
+      });
+  }
 }
 
 let clipboardPollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollingEnabled = false;
+let pollingGeneration = 0;
+let runtimeStoppedForTest = false;
 
 function startClipboardPolling(): void {
-  if (pollingEnabled) return;
+  if (pollingEnabled || runtimeStoppedForTest) return;
   pollingEnabled = true;
+  pollingGeneration += 1;
+  const expectedGeneration = pollingGeneration;
   async function loop() {
-    if (!pollingEnabled) return;
+    if (
+      !pollingEnabled ||
+      runtimeStoppedForTest ||
+      expectedGeneration !== pollingGeneration
+    ) {
+      return;
+    }
     await pollClipboard();
-    if (!pollingEnabled) return;
+    if (
+      !pollingEnabled ||
+      runtimeStoppedForTest ||
+      expectedGeneration !== pollingGeneration
+    ) {
+      return;
+    }
+    if (clipboardPollTimer !== null) {
+      clearTimeout(clipboardPollTimer);
+    }
     clipboardPollTimer = setTimeout(loop, CLIPBOARD_POLL_INTERVAL_MS);
   }
   void loop();
@@ -543,42 +647,105 @@ function startClipboardPolling(): void {
 
 function stopClipboardPolling(): void {
   pollingEnabled = false;
+  pollingGeneration += 1;
   if (clipboardPollTimer !== null) {
     clearTimeout(clipboardPollTimer);
     clipboardPollTimer = null;
   }
 }
 
-function pauseForDesktop(): void {
-  console.log("[NativeMessaging] Desktop app detected, pausing extension");
+/** Stops background timers/native-host port cleanly (used by unit tests between cases). */
+export function resetBackgroundRuntimeForTest(): void {
+  runtimeStoppedForTest = true;
   stopClipboardPolling();
-  broadcastToSidePanel({ type: "DESKTOP_STATUS_CHANGED", connected: true });
+  stopNativeHost();
 }
 
-function resumeFromDesktop(): void {
-  console.log("[NativeMessaging] Desktop app disconnected, resuming extension");
-  startClipboardPolling();
-  broadcastToSidePanel({ type: "DESKTOP_STATUS_CHANGED", connected: false });
-  if (cloudSyncEngineInstance) {
-    void cloudSyncEngineInstance.outbox.triggerDrain().catch(() => {});
-  }
+/**
+ * Syncs `lastSignature` with the current OS clipboard before resuming polling so an item
+ * already captured & uploaded by the native Desktop app is never re-captured as a duplicate
+ * right after the Desktop app exits.
+ */
+async function primeClipboardSignatureOnResume(): Promise<void> {
+  await withClipboardLock(async () => {
+    try {
+      const collected = await readCollectedClipboard();
+      if (collected) {
+        await setLastSignature(computeClipboardSignature(collected));
+      }
+    } catch {
+      // Ignore transient offscreen read error; polling will still resume normally.
+    }
+  });
 }
 
-// ─── Cloud Session & Pure-Cloud Sync Engine ─────────────────────────────
+// ─── Cloud Session, Conflict Protection & Pure-Cloud Sync Engine ────────
 
 let cloudSessionInstance: CloudSession | null = null;
 let cloudSyncEngineInstance: CloudSyncEngine | null = null;
+let desktopConflictManagerInstance: DesktopConflictManager | null = null;
+
+export function getDesktopConflictManager(): DesktopConflictManager {
+  if (!desktopConflictManagerInstance) {
+    desktopConflictManagerInstance = new DesktopConflictManager({
+      getCloudState: async () => {
+        const [session, settings] = await Promise.all([
+          getCloudSession().getSnapshot(),
+          loadCloudSyncSettings(),
+        ]);
+        return { session, settings };
+      },
+      listAccountDevices: async (accountId) =>
+        CloudSyncStore.listAccountDevices(accountId),
+      refreshAccountDevices: async (accountId) => {
+        const res = await getCloudSession().refreshDevices();
+        if (!res.ok) return [];
+        return CloudSyncStore.replaceAccountDevices(accountId, res.value.devices);
+      },
+      onBroadcast: broadcastToSidePanel,
+      onExtensionStatusChanged: (frame) => {
+        sendExtensionStatusToNativeHost(frame);
+      },
+      onProtectionChanged: async ({ prev, next }) => {
+        if (!prev.capturePaused && next.capturePaused) {
+          console.log(
+            `[DesktopConflict] Protection active (${next.kind}), pausing clipboard polling`,
+          );
+          stopClipboardPolling();
+        } else if (prev.capturePaused && !next.capturePaused) {
+          console.log(
+            `[DesktopConflict] Protection released (${next.kind}), priming signature and resuming clipboard polling`,
+          );
+          await primeClipboardSignatureOnResume();
+          if (!(await getDesktopConflictManager().isCapturePaused())) {
+            startClipboardPolling();
+          }
+        }
+        if (prev.uploadPaused && !next.uploadPaused && cloudSyncEngineInstance) {
+          void cloudSyncEngineInstance.outbox.triggerDrain().catch(() => {});
+        }
+      },
+    });
+  }
+  return desktopConflictManagerInstance;
+}
 
 export function getCloudSession(): CloudSession {
   if (!cloudSessionInstance) {
     cloudSessionInstance = new CloudSession({
       onSnapshotChanged: (session) => {
         broadcastToSidePanel({ type: "CLOUD_SESSION_CHANGED", session });
-        if (cloudSyncEngineInstance) {
-          void cloudSyncEngineInstance
-            .syncLifecycleFromSession(session)
+        void (async () => {
+          const settings = await loadCloudSyncSettings();
+          await getDesktopConflictManager()
+            .onCloudStateChanged({ session, settings })
             .catch(() => {});
-        }
+          if (cloudSyncEngineInstance) {
+            await cloudSyncEngineInstance
+              .syncLifecycleFromSession(session)
+              .catch(() => {});
+          }
+        })();
       },
     });
   }
@@ -589,9 +756,23 @@ export function getCloudSyncEngine(): CloudSyncEngine {
   if (!cloudSyncEngineInstance) {
     cloudSyncEngineInstance = new CloudSyncEngine({
       session: getCloudSession(),
-      isUploadPaused: () => isDesktopConnected(),
+      isUploadPaused: () => getDesktopConflictManager().isUploadPaused(),
+      isAutoWriteClipboardPaused: () =>
+        getDesktopConflictManager().isCapturePaused(),
       writeRemoteToClipboard: async (paste) => {
         await writeRemotePasteToClipboard(paste);
+      },
+      onRemoteItemExamined: async (item, payload) => {
+        const snapshot = await getCloudSession().getSnapshot().catch(() => null);
+        if (!snapshot?.accountId) return;
+        await getDesktopConflictManager()
+          .onRemoteItemExamined({
+            accountId: snapshot.accountId,
+            selfDeviceId: snapshot.deviceId ?? "",
+            item,
+            payload,
+          })
+          .catch(() => {});
       },
       triggerBrowserDownload: async ({
         bytes,
@@ -648,16 +829,37 @@ async function ensureRuntimeReady(): Promise<void> {
   if (!runtimeReadyPromise) {
     runtimeReadyPromise = (async () => {
       await ensureMigrated();
+      const conflictManager = getDesktopConflictManager();
+      // Hydrate persisted session/local conflict state BEFORE probing or draining outbox
+      // so cold SW wakeups never race ahead with duplicate uploads.
+      const hydratedState = await conflictManager.hydrate();
+
       await ensureOffscreen().catch((err) => {
         console.warn("[initialize] ensureOffscreen failed:", err);
       });
 
-      const desktopRunning = await initNativeHost({
-        onDesktopConnected: () => pauseForDesktop(),
-        onDesktopDisconnected: () => resumeFromDesktop(),
+      const probe = await initNativeHost({
+        onHeartbeat: async (heartbeat) => {
+          await conflictManager.onNativeHostHeartbeat(heartbeat);
+        },
+        onDisconnected: async () => {
+          await conflictManager.onNativeHostDisconnected();
+        },
+        getExtensionStatus: () => conflictManager.buildExtensionStatusFrame(),
       });
 
-      if (!desktopRunning) {
+      let effectiveState = hydratedState;
+      if (probe.connected && probe.heartbeat) {
+        effectiveState = await conflictManager.onNativeHostHeartbeat(
+          probe.heartbeat,
+        );
+        void pushLatestExtensionStatusToNativeHost();
+      } else if (hydratedState.desktopConnected) {
+        // Native desktop app exited while the Service Worker was terminated.
+        effectiveState = await conflictManager.onNativeHostDisconnected();
+      }
+
+      if (!effectiveState.capturePaused) {
         startClipboardPolling();
       }
       runtimeReady = true;
@@ -699,15 +901,41 @@ chrome.runtime.onStartup?.addListener(() => {
   void initialize();
 });
 chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm.name === NATIVE_HOST_RECONNECT_ALARM) {
+    void (async () => {
+      const wasReady = runtimeReady;
+      await ensureRuntimeReady().catch(() => {});
+      if (wasReady) {
+        probeNativeHostNow();
+      }
+    })();
+    return;
+  }
   if (alarm.name === CLOUD_SYNC_WATCHDOG_ALARM) {
     void (async () => {
+      const wasReady = runtimeReady;
       // Restore native host desktop-conflict state and clipboard polling BEFORE draining outbox.
       await ensureRuntimeReady().catch(() => {});
+      if (wasReady) {
+        probeNativeHostNow();
+      }
       if (typeof BlobStore.pruneExpiredStaged === "function") {
         await BlobStore.pruneExpiredStaged().catch(() => {});
       }
       await getCloudSyncEngine().onWatchdogAlarm();
     })();
+  }
+});
+chrome.notifications?.onClicked?.addListener((notificationId) => {
+  if (notificationId === DESKTOP_CONFLICT_NOTIFICATION_ID) {
+    void Promise.resolve(chrome.notifications.clear(notificationId)).catch(
+      () => {},
+    );
+  }
+});
+chrome.storage?.onChanged?.addListener((changes, areaName) => {
+  if (areaName === "local" && LANGUAGE_STORAGE_KEY in changes) {
+    void getDesktopConflictManager().refreshUiIndicators().catch(() => {});
   }
 });
 chrome.downloads?.onChanged?.addListener((delta) => {
@@ -891,8 +1119,49 @@ async function handleMessage(
         message.fileName as string,
         typeof message.pasteUuid === "string" ? message.pasteUuid : undefined,
       );
-    case "GET_DESKTOP_STATUS":
-      return { desktopConnected: isDesktopConnected() };
+    case "GET_DESKTOP_STATUS": {
+      const conflictState = await getDesktopConflictManager().getState();
+      return {
+        desktopConnected: conflictState.desktopConnected,
+        conflictState,
+      };
+    }
+    case "GET_DESKTOP_CONFLICT_STATE": {
+      if (runtimeReady) {
+        probeNativeHostNow();
+      }
+      const conflictState = await getDesktopConflictManager().getState();
+      return { conflictState };
+    }
+    case "SET_DESKTOP_CONFLICT_OVERRIDE": {
+      const conflictState = await getDesktopConflictManager().setAllowSyncDespiteConflict(
+        Boolean(message.allow),
+      );
+      return { conflictState };
+    }
+    case "IGNORE_HEURISTIC_DEVICE": {
+      const conflictState = await getDesktopConflictManager().ignoreHeuristicDevice(
+        typeof message.deviceId === "string" ? message.deviceId : "",
+      );
+      return { conflictState };
+    }
+    case "UNIGNORE_HEURISTIC_DEVICE": {
+      const conflictState = await getDesktopConflictManager().unignoreHeuristicDevice(
+        typeof message.deviceId === "string" ? message.deviceId : "",
+      );
+      return { conflictState };
+    }
+    case "DISMISS_HEURISTIC_CONFLICT": {
+      const conflictState =
+        await getDesktopConflictManager().dismissHeuristicConflict();
+      probeNativeHostNow();
+      return { conflictState };
+    }
+    case "RECHECK_DESKTOP_CONFLICT": {
+      probeNativeHostNow();
+      const conflictState = await getDesktopConflictManager().getState();
+      return { conflictState };
+    }
     case "CLOUD_GET_SESSION":
       return { session: await getCloudSession().getSnapshot() };
     case "CLOUD_START_EMAIL_CODE":
@@ -922,12 +1191,16 @@ async function handleMessage(
       );
     case "CLOUD_GET_SYNC_STATUS":
       return getCloudSyncEngine().getSyncStatus();
-    case "CLOUD_UPDATE_SYNC_SETTINGS":
-      return {
-        settings: await getCloudSyncEngine().updateSettings(
-          (message.settings as Partial<CloudSyncSettings>) ?? {},
-        ),
-      };
+    case "CLOUD_UPDATE_SYNC_SETTINGS": {
+      const settings = await getCloudSyncEngine().updateSettings(
+        (message.settings as Partial<CloudSyncSettings>) ?? {},
+      );
+      const session = await getCloudSession().getSnapshot();
+      await getDesktopConflictManager()
+        .onCloudStateChanged({ session, settings })
+        .catch(() => {});
+      return { settings };
+    }
     case "CLOUD_SYNC_NOW":
       return getCloudSyncEngine().syncNow();
     case "CLOUD_RETRY_OUTBOX":

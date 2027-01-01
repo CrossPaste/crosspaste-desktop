@@ -111,7 +111,7 @@ export interface CloudOutboxOptions {
   readonly thumbnailEncoder?: CloudThumbnailEncoder;
   readonly config?: Partial<CloudOutboxConfig>;
   readonly clockMs?: () => number;
-  readonly isUploadPaused?: () => boolean;
+  readonly isUploadPaused?: () => boolean | Promise<boolean>;
   readonly isCloudSyncEnabled?: () => Promise<boolean>;
   readonly onNotice?: (notice: CloudSyncNotice) => void;
   readonly onPasteMutated?: () => void;
@@ -173,7 +173,7 @@ export class CloudOutbox {
   private readonly thumbnailEncoder: CloudThumbnailEncoder;
   private readonly config: CloudOutboxConfig;
   private readonly clockMs: () => number;
-  private readonly isUploadPaused: () => boolean;
+  private readonly isUploadPaused: () => boolean | Promise<boolean>;
   private readonly isCloudSyncEnabled: () => Promise<boolean>;
   private readonly onNotice?: (notice: CloudSyncNotice) => void;
   private readonly onPasteMutated?: () => void;
@@ -219,13 +219,20 @@ export class CloudOutbox {
 
   /**
    * Enqueues a newly captured local paste for cloud upload.
-   * Rejects remote items, desktop-paused captures, disabled cloud sync, or unentitled accounts.
+   * Rejects remote items, desktop-paused captures, disabled cloud sync, account
+   * switches since capture (`expectedAccountId`), or unentitled accounts.
    */
-  async enqueueLocalPaste(paste: PasteData): Promise<CloudOutboxEntry | null> {
+  async enqueueLocalPaste(
+    paste: PasteData,
+    options?: { readonly expectedAccountId?: string | null },
+  ): Promise<CloudOutboxEntry | null> {
     if (paste.remote === true) {
       return null;
     }
-    if (this.isUploadPaused()) {
+    if (options?.expectedAccountId === null) {
+      return null;
+    }
+    if (await this.isUploadPaused()) {
       return null;
     }
     if (!(await this.isCloudSyncEnabled())) {
@@ -237,6 +244,12 @@ export class CloudOutbox {
       snapshot.status !== "Ready" ||
       !snapshot.accountId ||
       !hasCloudEntitlement(snapshot.entitlement.plan)
+    ) {
+      return null;
+    }
+    if (
+      options?.expectedAccountId !== undefined &&
+      snapshot.accountId !== options.expectedAccountId
     ) {
       return null;
     }
@@ -324,7 +337,7 @@ export class CloudOutbox {
     ) {
       return false;
     }
-    if (this.isUploadPaused()) {
+    if (await this.isUploadPaused()) {
       return false;
     }
     return this.isCloudSyncEnabled();

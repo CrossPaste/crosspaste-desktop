@@ -77,7 +77,8 @@ export interface CloudSyncEngineOptions {
   readonly linkConfig?: Partial<CloudLinkConfig>;
   readonly outboxConfig?: Partial<CloudOutboxConfig>;
   readonly getAppInstanceId?: () => Promise<string>;
-  readonly isUploadPaused?: () => boolean;
+  readonly isUploadPaused?: () => boolean | Promise<boolean>;
+  readonly isAutoWriteClipboardPaused?: () => boolean | Promise<boolean>;
   readonly writeRemoteToClipboard?: (paste: PasteData) => Promise<void>;
   readonly triggerBrowserDownload?: (
     params: CloudBrowserDownloadParams,
@@ -201,8 +202,12 @@ export class CloudSyncEngine {
       r2Client: this.r2Client,
       getAppInstanceId: options.getAppInstanceId ?? ensureCloudAppInstanceId,
       clockMs: this.clockMs,
-      shouldAutoWriteClipboard: async () =>
-        (await loadCloudSyncSettings()).autoWriteRemoteToClipboard,
+      shouldAutoWriteClipboard: async () => {
+        if (options.isAutoWriteClipboardPaused && (await options.isAutoWriteClipboardPaused())) {
+          return false;
+        }
+        return (await loadCloudSyncSettings()).autoWriteRemoteToClipboard;
+      },
       writeRemoteToClipboard: options.writeRemoteToClipboard,
       shouldAutoDownloadOriginalImage: async () =>
         (await loadCloudSyncSettings()).autoDownloadOriginalImage,
@@ -330,8 +335,11 @@ export class CloudSyncEngine {
   }
 
   /** Enqueues a newly captured local paste (`remote !== true`) for cloud upload. */
-  async onLocalPasteCaptured(paste: PasteData): Promise<void> {
-    await this.outbox.enqueueLocalPaste(paste);
+  async onLocalPasteCaptured(
+    paste: PasteData,
+    options?: { readonly expectedAccountId?: string | null },
+  ): Promise<void> {
+    await this.outbox.enqueueLocalPaste(paste, options);
   }
 
   /**

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { DESKTOP_CONFLICT_NOTIFICATION_ICON_PATH } from "@/shared/conflict/desktop-conflict-types";
 import { extensionMessages } from "@/shared/i18n/extension-messages";
 import { translations } from "@/shared/i18n/translations.generated";
 
@@ -98,6 +99,10 @@ describe("manifest.json MV3 compliance", () => {
         height: expectedSize,
       });
     }
+    const notifIconDims = readPngDimensions(
+      path.join(EXT_ROOT, DESKTOP_CONFLICT_NOTIFICATION_ICON_PATH),
+    );
+    expect(notifIconDims).toEqual({ width: 128, height: 128 });
   });
 });
 
