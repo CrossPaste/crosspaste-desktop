@@ -43,10 +43,51 @@ export const BlobStore = {
     await tx.done;
   },
 
+  /**
+   * Atomically replace all stored blobs under `pasteHash` with `files`.
+   * Removes stale filename keys left behind when same-content files are renamed.
+   */
+  async replaceAll(
+    pasteHash: string,
+    files: Array<{ name: string; data: ArrayBuffer }>,
+  ): Promise<void> {
+    const db = await getDb();
+    const prefix = `${pasteHash}/`;
+    const nextNames = new Set(files.map((f) => f.name));
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    let cursor = await tx.store.openCursor(IDBKeyRange.bound(prefix, prefix + "\uffff"));
+    while (cursor) {
+      const fileName = (cursor.key as string).slice(prefix.length);
+      if (!nextNames.has(fileName)) {
+        await cursor.delete();
+      }
+      cursor = await cursor.continue();
+    }
+    for (const file of files) {
+      await tx.store.put(file.data, blobKey(pasteHash, file.name));
+    }
+    await tx.done;
+  },
+
   /** Get a single file blob */
   async get(pasteHash: string, fileName: string): Promise<ArrayBuffer | undefined> {
     const db = await getDb();
     return db.get(STORE_NAME, blobKey(pasteHash, fileName));
+  },
+
+  /** Return all stored file names for a paste without loading blob payloads. */
+  async getAvailableFileNames(pasteHash: string): Promise<string[]> {
+    const db = await getDb();
+    const prefix = `${pasteHash}/`;
+    const names: string[] = [];
+    const tx = db.transaction(STORE_NAME, "readonly");
+    let cursor = await tx.store.openKeyCursor(IDBKeyRange.bound(prefix, prefix + "\uffff"));
+    while (cursor) {
+      const key = cursor.key as string;
+      names.push(key.slice(prefix.length));
+      cursor = await cursor.continue();
+    }
+    return names;
   },
 
   /** Get all blobs for a paste (by hash prefix scan) */

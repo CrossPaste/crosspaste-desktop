@@ -110,13 +110,29 @@ export async function copyPasteData(data: PasteData): Promise<void> {
     throw new Error("Clipboard copy is not supported for this item type");
   }
 
-  // Move paste to top and set lastHash before writing clipboard.
-  // The poller's lastHash dedup will then skip the re-read content.
+  // Move paste to top and record signature before writing clipboard.
   if (data._id) {
     await chrome.runtime
       .sendMessage({ type: "LOCAL_COPY", pasteId: data._id })
       .catch(() => {});
   }
 
-  await navigator.clipboard.write([new ClipboardItem(blobs)]);
+  try {
+    await navigator.clipboard.write([new ClipboardItem(blobs)]);
+  } catch (err) {
+    if (data._id) {
+      await chrome.runtime
+        .sendMessage({ type: "LOCAL_COPY_CANCELLED" })
+        .catch(() => {});
+    }
+    throw err;
+  }
+
+  // Immediately read back Chrome's sanitized clipboard representation and clear
+  // the transient suppression window so subsequent user copies are never missed.
+  if (data._id) {
+    await chrome.runtime
+      .sendMessage({ type: "LOCAL_COPY_WRITTEN" })
+      .catch(() => {});
+  }
 }

@@ -10,7 +10,7 @@ const filterUnreferencedBlobHashesMock = vi.fn();
 const moveToTopMock = vi.fn();
 const deleteByIdMock = vi.fn();
 const purgeDeletedMock = vi.fn();
-const blobPutAllMock = vi.fn();
+const blobReplaceAllMock = vi.fn();
 
 vi.mock("@/shared/storage/paste-store", () => ({
   PasteStore: {
@@ -29,7 +29,8 @@ vi.mock("@/shared/storage/paste-store", () => ({
 
 vi.mock("@/shared/storage/blob-store", () => ({
   BlobStore: {
-    putAll: (...args: unknown[]) => blobPutAllMock(...args),
+    putAll: vi.fn(async () => {}),
+    replaceAll: (...args: unknown[]) => blobReplaceAllMock(...args),
     get: vi.fn(async () => null),
     deleteForPaste: vi.fn(async () => {}),
   },
@@ -128,7 +129,7 @@ describe("service-worker message handling and clipboard polling", () => {
     moveToTopMock.mockReset().mockResolvedValue(null);
     deleteByIdMock.mockReset().mockResolvedValue(null);
     purgeDeletedMock.mockReset().mockResolvedValue(undefined);
-    blobPutAllMock.mockReset().mockResolvedValue(undefined);
+    blobReplaceAllMock.mockReset().mockResolvedValue(undefined);
   });
 
   it("serves GET_PASTES promptly when native host handshake stalls and retires legacy keys", async () => {
@@ -166,7 +167,55 @@ describe("service-worker message handling and clipboard polling", () => {
     });
   });
 
-  it("does not swallow a subsequent user copy within 2s after copying from the side panel", async () => {
+  it("detects renamed files with identical bytes and replaces stale blob keys", async () => {
+    const sessionStore: Record<string, unknown> = {};
+    let clipboardSnapshot: Record<string, unknown> = {
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: [
+        {
+          name: "a.bin",
+          size: 1,
+          mimeType: "application/octet-stream",
+          dataUrl: "data:application/octet-stream;base64,QQ==",
+        },
+      ],
+    };
+
+    setupChromeStub(
+      { local_app_instance_id: "inst-1" },
+      sessionStore,
+      async (msg) => (msg.type === "READ_CLIPBOARD" ? clipboardSnapshot : {}),
+    );
+
+    const mod = await import("../service-worker");
+    await mod.pollClipboard();
+    expect(createPasteDataMock).toHaveBeenCalledTimes(1);
+    expect(createPasteDataMock.mock.calls[0][0].pasteAppearItem.relativePathList).toEqual(["a.bin"]);
+
+    // Rename file with identical bytes -> must still be detected and replace blobs under same hash
+    clipboardSnapshot = {
+      ...clipboardSnapshot,
+      files: [
+        {
+          name: "b.bin",
+          size: 1,
+          mimeType: "application/octet-stream",
+          dataUrl: "data:application/octet-stream;base64,QQ==",
+        },
+      ],
+    };
+    await mod.pollClipboard();
+    expect(createPasteDataMock).toHaveBeenCalledTimes(2);
+    expect(createPasteDataMock.mock.calls[1][0].pasteAppearItem.relativePathList).toEqual(["b.bin"]);
+    expect(blobReplaceAllMock).toHaveBeenCalledTimes(2);
+    expect(blobReplaceAllMock.mock.calls[1][1].map((f: { name: string }) => f.name)).toEqual(["b.bin"]);
+  });
+
+  it("absorbs Chrome-sanitized HTML re-reads without swallowing distinct HTML copies", async () => {
     const { CrossPasteHash } = await import("@/shared/core");
     const sessionStore: Record<string, unknown> = {};
     let clipboardSnapshot: Record<string, unknown> = {
@@ -181,10 +230,7 @@ describe("service-worker message handling and clipboard polling", () => {
     const { getListener } = setupChromeStub(
       { local_app_instance_id: "inst-1" },
       sessionStore,
-      async (msg) => {
-        if (msg.type === "READ_CLIPBOARD") return clipboardSnapshot;
-        return {};
-      },
+      async (msg) => (msg.type === "READ_CLIPBOARD" ? clipboardSnapshot : {}),
     );
 
     const mod = await import("../service-worker");
@@ -194,36 +240,62 @@ describe("service-worker message handling and clipboard polling", () => {
         listener(message, {}, resolve);
       });
 
-    // 1. Plain-text LOCAL_COPY followed immediately by a new user copy "second"
+    // 1. Plain-text LOCAL_COPY followed by a new copy within 2s -> ingests new copy
+    const firstHash = CrossPasteHash.hashText("first");
     moveToTopMock.mockResolvedValueOnce({
-      hash: CrossPasteHash.hashText("first"),
+      hash: firstHash,
+      signature: `${PasteTypeInt.TEXT}:${firstHash}`,
       pasteType: PasteTypeInt.TEXT,
       needsSanitizeSuppression: false,
+      plainText: "first",
     });
     await dispatch({ type: "LOCAL_COPY", pasteId: 1 });
-    await mod.pollClipboard(); // reads "first" (deduped)
+    await mod.pollClipboard();
     expect(createPasteDataMock).not.toHaveBeenCalled();
 
     clipboardSnapshot = { ...clipboardSnapshot, text: "second" };
-    await mod.pollClipboard(); // reads "second" within 2s -> MUST ingest!
+    await mod.pollClipboard();
     expect(createPasteDataMock).toHaveBeenCalledTimes(1);
     expect(createPasteDataMock.mock.calls[0][0].hash).toBe(CrossPasteHash.hashText("second"));
 
-    // 2. HTML LOCAL_COPY whose verbatim re-read matches immediately consumes suppression
+    // 2. HTML LOCAL_COPY + LOCAL_COPY_WRITTEN reads Chrome-sanitized HTML immediately,
+    //    then a brand-new HTML copy right after is ingested.
     createPasteDataMock.mockClear();
     const htmlA = "<b>alpha</b>";
+    const htmlAHash = CrossPasteHash.hashText(htmlA);
     moveToTopMock.mockResolvedValueOnce({
-      hash: CrossPasteHash.hashText(htmlA),
+      hash: htmlAHash,
+      signature: `${PasteTypeInt.HTML}:${htmlAHash}`,
       pasteType: PasteTypeInt.HTML,
       needsSanitizeSuppression: true,
+      plainText: "alpha",
     });
     await dispatch({ type: "LOCAL_COPY", pasteId: 2 });
-    clipboardSnapshot = { ...clipboardSnapshot, text: null, html: htmlA };
-    await mod.pollClipboard(); // verbatim match clears suppression immediately
+    clipboardSnapshot = {
+      ...clipboardSnapshot,
+      text: "alpha",
+      html: '<meta charset="utf-8"><b>alpha</b>',
+    };
+    await dispatch({ type: "LOCAL_COPY_WRITTEN" });
+    await mod.pollClipboard(); // already synced sanitized signature -> no duplicate
     expect(createPasteDataMock).not.toHaveBeenCalled();
 
-    clipboardSnapshot = { ...clipboardSnapshot, text: null, html: "<b>beta</b>" };
-    await mod.pollClipboard(); // new HTML copy within 2s -> MUST ingest!
+    // 3. Even WITHOUT LOCAL_COPY_WRITTEN, copying a distinct HTML snippet BEFORE the
+    //    first poll is NOT swallowed because its visible plain text differs ("beta" != "alpha").
+    moveToTopMock.mockResolvedValueOnce({
+      hash: htmlAHash,
+      signature: `${PasteTypeInt.HTML}:${htmlAHash}`,
+      pasteType: PasteTypeInt.HTML,
+      needsSanitizeSuppression: true,
+      plainText: "alpha",
+    });
+    await dispatch({ type: "LOCAL_COPY", pasteId: 2 });
+    clipboardSnapshot = {
+      ...clipboardSnapshot,
+      text: "beta",
+      html: "<b>beta</b>",
+    };
+    await mod.pollClipboard();
     expect(createPasteDataMock).toHaveBeenCalledTimes(1);
     expect(createPasteDataMock.mock.calls[0][0].hash).toBe(
       CrossPasteHash.hashText("<b>beta</b>"),
@@ -260,7 +332,7 @@ describe("service-worker message handling and clipboard polling", () => {
     const mod = await import("../service-worker");
     await mod.pollClipboard();
 
-    expect(blobPutAllMock).not.toHaveBeenCalled();
+    expect(blobReplaceAllMock).not.toHaveBeenCalled();
     expect(createPasteDataMock).not.toHaveBeenCalled();
   });
 });

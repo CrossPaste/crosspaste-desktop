@@ -4,6 +4,10 @@ import { PasteState } from "@/shared/models/paste-data";
 import { PASTE_TYPE_FROM_INT, PasteType } from "@/shared/models/paste-item";
 import type { PasteItem } from "@/shared/models/paste-item";
 import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
+import {
+  computeClipboardSignature,
+  extractComparablePlainText,
+} from "@/shared/paste/clipboard-signature";
 
 const DB_NAME = "crosspaste";
 const STORE_NAME = "pastes";
@@ -44,8 +48,10 @@ export function collectPasteBlobHashes(data: PasteData): string[] {
 
 export interface LocalCopyResult {
   hash: string;
+  signature: string;
   pasteType: number;
   needsSanitizeSuppression: boolean;
+  plainText: string;
 }
 
 export const PasteStore = {
@@ -256,8 +262,10 @@ export const PasteStore = {
 
     return {
       hash: paste.hash,
+      signature: computeClipboardSignature(paste),
       pasteType: paste.pasteType,
       needsSanitizeSuppression,
+      plainText: extractComparablePlainText(paste),
     };
   },
 

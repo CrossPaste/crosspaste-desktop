@@ -19,6 +19,7 @@ import { relativeTime } from "@/shared/utils/date";
 import { isDarkColor } from "@/shared/utils/html-color";
 import { NotificationManager } from "@/shared/notification/notification-manager";
 import { useImageUrl } from "@/shared/hooks/use-image-url";
+import { useAvailableFiles } from "@/shared/hooks/use-available-files";
 import { useCopyWithNotification } from "@/shared/hooks/use-copy-with-notification";
 import { canCopyPasteData } from "@/shared/clipboard/clipboard-writer";
 import { downloadPasteFiles } from "@/shared/clipboard/file-download";
@@ -223,7 +224,10 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
   const handleCopy = useCallback(() => copyWithNotification(data), [copyWithNotification, data]);
 
   const displayItem = data.pasteAppearItem ?? data.pasteCollection.pasteItems[0];
-  const isDownloadable = data.pasteType === PasteTypeInt.FILE || data.pasteType === PasteTypeInt.IMAGE;
+  const { availableFiles } = useAvailableFiles(data);
+  const isDownloadable =
+    (data.pasteType === PasteTypeInt.FILE || data.pasteType === PasteTypeInt.IMAGE) &&
+    availableFiles.length > 0;
   const canCopy = canCopyPasteData(data);
   const dragText = getDragText(data);
 
@@ -231,15 +235,25 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
   const dragImageUrl = useImageUrl(imageItem?.hash, imageItem?.relativePathList?.[0], imageItem?.dataUrl);
   const dragImageFileName = imageItem?.relativePathList?.[0];
 
-  const handleDownload = useCallback(() => downloadPasteFiles(data), [data]);
+  const handleDownload = useCallback(
+    () => downloadPasteFiles(data, availableFiles, t("file_content_not_saved")),
+    [data, availableFiles, t],
+  );
 
   const handleDragStart = useCallback((e: React.DragEvent<HTMLDivElement>) => {
     if (data.pasteType === PasteTypeInt.FILE) {
       e.preventDefault();
-      NotificationManager.warning(t("file_drag_not_supported"), undefined, 3000, {
-        label: t("download"),
-        onClick: handleDownload,
-      });
+      NotificationManager.warning(
+        t("file_drag_not_supported"),
+        isDownloadable ? undefined : t("file_content_not_saved"),
+        3000,
+        isDownloadable
+          ? {
+              label: t("download"),
+              onClick: handleDownload,
+            }
+          : undefined,
+      );
       return;
     }
     if (data.pasteType === PasteTypeInt.IMAGE) {
@@ -258,7 +272,7 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
     e.dataTransfer.setData("text/plain", dragText);
     e.dataTransfer.effectAllowed = "copy";
     setRoundedDragImage(e.currentTarget, e.dataTransfer, e.clientX, e.clientY);
-  }, [data.pasteType, dragText, dragImageUrl, dragImageFileName, t, handleDownload]);
+  }, [data.pasteType, dragText, dragImageUrl, dragImageFileName, isDownloadable, t, handleDownload]);
 
   const canDrag =
     !!dragText ||

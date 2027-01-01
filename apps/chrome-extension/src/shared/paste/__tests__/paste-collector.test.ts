@@ -122,7 +122,7 @@ describe("collectPasteItems with pure TS CrossPasteHash", () => {
     expect(multi!.fileBlobs.every((b) => b.hash === multi!.hash)).toBe(true);
   });
 
-  it("preserves original text sibling alongside color preview item", () => {
+  it("preserves original text sibling and raw whitespace hash alongside color preview item", () => {
     for (const raw of ["123456", "#FF000080", "rgba(255,0,0,0.5)"]) {
       const collected = collectPasteItems({
         text: raw,
@@ -141,6 +141,27 @@ describe("collectPasteItems with pure TS CrossPasteHash", () => {
       ) as TextPasteItem | undefined;
       expect(textSibling?.text, raw).toBe(raw);
     }
+
+    // Leading/trailing whitespace variants must keep distinct hashes so they are not merged.
+    const withNewline = collectPasteItems({
+      text: "123456\n",
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+    })!;
+    const withoutNewline = collectPasteItems({
+      text: "123456",
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+    })!;
+    expect(withNewline.pasteType).toBe(PasteTypeInt.COLOR);
+    expect(withoutNewline.pasteType).toBe(PasteTypeInt.COLOR);
+    expect(withNewline.hash).not.toBe(withoutNewline.hash);
   });
 
   it("returns null for an empty clipboard snapshot", () => {

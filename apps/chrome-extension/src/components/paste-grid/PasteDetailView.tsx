@@ -14,6 +14,7 @@ import type {
   RtfPasteItem,
 } from "@/shared/models/paste-item";
 import { useI18n } from "@/shared/i18n/use-i18n";
+import { useAvailableFiles } from "@/shared/hooks/use-available-files";
 import { useImageItemUrl } from "@/shared/hooks/use-image-url";
 import { isDarkColor } from "@/shared/utils/html-color";
 import { argbToHex, argbToComponents } from "@/shared/utils/color";
@@ -24,7 +25,7 @@ interface Props {
   data: PasteData;
   onBack: () => void;
   onCopy: () => void;
-  onDownload?: () => void;
+  onDownload?: (availableFiles: string[]) => void;
   onDelete?: () => void;
 }
 
@@ -88,16 +89,33 @@ function DetailContent({ item }: { item: PasteItem }) {
   }
 }
 
-function FileDetailContent({ item }: { item: FilesPasteItem }) {
+function FileDetailContent({
+  item,
+  availableFiles,
+  checked,
+}: {
+  item: FilesPasteItem;
+  availableFiles: string[];
+  checked: boolean;
+}) {
+  const t = useI18n();
   const name = item.relativePathList?.[0] ?? "file";
+  const totalFiles = item.relativePathList?.length ?? item.count;
+  const missingSome = checked && availableFiles.length < totalFiles;
+
   return (
-    <div className="flex-1 min-h-0 rounded-[14px] bg-m3-surface-container flex flex-col items-center justify-center gap-2">
+    <div className="flex-1 min-h-0 rounded-[14px] bg-m3-surface-container flex flex-col items-center justify-center gap-2 px-4 text-center">
       <svg className="w-12 h-12 text-m3-on-surface-variant" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
         <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 0 0-3.375-3.375h-1.5A1.125 1.125 0 0 1 13.5 7.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 0 0-9-9Z" />
       </svg>
       <span className="text-sm text-m3-on-surface-variant truncate max-w-[80%]">{name}</span>
       {item.count > 1 && (
         <span className="text-xs text-m3-outline">{item.count} files</span>
+      )}
+      {missingSome && (
+        <span className="text-xs text-m3-on-surface-variant/80">
+          {t("file_content_not_saved")}
+        </span>
       )}
     </div>
   );
@@ -203,7 +221,10 @@ export function PasteDetailView({ data, onBack, onCopy, onDownload, onDelete }: 
   const typeLabel = i18nKey ? t(i18nKey) : "Unknown";
   const colorClass = TYPE_COLORS[data.pasteType] ?? "bg-m3-surface text-m3-on-surface-variant";
   const canCopy = canCopyPasteData(data);
-  const isDownloadable = typeValue === PasteType.FILE || typeValue === PasteType.IMAGE;
+  const { availableFiles, checked } = useAvailableFiles(data);
+  const isDownloadable =
+    (typeValue === PasteType.FILE || typeValue === PasteType.IMAGE) &&
+    availableFiles.length > 0;
 
   const handleCopy = useCallback(
     (e: React.MouseEvent) => {
@@ -244,7 +265,7 @@ export function PasteDetailView({ data, onBack, onCopy, onDownload, onDelete }: 
             <button
               onClick={(e) => {
                 e.stopPropagation();
-                onDownload();
+                onDownload(availableFiles);
               }}
               aria-label={t("download")}
               className="flex items-center justify-center w-8 h-8 rounded-lg hover:bg-m3-surface-container transition-colors"
@@ -276,7 +297,11 @@ export function PasteDetailView({ data, onBack, onCopy, onDownload, onDelete }: 
         ) : typeValue === PasteType.IMAGE ? (
           <ImageDetailContent item={displayItem as ImagesPasteItem} />
         ) : typeValue === PasteType.FILE ? (
-          <FileDetailContent item={displayItem as FilesPasteItem} />
+          <FileDetailContent
+            item={displayItem as FilesPasteItem}
+            availableFiles={availableFiles}
+            checked={checked}
+          />
         ) : (
           <div className="flex-1 min-h-0 rounded-[14px] bg-m3-surface-container p-4 overflow-y-auto">
             <DetailContent item={displayItem} />

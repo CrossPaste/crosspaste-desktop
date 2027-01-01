@@ -83,7 +83,13 @@ export function PasteGrid() {
         data={selectedItem}
         onBack={() => setSelectedId(null)}
         onCopy={() => copyItem(selectedItem)}
-        onDownload={() => void downloadPasteFiles(selectedItem)}
+        onDownload={(availableFiles) =>
+          void downloadPasteFiles(
+            selectedItem,
+            availableFiles,
+            t("file_content_not_saved"),
+          )
+        }
         onDelete={
           selectedItem._id
             ? () => {

@@ -2,8 +2,13 @@ import { PasteStore } from "@/shared/storage/paste-store";
 import { BlobStore } from "@/shared/storage/blob-store";
 import { CrossPasteHash } from "@/shared/core";
 import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
+import {
+  computeClipboardSignature,
+  extractComparablePlainText,
+} from "@/shared/paste/clipboard-signature";
 import { collectPasteItems } from "@/shared/paste/paste-collector";
 import { ingestPaste } from "@/shared/paste/paste-ingestion";
+import { PasteTypeInt } from "@/shared/models/paste-item";
 import {
   ensureLocalAppInstanceId,
   retireLegacySyncState,
@@ -15,14 +20,15 @@ import { initNativeHost, isDesktopConnected } from "./native-host";
 let offscreenReady = false;
 
 const CLIPBOARD_POLL_INTERVAL_MS = 1000;
-const STORAGE_KEY_LAST_HASH = "clipboard_lastHash";
-// After a LOCAL_COPY write of HTML or IMAGE from the side panel, Chrome's
-// clipboard.write sanitizes text/html (and re-encodes image/png), so the first
-// post-write poll may read bytes whose hash differs from the original paste.
-// Within this window we absorb a matching-type sanitized re-read once and clear
-// the suppression immediately once consumed or matched verbatim.
+const STORAGE_KEY_LAST_SIGNATURE = "clipboard_lastSignature";
+// Transient safety-net suppression window between LOCAL_COPY (before write)
+// and LOCAL_COPY_WRITTEN (immediately after navigator.clipboard.write resolves,
+// which reads back Chrome's sanitized clipboard representation and clears the
+// suppression right away). For HTML, visible plain text is also compared so a
+// distinct HTML copy during the brief gap is never swallowed.
 const STORAGE_KEY_LOCAL_COPY_UNTIL = "clipboard_localCopyUntil";
 const STORAGE_KEY_LOCAL_COPY_TYPE = "clipboard_localCopyType";
+const STORAGE_KEY_LOCAL_COPY_PLAIN_TEXT = "clipboard_localCopyPlainText";
 const LOCAL_COPY_SUPPRESS_MS = 2000;
 
 async function ensureOffscreen(): Promise<void> {
@@ -45,35 +51,48 @@ async function ensureOffscreen(): Promise<void> {
   offscreenReady = true;
 }
 
-async function getLastHash(): Promise<string> {
-  const result = await chrome.storage.session.get(STORAGE_KEY_LAST_HASH);
-  return (result[STORAGE_KEY_LAST_HASH] as string) ?? "";
+async function getLastSignature(): Promise<string> {
+  const result = await chrome.storage.session.get(STORAGE_KEY_LAST_SIGNATURE);
+  return (result[STORAGE_KEY_LAST_SIGNATURE] as string) ?? "";
 }
 
-async function setLastHash(hash: string): Promise<void> {
-  await chrome.storage.session.set({ [STORAGE_KEY_LAST_HASH]: hash });
+async function setLastSignature(signature: string): Promise<void> {
+  await chrome.storage.session.set({ [STORAGE_KEY_LAST_SIGNATURE]: signature });
 }
 
-async function getLocalCopySuppression(): Promise<{ until: number; pasteType: number | null }> {
+interface LocalCopySuppression {
+  until: number;
+  pasteType: number | null;
+  plainText: string | null;
+}
+
+async function getLocalCopySuppression(): Promise<LocalCopySuppression> {
   const result = await chrome.storage.session.get([
     STORAGE_KEY_LOCAL_COPY_UNTIL,
     STORAGE_KEY_LOCAL_COPY_TYPE,
+    STORAGE_KEY_LOCAL_COPY_PLAIN_TEXT,
   ]);
   return {
     until: (result[STORAGE_KEY_LOCAL_COPY_UNTIL] as number) ?? 0,
     pasteType: (result[STORAGE_KEY_LOCAL_COPY_TYPE] as number | null) ?? null,
+    plainText: (result[STORAGE_KEY_LOCAL_COPY_PLAIN_TEXT] as string | null) ?? null,
   };
 }
 
-async function setLocalCopySuppression(until: number, pasteType: number | null): Promise<void> {
+async function setLocalCopySuppression(
+  until: number,
+  pasteType: number | null,
+  plainText: string | null,
+): Promise<void> {
   await chrome.storage.session.set({
     [STORAGE_KEY_LOCAL_COPY_UNTIL]: until,
     [STORAGE_KEY_LOCAL_COPY_TYPE]: pasteType,
+    [STORAGE_KEY_LOCAL_COPY_PLAIN_TEXT]: plainText,
   });
 }
 
 async function clearLocalCopySuppression(): Promise<void> {
-  await setLocalCopySuppression(0, null);
+  await setLocalCopySuppression(0, null, null);
 }
 
 /** Convert a data URL to ArrayBuffer */
@@ -105,7 +124,7 @@ function arrayBufferToDataUrl(
   return `data:${mime};base64,${btoa(binary)}`;
 }
 
-/** Store file blobs grouped by their hash. */
+/** Store file blobs grouped by their hash, replacing stale filenames under the same hash. */
 async function storeFileBlobs(collected: {
   hash: string;
   fileBlobs: Array<{ name: string; dataUrl: string; hash?: string }>;
@@ -122,27 +141,46 @@ async function storeFileBlobs(collected: {
     group.push({ name: f.name, data: dataUrlToArrayBuffer(f.dataUrl) });
   }
   for (const [h, files] of byHash) {
-    await BlobStore.putAll(h, files);
+    await BlobStore.replaceAll(h, files);
   }
+}
+
+async function readCollectedClipboard() {
+  await ensureOffscreen();
+  const response = await chrome.runtime.sendMessage({ type: "READ_CLIPBOARD" });
+  return collectPasteItems(
+    response,
+    CrossPasteHash.hashText,
+    CrossPasteHash.hashBytes,
+    CrossPasteHash.hashFileBytes,
+  );
+}
+
+function matchesSanitizedLocalCopy(
+  collected: NonNullable<ReturnType<typeof collectPasteItems>>,
+  suppression: LocalCopySuppression,
+): boolean {
+  if (suppression.pasteType === null || collected.pasteType !== suppression.pasteType) {
+    return false;
+  }
+  if (suppression.pasteType === PasteTypeInt.HTML) {
+    const expectedText = suppression.plainText ?? "";
+    const actualText = extractComparablePlainText(collected);
+    return actualText === expectedText;
+  }
+  return true;
 }
 
 export async function pollClipboard(): Promise<void> {
   try {
-    await ensureOffscreen();
-
-    const response = await chrome.runtime.sendMessage({ type: "READ_CLIPBOARD" });
-    const collected = collectPasteItems(
-      response,
-      CrossPasteHash.hashText,
-      CrossPasteHash.hashBytes,
-      CrossPasteHash.hashFileBytes,
-    );
+    const collected = await readCollectedClipboard();
     if (!collected) return;
 
-    const lastHash = await getLastHash();
+    const signature = computeClipboardSignature(collected);
+    const lastSignature = await getLastSignature();
     const suppression = await getLocalCopySuppression();
 
-    if (collected.hash === lastHash) {
+    if (signature === lastSignature) {
       // Verbatim match consumes any pending local-copy suppression immediately
       // so a quick subsequent copy by the user is never swallowed.
       if (suppression.until > 0) {
@@ -155,15 +193,14 @@ export async function pollClipboard(): Promise<void> {
       await clearLocalCopySuppression();
       if (
         Date.now() < suppression.until &&
-        suppression.pasteType !== null &&
-        collected.pasteType === suppression.pasteType
+        matchesSanitizedLocalCopy(collected, suppression)
       ) {
-        await setLastHash(collected.hash);
+        await setLastSignature(signature);
         return;
       }
     }
 
-    await setLastHash(collected.hash);
+    await setLastSignature(signature);
 
     // Reject oversized items before writing any blobs to IndexedDB.
     if (collected.size > MAX_ITEM_SIZE) {
@@ -318,11 +355,12 @@ async function handleGetPastes(
 async function handleLocalCopy(pasteId: number): Promise<unknown> {
   const result = await PasteStore.moveToTop(pasteId);
   if (result) {
-    await setLastHash(result.hash);
+    await setLastSignature(result.signature);
     if (result.needsSanitizeSuppression) {
       await setLocalCopySuppression(
         Date.now() + LOCAL_COPY_SUPPRESS_MS,
         result.pasteType,
+        result.plainText,
       );
     } else {
       await clearLocalCopySuppression();
@@ -330,6 +368,35 @@ async function handleLocalCopy(pasteId: number): Promise<unknown> {
     broadcastToSidePanel({ type: "PASTE_UPDATED" });
   }
   return { success: result !== null };
+}
+
+async function handleLocalCopyWritten(): Promise<unknown> {
+  try {
+    const [collected, lastSignature, suppression] = await Promise.all([
+      readCollectedClipboard(),
+      getLastSignature(),
+      getLocalCopySuppression(),
+    ]);
+    if (collected) {
+      const signature = computeClipboardSignature(collected);
+      if (
+        signature === lastSignature ||
+        matchesSanitizedLocalCopy(collected, suppression)
+      ) {
+        await setLastSignature(signature);
+      }
+    }
+  } catch {
+    // Ignore transient offscreen read error; fallback suppression remains bounded.
+  } finally {
+    await clearLocalCopySuppression();
+  }
+  return { success: true };
+}
+
+async function handleLocalCopyCancelled(): Promise<unknown> {
+  await clearLocalCopySuppression();
+  return { success: true };
 }
 
 async function handleDeletePaste(pasteId: number): Promise<unknown> {
@@ -379,6 +446,10 @@ async function handleMessage(
       return { success: true };
     case "LOCAL_COPY":
       return handleLocalCopy(message.pasteId as number);
+    case "LOCAL_COPY_WRITTEN":
+      return handleLocalCopyWritten();
+    case "LOCAL_COPY_CANCELLED":
+      return handleLocalCopyCancelled();
     case "DELETE_PASTE":
       return handleDeletePaste(message.pasteId as number);
     case "DOWNLOAD_FILE":

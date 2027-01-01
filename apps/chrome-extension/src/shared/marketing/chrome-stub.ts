@@ -48,6 +48,8 @@ async function handleSendMessage(message: Record<string, unknown>): Promise<unkn
     case "GET_DESKTOP_STATUS":
       return { desktopConnected: false };
     case "LOCAL_COPY":
+    case "LOCAL_COPY_WRITTEN":
+    case "LOCAL_COPY_CANCELLED":
     case "COPY_ITEM":
       return { success: true };
     default:

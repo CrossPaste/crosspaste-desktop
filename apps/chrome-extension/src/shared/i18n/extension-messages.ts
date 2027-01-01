@@ -6,6 +6,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
   en: {
     clipboard: "Clipboard",
     file_drag_not_supported: "File drag is not supported",
+    file_content_not_saved: "Files over 1 MB are saved as metadata only",
     no_matching_items: "No matching items",
     desktop_app_active: "Desktop app is running — extension paused",
     time: "Time",
@@ -17,6 +18,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
   de: {
     clipboard: "Zwischenablage",
     file_drag_not_supported: "Datei-Ziehen wird nicht unterstützt",
+    file_content_not_saved: "Dateien über 1 MB werden nur als Metadaten gespeichert",
     no_matching_items: "Keine passenden Einträge",
     desktop_app_active: "Desktop-App läuft — Erweiterung pausiert",
     time: "Zeit",
@@ -29,6 +31,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
   es: {
     clipboard: "Portapapeles",
     file_drag_not_supported: "No se admite arrastrar archivos",
+    file_content_not_saved: "Los archivos mayores de 1 MB solo se guardan como metadatos",
     no_matching_items: "No hay elementos coincidentes",
     desktop_app_active: "La app de escritorio está activa — extensión en pausa",
     time: "Hora",
@@ -41,6 +44,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
   fa: {
     clipboard: "کلیپ‌بورد",
     file_drag_not_supported: "کشیدن فایل پشتیبانی نمی‌شود",
+    file_content_not_saved: "فایل‌های بزرگ‌تر از ۱ مگابایت فقط به‌صورت فراداده ذخیره می‌شوند",
     no_matching_items: "موردی یافت نشد",
     desktop_app_active: "برنامه دسکتاپ در حال اجرا است — افزونه متوقف شده",
     time: "زمان",
@@ -53,6 +57,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
   fr: {
     clipboard: "Presse-papiers",
     file_drag_not_supported: "Le glisser-déposer de fichiers n'est pas pris en charge",
+    file_content_not_saved: "Les fichiers de plus de 1 Mo sont enregistrés en métadonnées uniquement",
     no_matching_items: "Aucun élément correspondant",
     desktop_app_active: "L'application de bureau fonctionne — extension en pause",
     time: "Heure",
@@ -65,6 +70,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
   ja: {
     clipboard: "クリップボード",
     file_drag_not_supported: "ファイルのドラッグはサポートされていません",
+    file_content_not_saved: "1 MB を超えるファイルはメタデータのみ保存されます",
     no_matching_items: "一致する項目がありません",
     desktop_app_active: "デスクトップアプリが実行中 — 拡張機能は一時停止中",
     time: "時刻",
@@ -77,6 +83,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
   ko: {
     clipboard: "클립보드",
     file_drag_not_supported: "파일 드래그는 지원되지 않습니다",
+    file_content_not_saved: "1 MB를 초과하는 파일은 메타데이터만 저장됩니다",
     no_matching_items: "일치하는 항목 없음",
     desktop_app_active: "데스크톱 앱 실행 중 — 확장 프로그램 일시 중지",
     time: "시간",
@@ -89,6 +96,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
   pt: {
     clipboard: "Área de transferência",
     file_drag_not_supported: "Arrastar arquivos não é suportado",
+    file_content_not_saved: "Arquivos acima de 1 MB são salvos apenas como metadados",
     no_matching_items: "Nenhum item correspondente",
     desktop_app_active: "App de desktop em execução — extensão pausada",
     time: "Hora",
@@ -101,6 +109,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
   zh: {
     clipboard: "剪贴板",
     file_drag_not_supported: "暂不支持文件拖拽",
+    file_content_not_saved: "超过 1 MB 的文件仅记录元信息，未保存文件内容",
     no_matching_items: "没有匹配的记录",
     desktop_app_active: "桌面端正在运行，浏览器扩展已暂停",
     time: "时间",
@@ -112,6 +121,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
   zh_hant: {
     clipboard: "剪貼簿",
     file_drag_not_supported: "暫不支援檔案拖曳",
+    file_content_not_saved: "超過 1 MB 的檔案僅記錄中繼資料，未儲存檔案內容",
     no_matching_items: "沒有符合的紀錄",
     desktop_app_active: "桌面端正在執行，瀏覽器擴充功能已暫停",
     time: "時間",

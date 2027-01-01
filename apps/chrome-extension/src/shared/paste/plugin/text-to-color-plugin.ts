@@ -23,7 +23,9 @@ export class TextToColorPlugin implements PasteProcessPlugin {
         item: {
           type: "color",
           identifiers: (textItem.item as { identifiers: string[] }).identifiers,
-          hash: context.hashText(trimmed),
+          // Preserve raw text hash (including leading/trailing whitespace) so
+          // copies like "123456\n" and "123456" are not conflated during dedup.
+          hash: textItem.item.hash || context.hashText(text),
           size: new TextEncoder().encode(trimmed).length,
           color: colorValue,
         },
