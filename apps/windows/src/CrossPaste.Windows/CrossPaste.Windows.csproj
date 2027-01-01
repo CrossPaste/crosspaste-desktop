@@ -28,7 +28,11 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
+    <!-- Use modular Windows App SDK 1.8 packages instead of the monolithic Microsoft.WindowsAppSDK
+         metapackage so self-contained builds omit unused ML (onnxruntime.dll, DirectML.dll), AI,
+         Widgets, and DWriteCore runtimes (~50 MiB unpacked). Versions align with 1.8.260921001. -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" Version="1.8.260803002" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2957" />
     <PackageReference Include="Microsoft.Windows.CsWinRT" Version="2.2.0" />
   </ItemGroup>
