@@ -4,6 +4,7 @@ import { PasteType, PasteTypeInt } from "@/shared/models/paste-item";
 import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
 
 const getItemsMock = vi.fn();
+const getByIdMock = vi.fn();
 const createPasteDataMock = vi.fn();
 const markDeleteSameHashMock = vi.fn();
 const evictOverLimitMock = vi.fn();
@@ -19,6 +20,7 @@ const deleteLocalPasteAtomicallyMock = vi.fn();
 vi.mock("@/shared/storage/paste-store", () => ({
   PasteStore: {
     getItems: (...args: unknown[]) => getItemsMock(...args),
+    getById: (...args: unknown[]) => getByIdMock(...args),
     searchItems: vi.fn(async () => []),
     createPasteData: (...args: unknown[]) => createPasteDataMock(...args),
     markDeleteSameHash: (...args: unknown[]) => markDeleteSameHashMock(...args),
@@ -1258,5 +1260,115 @@ describe("service-worker message handling and clipboard polling", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("emits deduplicated item_too_large notices for oversized >100 MiB files and >25 MiB images and serves GET_PASTE_BY_ID", async () => {
+    const localStore: Record<string, unknown> = {
+      local_app_instance_id: "inst-oversize",
+    };
+    const sessionStore: Record<string, unknown> = {};
+    const broadcasts: Array<Record<string, unknown>> = [];
+    let currentReadResult: Record<string, unknown> = {
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: [
+        {
+          name: "movie.mkv",
+          size: 101 * 1024 * 1024,
+          mimeType: "video/x-matroska",
+          dataUrl: null,
+        },
+      ],
+    };
+
+    const { getListener } = setupChromeStub(
+      localStore,
+      sessionStore,
+      async (msg) => {
+        if (msg.type === "READ_CLIPBOARD") {
+          return currentReadResult;
+        }
+        broadcasts.push(msg);
+        return {};
+      },
+      { nativeHostMode: "disconnect" },
+    );
+
+    const mod = await loadServiceWorker();
+    vi.spyOn(mod.getCloudSession(), "getSnapshot").mockResolvedValue({
+      status: "Ready",
+      accountId: "acc-oversize",
+      deviceId: "dev-ext",
+      email: "alex@crosspaste.com",
+      entitlement: {
+        plan: "cloud_yearly",
+        entitlementEndsAt: Math.floor(Date.now() / 1000) + 86_400,
+        entitlementResolved: true,
+        quota: {
+          storageBytes: 5 * 1024 * 1024 * 1024,
+          maxItemBytes: 100 * 1024 * 1024,
+          retentionDays: 30,
+        },
+        usedBytes: 0,
+      },
+      canDeleteAccount: true,
+      lastCheckedAt: Date.now(),
+      revokedReason: null,
+      revokedAt: null,
+      resendCooldownUntil: null,
+      resendCooldownEmail: null,
+    });
+
+    // Polling the same 101 MiB file twice emits item_too_large exactly once.
+    await mod.pollClipboard();
+    await mod.pollClipboard();
+
+    const notices = () =>
+      broadcasts.filter((m) => m.type === "CLOUD_SYNC_NOTICE");
+    expect(notices()).toHaveLength(1);
+    expect(
+      (notices()[0].notice as { kind: string; pasteType: number }).kind,
+    ).toBe("item_too_large");
+    expect(
+      (notices()[0].notice as { kind: string; pasteType: number }).pasteType,
+    ).toBe(PasteTypeInt.FILE);
+
+    // Switching clipboard to an oversized 26 MiB image emits a second notice once.
+    currentReadResult = {
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+      oversizedMedia: {
+        pasteType: PasteTypeInt.IMAGE,
+        actualBytes: 26 * 1024 * 1024,
+        maxBytes: 25 * 1024 * 1024,
+        fingerprint: "oversize:img:clipboard-image.png:image/png:27262976",
+      },
+    };
+    await mod.pollClipboard();
+    await mod.pollClipboard();
+
+    expect(notices()).toHaveLength(2);
+    expect(
+      (notices()[1].notice as { kind: string; pasteType: number }).pasteType,
+    ).toBe(PasteTypeInt.IMAGE);
+
+    // Verify GET_PASTE_BY_ID returns the matching PasteData record.
+    const fakePaste = { _id: 35, hash: "h35", pasteType: PasteTypeInt.IMAGE };
+    getByIdMock.mockResolvedValueOnce(fakePaste);
+    const resp = await new Promise<Record<string, unknown>>((resolve) => {
+      getListener()!(
+        { type: "GET_PASTE_BY_ID", pasteId: 35 },
+        {},
+        (r: unknown) => resolve(r as Record<string, unknown>),
+      );
+    });
+    expect(resp).toEqual({ item: fakePaste });
   });
 });

@@ -11,8 +11,10 @@ import {
 } from "@/shared/paste/clipboard-signature";
 import {
   collectPasteItems,
+  detectOversizedClipboardMedia,
   type ClipboardResult,
   type CollectedFileBlob,
+  type OversizedClipboardMediaInfo,
 } from "@/shared/paste/paste-collector";
 import { ingestPaste } from "@/shared/paste/paste-ingestion";
 import type { PasteData } from "@/shared/models/paste-data";
@@ -419,6 +421,33 @@ export async function writeRemotePasteToClipboard(
   });
 }
 
+async function recordItemTooLargeNoticeIfReady(params: {
+  actualBytes: number;
+  maxBytes: number;
+  pasteType: number;
+}): Promise<void> {
+  const [sessionSnap, syncSettings] = await Promise.all([
+    getCloudSession()
+      .getSnapshot()
+      .catch(() => null),
+    loadCloudSyncSettings(),
+  ]);
+  if (
+    sessionSnap?.status === "Ready" &&
+    sessionSnap.accountId &&
+    syncSettings.enableCloudSync
+  ) {
+    getCloudSyncEngine().recordNotice({
+      kind: "item_too_large",
+      pasteUuid: "",
+      actualBytes: params.actualBytes,
+      maxBytes: params.maxBytes,
+      pasteType: params.pasteType,
+      message: null,
+    });
+  }
+}
+
 export async function pollClipboard(): Promise<void> {
   let capturedForCloud: {
     paste: PasteData;
@@ -437,7 +466,22 @@ export async function pollClipboard(): Promise<void> {
       for (const id of collectStagedIdsFromResponse(response)) {
         stagedIdsToClean.add(id);
       }
-      if (!collected) return;
+      const oversizedMedia: OversizedClipboardMediaInfo | null =
+        detectOversizedClipboardMedia(response, CrossPasteHash.hashText);
+      if (!collected) {
+        if (oversizedMedia) {
+          const lastSignature = await getLastSignature();
+          if (oversizedMedia.fingerprint !== lastSignature) {
+            await setLastSignature(oversizedMedia.fingerprint);
+            await recordItemTooLargeNoticeIfReady({
+              actualBytes: oversizedMedia.actualBytes,
+              maxBytes: oversizedMedia.maxBytes,
+              pasteType: oversizedMedia.pasteType,
+            });
+          }
+        }
+        return;
+      }
 
       let signature = computeClipboardSignature(collected);
       const [lastSignature, suppression, remoteSuppression] = await Promise.all([
@@ -497,6 +541,14 @@ export async function pollClipboard(): Promise<void> {
 
       await setLastSignature(signature);
 
+      if (oversizedMedia) {
+        await recordItemTooLargeNoticeIfReady({
+          actualBytes: oversizedMedia.actualBytes,
+          maxBytes: oversizedMedia.maxBytes,
+          pasteType: oversizedMedia.pasteType,
+        });
+      }
+
       // Keep inline IPC base64 images bounded to MAX_ITEM_SIZE (5 MiB), while IndexedDB-staged
       // images (<= 25 MiB) and files (<= 100 MiB) use the cloud media ceiling.
       const inlineImageOversized =
@@ -508,19 +560,11 @@ export async function pollClipboard(): Promise<void> {
         pasteType: collected.pasteType,
       });
       if (inlineImageOversized || collected.size > maxAllowedSize) {
-        const sessionSnap = await getCloudSession()
-          .getSnapshot()
-          .catch(() => null);
-        if (sessionSnap?.status === "Ready" && sessionSnap.accountId) {
-          getCloudSyncEngine().recordNotice({
-            kind: "item_too_large",
-            pasteUuid: "",
-            actualBytes: collected.size,
-            maxBytes: maxAllowedSize,
-            pasteType: collected.pasteType,
-            message: null,
-          });
-        }
+        await recordItemTooLargeNoticeIfReady({
+          actualBytes: collected.size,
+          maxBytes: maxAllowedSize,
+          pasteType: collected.pasteType,
+        });
         return;
       }
 
@@ -1116,6 +1160,13 @@ async function handleMessage(
         (message.query as string) ?? "",
         (message.pasteType as number | null) ?? null,
       );
+    case "GET_PASTE_BY_ID": {
+      const pasteId = message.pasteId as number;
+      if (typeof pasteId !== "number" || !Number.isFinite(pasteId)) {
+        return { item: null };
+      }
+      return { item: (await PasteStore.getById(pasteId)) ?? null };
+    }
     case "COPY_ITEM":
       return { success: true };
     case "LOCAL_COPY":

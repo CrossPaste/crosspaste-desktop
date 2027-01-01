@@ -211,11 +211,15 @@ export function CloudAccountView({
   });
 
   const handleConfirmSignOut = async () => {
-    setSignOutDialogOpen(false);
     setSigningOut(true);
-    await signOut();
+    const res = await signOut();
     setSigningOut(false);
-    NotificationManager.info(t("cloud_signed_out_notice"));
+    setSignOutDialogOpen(false);
+    if (res.ok) {
+      NotificationManager.info(t("cloud_signed_out_notice"));
+    } else {
+      NotificationManager.error(t("cloud_sign_out_failed"));
+    }
   };
 
   const handleRetryOutbox = async () => {

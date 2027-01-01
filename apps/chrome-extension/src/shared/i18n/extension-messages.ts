@@ -37,6 +37,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sign_out_confirm_desc:
       "Your local clipboard history in Chrome stays on this device, and cloud sync will stop until you sign in again.",
     cloud_signed_out_notice: "Signed out of CrossPaste Cloud",
+    cloud_sign_out_failed: "Couldn't sign out. Please try again.",
     cloud_platform_chrome_extension: "Chrome Extension",
     cloud_devices_sign_in_title: "Sync your devices via CrossPaste Cloud",
     cloud_devices_sign_in_desc:
@@ -60,6 +61,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_delete_confirm_desc:
       "This removes the item locally and also deletes its synced copy from CrossPaste Cloud and your other devices.",
     cloud_delete_synced_notice: "Deleted locally and syncing removal to Cloud",
+    cloud_delete_failed: "Couldn't delete this item. Please try again.",
     cloud_sync_enable_ext_desc:
       "Sync copied text, links, images, and files across your signed-in devices via CrossPaste Cloud.",
     cloud_sync_auto_write_clipboard: "Auto-write cloud items to clipboard",
@@ -187,6 +189,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sign_out_confirm_desc:
       "Ihr lokaler Verlauf in Chrome bleibt auf diesem Gerät erhalten, die Cloud-Synchronisierung wird jedoch bis zur erneuten Anmeldung beendet.",
     cloud_signed_out_notice: "Von CrossPaste Cloud abgemeldet",
+    cloud_sign_out_failed: "Abmeldung fehlgeschlagen. Bitte erneut versuchen.",
     cloud_platform_chrome_extension: "Chrome-Erweiterung",
     cloud_devices_sign_in_title: "Geräte über CrossPaste Cloud synchronisieren",
     cloud_devices_sign_in_desc:
@@ -213,6 +216,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "Dadurch wird der Eintrag lokal sowie die synchronisierte Kopie aus CrossPaste Cloud und Ihren anderen Geräten gelöscht.",
     cloud_delete_synced_notice:
       "Lokal gelöscht — Löschung wird mit der Cloud synchronisiert",
+    cloud_delete_failed:
+      "Eintrag konnte nicht gelöscht werden. Bitte erneut versuchen.",
     cloud_sync_enable_ext_desc:
       "Kopierte Texte, Links, Bilder und Dateien über CrossPaste Cloud zwischen Ihren angemeldeten Geräten synchronisieren.",
     cloud_sync_auto_write_clipboard:
@@ -341,6 +346,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sign_out_confirm_desc:
       "Tu historial local en Chrome permanecerá en este dispositivo y la sincronización en la nube se detendrá hasta que vuelvas a iniciar sesión.",
     cloud_signed_out_notice: "Sesión cerrada en CrossPaste Cloud",
+    cloud_sign_out_failed: "No se pudo cerrar sesión. Inténtalo de nuevo.",
     cloud_platform_chrome_extension: "Extensión de Chrome",
     cloud_devices_sign_in_title: "Sincroniza tus dispositivos con CrossPaste Cloud",
     cloud_devices_sign_in_desc:
@@ -367,6 +373,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "Se eliminará localmente y también se borrará su copia sincronizada de CrossPaste Cloud y tus otros dispositivos.",
     cloud_delete_synced_notice:
       "Eliminado localmente y sincronizando borrado con la nube",
+    cloud_delete_failed:
+      "No se pudo eliminar este elemento. Inténtalo de nuevo.",
     cloud_sync_enable_ext_desc:
       "Sincroniza texto, enlaces, imágenes y archivos copiados entre tus dispositivos conectados mediante CrossPaste Cloud.",
     cloud_sync_auto_write_clipboard:
@@ -495,6 +503,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sign_out_confirm_desc:
       "تاریخچه محلی کلیپ‌بورد شما در کروم روی این دستگاه باقی می‌ماند و همگام‌سازی ابری تا ورود مجدد متوقف می‌شود.",
     cloud_signed_out_notice: "از CrossPaste Cloud خارج شدید",
+    cloud_sign_out_failed: "خروج از حساب ناموفق بود. دوباره تلاش کنید.",
     cloud_platform_chrome_extension: "افزونه کروم",
     cloud_devices_sign_in_title: "همگام‌سازی دستگاه‌ها با CrossPaste Cloud",
     cloud_devices_sign_in_desc:
@@ -520,6 +529,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "این مورد به‌صورت محلی حذف می‌شود و نسخه همگام‌سازی‌شده آن نیز از CrossPaste Cloud و سایر دستگاه‌ها پاک خواهد شد.",
     cloud_delete_synced_notice:
       "به‌صورت محلی حذف شد و حذف ابری در حال همگام‌سازی است",
+    cloud_delete_failed: "حذف این مورد ناموفق بود. دوباره تلاش کنید.",
     cloud_sync_enable_ext_desc:
       "همگام‌سازی متن، پیوند، تصویر و فایل‌های کپی‌شده بین دستگاه‌های واردشده از طریق CrossPaste Cloud.",
     cloud_sync_auto_write_clipboard:
@@ -647,6 +657,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sign_out_confirm_desc:
       "Votre historique local dans Chrome reste sur cet appareil et la synchronisation cloud s'arrêtera jusqu'à votre prochaine connexion.",
     cloud_signed_out_notice: "Déconnecté de CrossPaste Cloud",
+    cloud_sign_out_failed: "Impossible de se déconnecter. Veuillez réessayer.",
     cloud_platform_chrome_extension: "Extension Chrome",
     cloud_devices_sign_in_title:
       "Synchronisez vos appareils via CrossPaste Cloud",
@@ -674,6 +685,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "Cela supprime l'élément localement ainsi que sa copie synchronisée sur CrossPaste Cloud et vos autres appareils.",
     cloud_delete_synced_notice:
       "Supprimé localement et suppression synchronisée vers le cloud",
+    cloud_delete_failed:
+      "Impossible de supprimer cet élément. Veuillez réessayer.",
     cloud_sync_enable_ext_desc:
       "Synchronisez textes, liens, images et fichiers copiés entre vos appareils connectés via CrossPaste Cloud.",
     cloud_sync_auto_write_clipboard:
@@ -802,6 +815,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sign_out_confirm_desc:
       "Chrome のローカル履歴はこのデバイスに残ります。再サインインするまでクラウド同期は停止します。",
     cloud_signed_out_notice: "CrossPaste Cloud からサインアウトしました",
+    cloud_sign_out_failed:
+      "サインアウトできませんでした。もう一度お試しください。",
     cloud_platform_chrome_extension: "Chrome 拡張機能",
     cloud_devices_sign_in_title: "CrossPaste Cloud でデバイスを同期",
     cloud_devices_sign_in_desc:
@@ -828,6 +843,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "ローカルから削除すると同時に、CrossPaste Cloud と他のデバイス上の同期コピーも削除されます。",
     cloud_delete_synced_notice:
       "ローカルから削除し、クラウドへの削除同期を開始しました",
+    cloud_delete_failed:
+      "この項目を削除できませんでした。もう一度お試しください。",
     cloud_sync_enable_ext_desc:
       "コピーしたテキスト・リンク・画像・ファイルを CrossPaste Cloud 経由でサインイン中のデバイス間と同期します。",
     cloud_sync_auto_write_clipboard:
@@ -955,6 +972,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sign_out_confirm_desc:
       "Chrome의 로컬 클립보드 기록은 이 기기에 유지되며, 다시 로그인할 때까지 클라우드 동기화가 중지됩니다.",
     cloud_signed_out_notice: "CrossPaste Cloud에서 로그아웃되었습니다",
+    cloud_sign_out_failed: "로그아웃하지 못했습니다. 다시 시도해 주세요.",
     cloud_platform_chrome_extension: "Chrome 확장 프로그램",
     cloud_devices_sign_in_title: "CrossPaste Cloud로 기기 동기화",
     cloud_devices_sign_in_desc:
@@ -981,6 +999,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "로컬에서 삭제되며 CrossPaste Cloud 및 다른 기기의 동기화된 사본도 함께 삭제됩니다.",
     cloud_delete_synced_notice:
       "로컬에서 삭제되었으며 클라우드 삭제를 동기화하는 중입니다",
+    cloud_delete_failed: "이 항목을 삭제하지 못했습니다. 다시 시도해 주세요.",
     cloud_sync_enable_ext_desc:
       "복사한 텍스트, 링크, 이미지, 파일을 CrossPaste Cloud를 통해 로그인한 기기 간에 동기화합니다.",
     cloud_sync_auto_write_clipboard:
@@ -1108,6 +1127,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sign_out_confirm_desc:
       "Seu histórico local no Chrome permanece neste dispositivo, e a sincronização na nuvem será interrompida até você entrar novamente.",
     cloud_signed_out_notice: "Você saiu do CrossPaste Cloud",
+    cloud_sign_out_failed: "Não foi possível sair. Tente novamente.",
     cloud_platform_chrome_extension: "Extensão do Chrome",
     cloud_devices_sign_in_title:
       "Sincronize seus dispositivos com CrossPaste Cloud",
@@ -1135,6 +1155,8 @@ export const extensionMessages: Record<string, Record<string, string>> = {
       "Isso remove o item localmente e também exclui a cópia sincronizada do CrossPaste Cloud e dos seus outros dispositivos.",
     cloud_delete_synced_notice:
       "Excluído localmente e sincronizando remoção com a nuvem",
+    cloud_delete_failed:
+      "Não foi possível excluir este item. Tente novamente.",
     cloud_sync_enable_ext_desc:
       "Sincronize textos, links, imagens e arquivos copiados entre seus dispositivos conectados pelo CrossPaste Cloud.",
     cloud_sync_auto_write_clipboard:
@@ -1258,6 +1280,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sign_out_confirm_desc:
       "Chrome 本地的剪贴板历史会保留在本设备，退出后云剪贴板同步将暂停，直到再次登录。",
     cloud_signed_out_notice: "已退出 CrossPaste Cloud",
+    cloud_sign_out_failed: "退出登录失败，请重试。",
     cloud_platform_chrome_extension: "Chrome 扩展",
     cloud_devices_sign_in_title: "通过 CrossPaste Cloud 同步您的设备",
     cloud_devices_sign_in_desc:
@@ -1281,6 +1304,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_delete_confirm_desc:
       "将从本设备移除，并同步删除 CrossPaste Cloud 及其他设备上的云端副本。",
     cloud_delete_synced_notice: "已删除本地条目，正在同步删除云端副本",
+    cloud_delete_failed: "删除条目失败，请重试。",
     cloud_sync_enable_ext_desc:
       "通过 CrossPaste Cloud 在已登录的设备间自动同步复制的文本、链接、图片和文件。",
     cloud_sync_auto_write_clipboard: "自动将远端云条目写入系统剪贴板",
@@ -1401,6 +1425,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_sign_out_confirm_desc:
       "Chrome 本機的剪貼簿歷史會保留在此裝置，登出後雲端剪貼簿同步將暫停，直到再次登入。",
     cloud_signed_out_notice: "已登出 CrossPaste Cloud",
+    cloud_sign_out_failed: "登出失敗，請再試一次。",
     cloud_platform_chrome_extension: "Chrome 擴充功能",
     cloud_devices_sign_in_title: "透過 CrossPaste Cloud 同步您的裝置",
     cloud_devices_sign_in_desc:
@@ -1424,6 +1449,7 @@ export const extensionMessages: Record<string, Record<string, string>> = {
     cloud_delete_confirm_desc:
       "將從此裝置移除，並同步刪除 CrossPaste Cloud 及其他裝置上的雲端副本。",
     cloud_delete_synced_notice: "已刪除本機項目，正在同步刪除雲端副本",
+    cloud_delete_failed: "刪除項目失敗，請再試一次。",
     cloud_sync_enable_ext_desc:
       "透過 CrossPaste Cloud 在已登入的裝置間自動同步複製的文字、連結、圖片與檔案。",
     cloud_sync_auto_write_clipboard: "自動將遠端雲端項目寫入系統剪貼簿",

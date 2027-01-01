@@ -34,12 +34,35 @@ function remainingCooldownSeconds(
 
 export function EmailLoginCard() {
   const t = useI18n();
-  const { session, startEmailCode, verifyEmailCode, cancelPendingSignIn } =
-    useCloudState();
+  const {
+    session,
+    pendingEmailSignIn,
+    startEmailCode,
+    verifyEmailCode,
+    cancelPendingSignIn,
+  } = useCloudState();
 
-  const [step, setStep] = useState<LoginStep>("email");
-  const [email, setEmail] = useState(() => session.resendCooldownEmail ?? "");
-  const [challengeId, setChallengeId] = useState<string>("");
+  const initialPending =
+    pendingEmailSignIn && pendingEmailSignIn.expiresAtMs > Date.now()
+      ? pendingEmailSignIn
+      : null;
+  const initialCooldownUntil =
+    initialPending?.cooldownUntilMs || session.resendCooldownUntil
+      ? Math.max(
+          initialPending?.cooldownUntilMs ?? 0,
+          session.resendCooldownUntil ?? 0,
+        ) || null
+      : null;
+
+  const [step, setStep] = useState<LoginStep>(() =>
+    initialPending ? "code" : "email",
+  );
+  const [email, setEmail] = useState(
+    () => initialPending?.email ?? session.resendCooldownEmail ?? "",
+  );
+  const [challengeId, setChallengeId] = useState<string>(
+    () => initialPending?.challengeId ?? "",
+  );
   const [code, setCode] = useState<string>("");
 
   const [emailEdited, setEmailEdited] = useState(false);
@@ -49,10 +72,10 @@ export function EmailLoginCard() {
   const [resending, setResending] = useState(false);
 
   const [cooldownUntilMs, setCooldownUntilMs] = useState<number | null>(
-    session.resendCooldownUntil,
+    initialCooldownUntil,
   );
   const [cooldownSeconds, setCooldownSeconds] = useState<number>(() =>
-    remainingCooldownSeconds(session.resendCooldownUntil),
+    remainingCooldownSeconds(initialCooldownUntil),
   );
 
   const emailInputRef = useRef<HTMLInputElement | null>(null);
@@ -65,6 +88,41 @@ export function EmailLoginCard() {
   const codeId = useId();
   const codeHintId = useId();
   const codeErrorId = useId();
+
+  // Restore pending OTP challenge after asynchronous storage hydration on Side Panel reopen.
+  useEffect(() => {
+    if (!pendingEmailSignIn || pendingEmailSignIn.expiresAtMs <= Date.now()) {
+      return;
+    }
+    if (step === "email" && !emailEdited) {
+      setEmail(pendingEmailSignIn.email);
+      setChallengeId(pendingEmailSignIn.challengeId);
+      setCooldownUntilMs((prev) =>
+        Math.max(
+          prev ?? 0,
+          pendingEmailSignIn.cooldownUntilMs,
+          session.resendCooldownUntil ?? 0,
+        ),
+      );
+      setStep("code");
+    } else if (
+      step === "code" &&
+      pendingEmailSignIn.email === normalizeEmail(email) &&
+      pendingEmailSignIn.challengeId !== challengeId
+    ) {
+      setChallengeId(pendingEmailSignIn.challengeId);
+      setCooldownUntilMs((prev) =>
+        Math.max(prev ?? 0, pendingEmailSignIn.cooldownUntilMs),
+      );
+    }
+  }, [
+    pendingEmailSignIn,
+    step,
+    emailEdited,
+    email,
+    challengeId,
+    session.resendCooldownUntil,
+  ]);
 
   // Keep local cooldown synchronized with persisted session cooldown when it matches current email.
   useEffect(() => {
@@ -217,6 +275,7 @@ export function EmailLoginCard() {
   const handleChangeEmail = () => {
     void cancelPendingSignIn();
     setStep("email");
+    setChallengeId("");
     setCode("");
     setCodeError(null);
     setEmailError(null);

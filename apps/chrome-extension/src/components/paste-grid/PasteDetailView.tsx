@@ -447,15 +447,25 @@ export function PasteDetailView({
   const canCopy = canCopyPasteData(data, availableFiles);
   const mediaBlobs = (data.cloudBlobs ?? []).filter((b) => b.kind !== "payload");
   const primaryMediaBlob = mediaBlobs[0];
+  const activeMediaBlob =
+    mediaBlobs.find((b) => b.status === "downloading") ?? primaryMediaBlob;
   const hasCloudBlobs = Boolean(data.pasteUuid) && mediaBlobs.length > 0;
+  const expectedFileNames =
+    displayItem?.type === PasteType.FILE
+      ? (displayItem as FilesPasteItem).relativePathList ?? []
+      : [];
+  const allFilesCachedLocally =
+    checked &&
+    expectedFileNames.length > 0 &&
+    expectedFileNames.every((name) => availableFiles.includes(name));
   const isDownloadable =
     (typeValue === PasteType.FILE || typeValue === PasteType.IMAGE) &&
     (availableFiles.length > 0 || hasCloudBlobs);
   const origin = resolvePasteOrigin(data, devices, t);
 
   const activeProgress =
-    data.pasteUuid && primaryMediaBlob
-      ? downloadProgress[blobProgressKey(data.pasteUuid, primaryMediaBlob.idx)]
+    data.pasteUuid && activeMediaBlob
+      ? downloadProgress[blobProgressKey(data.pasteUuid, activeMediaBlob.idx)]
       : undefined;
 
   const handleCopy = useCallback(
@@ -479,6 +489,10 @@ export function PasteDetailView({
   }, [data.pasteUuid, primaryMediaBlob, downloadingOriginal, downloadCloudBlob, t]);
 
   const handleDownloadCloudFiles = useCallback(async () => {
+    if (allFilesCachedLocally) {
+      onDownload?.(availableFiles);
+      return;
+    }
     if (!data.pasteUuid || downloadingOriginal) return;
     setDownloadingOriginal(true);
     const res = await downloadCloudBlob(data.pasteUuid, {
@@ -491,7 +505,15 @@ export function PasteDetailView({
     } else {
       NotificationManager.error(t("cloud_file_download_failed"));
     }
-  }, [data.pasteUuid, downloadingOriginal, downloadCloudBlob, t]);
+  }, [
+    allFilesCachedLocally,
+    onDownload,
+    availableFiles,
+    data.pasteUuid,
+    downloadingOriginal,
+    downloadCloudBlob,
+    t,
+  ]);
 
   if (!displayItem) return null;
 
@@ -534,7 +556,11 @@ export function PasteDetailView({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                if (hasCloudBlobs && typeValue === PasteType.FILE) {
+                if (
+                  hasCloudBlobs &&
+                  typeValue === PasteType.FILE &&
+                  !allFilesCachedLocally
+                ) {
                   void handleDownloadCloudFiles();
                 } else {
                   onDownload?.(availableFiles);

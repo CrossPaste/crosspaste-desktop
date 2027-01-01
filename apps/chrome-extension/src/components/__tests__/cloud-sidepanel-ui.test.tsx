@@ -33,6 +33,12 @@ let mockCloudState = {
   outboxFailedCount: 0,
   lastNotice: null as CloudSyncNotice | null,
   downloadProgress: {},
+  pendingEmailSignIn: null as {
+    readonly email: string;
+    readonly challengeId: string;
+    readonly expiresAtMs: number;
+    readonly cooldownUntilMs: number;
+  } | null,
   loading: false,
   refreshingAccount: false,
   refreshingDevices: false,
@@ -100,6 +106,7 @@ describe("Cloud Side Panel UI components", () => {
       outboxFailedCount: 0,
       lastNotice: null,
       downloadProgress: {},
+      pendingEmailSignIn: null,
     };
   });
 
@@ -392,5 +399,122 @@ describe("Cloud Side Panel UI components", () => {
     );
     expect(noticeHtml).toContain('role="alert"');
     expect(noticeHtml).toContain("Cloud sync quota reached");
+  });
+
+  it("restores pending OTP verification step and countdown on remount when challenge is unexpired", () => {
+    const now = Date.now();
+    mockCloudState.pendingEmailSignIn = {
+      email: "alex@crosspaste.com",
+      challengeId: "chg-123",
+      expiresAtMs: now + 300_000,
+      cooldownUntilMs: now + 59_000,
+    };
+
+    const html = renderToStaticMarkup(createElement(CloudAccountView));
+    expect(html).toContain("Enter verification code");
+    expect(html).toContain("alex@crosspaste.com");
+    expect(html).toContain('name="one-time-code"');
+    expect(html).toContain("Resend code in");
+
+    // Expired challenge falls back cleanly to email step.
+    mockCloudState.pendingEmailSignIn = {
+      email: "alex@crosspaste.com",
+      challengeId: "chg-expired",
+      expiresAtMs: now - 1_000,
+      cooldownUntilMs: now - 1_000,
+    };
+    const expiredHtml = renderToStaticMarkup(createElement(CloudAccountView));
+    expect(expiredHtml).toContain("Sign in with email");
+    expect(expiredHtml).toContain('type="email"');
+  });
+
+  it("shows disabled sync subtitle in SettingsView when Cloud Sync is turned off on an active subscription", () => {
+    mockCloudState.session = {
+      ...mockCloudState.session,
+      status: "Ready",
+      accountId: "acc-1",
+      email: "alex@crosspaste.com",
+      entitlement: {
+        plan: "cloud_yearly",
+        entitlementEndsAt: Math.floor(Date.now() / 1000) + 86_400 * 60,
+        entitlementResolved: true,
+        quota: {
+          storageBytes: 5 * 1024 * 1024 * 1024,
+          maxItemBytes: 100 * 1024 * 1024,
+          retentionDays: 30,
+        },
+        usedBytes: 0,
+      },
+    };
+    mockCloudState.settings = {
+      ...DEFAULT_CLOUD_SYNC_SETTINGS,
+      enableCloudSync: false,
+    };
+    mockCloudState.linkState = "disconnected";
+
+    const html = renderToStaticMarkup(
+      createElement(SettingsView, { onOpenAccount: vi.fn() }),
+    );
+    expect(html).toContain("Active · Paused (sync turned off)");
+    expect(html).not.toContain("Reconnecting");
+  });
+
+  it("renders error alert and Retry button in PasteDetailView when first file fails and second remains pending", () => {
+    const multiFilePaste: PasteData = {
+      _id: 201,
+      id: 1_700_000_000_000,
+      appInstanceId: "inst-mac",
+      pasteUuid: "01950000-0000-7000-8000-000000000201",
+      remote: true,
+      favorite: false,
+      pasteAppearItem: {
+        type: PasteType.FILE,
+        identifiers: ["application/pdf", "application/pdf"],
+        hash: "multi-file-hash",
+        size: 4096,
+        count: 2,
+        relativePathList: ["a.pdf", "b.pdf"],
+        fileInfoTreeMap: {},
+      },
+      pasteCollection: { pasteItems: [] },
+      pasteType: PasteTypeInt.FILE,
+      source: "Finder",
+      size: 4096,
+      hash: "multi-file-hash",
+      pasteState: 1,
+      receivedAt: Date.now() - 10_000,
+      cloudBlobs: [
+        {
+          idx: 0,
+          fileName: "a.pdf",
+          size: 2048,
+          sha256: "a".repeat(64),
+          kind: "file",
+          chunkSize: 4_194_304,
+          status: "failed",
+          lastError: "http_500",
+        },
+        {
+          idx: 1,
+          fileName: "b.pdf",
+          size: 2048,
+          sha256: "b".repeat(64),
+          kind: "file",
+          chunkSize: 4_194_304,
+          status: "pending",
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(PasteDetailView, {
+        data: multiFilePaste,
+        onBack: vi.fn(),
+        onCopy: vi.fn(),
+      }),
+    );
+    expect(html).not.toContain("<progress");
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Retry");
   });
 });

@@ -384,10 +384,18 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
   );
 
   const displayItem = data.pasteAppearItem ?? data.pasteCollection.pasteItems[0];
-  const { availableFiles } = useAvailableFiles(data);
+  const { availableFiles, checked } = useAvailableFiles(data);
   const mediaBlobs = (data.cloudBlobs ?? []).filter((b) => b.kind !== "payload");
   const primaryMediaBlob = mediaBlobs[0];
   const hasCloudMedia = Boolean(data.pasteUuid) && mediaBlobs.length > 0;
+  const expectedFileNames =
+    displayItem?.type === PasteType.FILE
+      ? (displayItem as FilesPasteItem).relativePathList ?? []
+      : [];
+  const allFilesCachedLocally =
+    checked &&
+    expectedFileNames.length > 0 &&
+    expectedFileNames.every((name) => availableFiles.includes(name));
   const isDownloadable =
     (data.pasteType === PasteTypeInt.FILE ||
       data.pasteType === PasteTypeInt.IMAGE) &&
@@ -427,7 +435,12 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
   }, [data.pasteUuid, primaryMediaBlob, downloadingBlob, downloadCloudBlob, t]);
 
   const handleDownload = useCallback(async () => {
-    if (hasCloudMedia && data.pasteUuid && data.pasteType === PasteTypeInt.FILE) {
+    if (
+      hasCloudMedia &&
+      data.pasteUuid &&
+      data.pasteType === PasteTypeInt.FILE &&
+      !allFilesCachedLocally
+    ) {
       if (downloadingBlob) return;
       setDownloadingBlob(true);
       const res = await downloadCloudBlob(data.pasteUuid, {
@@ -450,6 +463,7 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
     });
   }, [
     hasCloudMedia,
+    allFilesCachedLocally,
     data,
     availableFiles,
     downloadingBlob,
@@ -589,7 +603,7 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
           <FileContent
             item={item as FilesPasteItem}
             cloudFileBlob={
-              hasCloudMedia && availableFiles.length === 0
+              hasCloudMedia && !allFilesCachedLocally
                 ? primaryMediaBlob
                 : undefined
             }

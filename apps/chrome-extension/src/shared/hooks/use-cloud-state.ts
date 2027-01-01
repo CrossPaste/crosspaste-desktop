@@ -10,7 +10,9 @@ import {
 } from "react";
 import {
   DEFAULT_CLOUD_SYNC_SETTINGS,
+  EMAIL_CODE_RESEND_COOLDOWN_SECONDS,
   createInitialSessionState,
+  normalizeEmail,
   toSessionSnapshot,
   type BlobDownloadOptions,
   type BlobDownloadResult,
@@ -26,7 +28,100 @@ import {
   type CloudSyncStatusSnapshot,
   type EmailCodeStartResponse,
   cloudFailed,
+  cloudOk,
 } from "@/shared/cloud";
+
+export const STORAGE_KEY_PENDING_EMAIL_SIGN_IN = "cloud_pending_email_sign_in";
+const DEFAULT_EMAIL_CODE_EXPIRES_SECONDS = 600;
+
+export interface PendingEmailSignIn {
+  readonly email: string;
+  readonly challengeId: string;
+  readonly expiresAtMs: number;
+  readonly cooldownUntilMs: number;
+}
+
+function parsePendingEmailSignIn(
+  raw: unknown,
+  nowMs: number = Date.now(),
+): PendingEmailSignIn | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const email = typeof obj.email === "string" ? normalizeEmail(obj.email) : "";
+  const challengeId =
+    typeof obj.challengeId === "string" ? obj.challengeId.trim() : "";
+  const expiresAtMs =
+    typeof obj.expiresAtMs === "number" && Number.isFinite(obj.expiresAtMs)
+      ? obj.expiresAtMs
+      : 0;
+  const cooldownUntilMs =
+    typeof obj.cooldownUntilMs === "number" &&
+    Number.isFinite(obj.cooldownUntilMs)
+      ? obj.cooldownUntilMs
+      : 0;
+  if (!email || !challengeId || expiresAtMs <= nowMs) return null;
+  return { email, challengeId, expiresAtMs, cooldownUntilMs };
+}
+
+export async function readPendingEmailSignIn(): Promise<PendingEmailSignIn | null> {
+  try {
+    const area = chrome?.storage?.session;
+    if (!area?.get) return null;
+    const stored = await area.get(STORAGE_KEY_PENDING_EMAIL_SIGN_IN);
+    const parsed = parsePendingEmailSignIn(
+      stored[STORAGE_KEY_PENDING_EMAIL_SIGN_IN],
+    );
+    if (!parsed && STORAGE_KEY_PENDING_EMAIL_SIGN_IN in stored) {
+      await area.remove(STORAGE_KEY_PENDING_EMAIL_SIGN_IN).catch(() => {});
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export async function persistPendingEmailSignIn(
+  pending: PendingEmailSignIn | null,
+): Promise<void> {
+  try {
+    const area = chrome?.storage?.session;
+    if (!area) return;
+    if (pending) {
+      await area.set({ [STORAGE_KEY_PENDING_EMAIL_SIGN_IN]: pending });
+    } else {
+      await area.remove(STORAGE_KEY_PENDING_EMAIL_SIGN_IN);
+    }
+  } catch {
+    // Best-effort session persistence; keep in-memory state working.
+  }
+}
+
+export async function requestCloudSignOut(): Promise<
+  CloudResult<CloudSessionSnapshot>
+> {
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: "CLOUD_SIGN_OUT",
+    })) as { session?: CloudSessionSnapshot; error?: string } | undefined;
+    if (
+      res &&
+      !res.error &&
+      res.session &&
+      (res.session.status === "LoggedOut" || res.session.status === "Revoked")
+    ) {
+      return cloudOk(res.session);
+    }
+    return cloudFailed({
+      status: null,
+      message: res?.error ?? "Sign-out failed",
+    });
+  } catch (err) {
+    return cloudFailed({
+      status: null,
+      message: err instanceof Error ? err.message : "Sign-out failed",
+    });
+  }
+}
 
 export interface CloudStateContextValue {
   readonly session: CloudSessionSnapshot;
@@ -39,6 +134,7 @@ export interface CloudStateContextValue {
   readonly outboxFailedCount: number;
   readonly lastNotice: CloudSyncNotice | null;
   readonly downloadProgress: Readonly<Record<string, CloudBlobDownloadProgress>>;
+  readonly pendingEmailSignIn: PendingEmailSignIn | null;
   readonly loading: boolean;
   readonly refreshingAccount: boolean;
   readonly refreshingDevices: boolean;
@@ -52,8 +148,8 @@ export interface CloudStateContextValue {
     code: string,
   ) => Promise<CloudResult<CloudSessionSnapshot>>;
   readonly cancelPendingSignIn: () => Promise<void>;
-  readonly signOut: () => Promise<CloudSessionSnapshot>;
-  readonly dismissRevoked: () => Promise<CloudSessionSnapshot>;
+  readonly signOut: () => Promise<CloudResult<CloudSessionSnapshot>>;
+  readonly dismissRevoked: () => Promise<CloudResult<CloudSessionSnapshot>>;
   readonly refreshAccount: () => Promise<CloudResult<CloudAccount>>;
   readonly refreshDevices: () => Promise<CloudResult<CloudDeviceList>>;
   readonly removeDevice: (deviceId: string) => Promise<CloudResult<void>>;
@@ -94,23 +190,44 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
   const [downloadProgress, setDownloadProgress] = useState<
     Record<string, CloudBlobDownloadProgress>
   >({});
+  const [pendingEmailSignIn, setPendingEmailSignIn] =
+    useState<PendingEmailSignIn | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshingAccount, setRefreshingAccount] = useState<boolean>(false);
   const [refreshingDevices, setRefreshingDevices] = useState<boolean>(false);
   const [syncingNow, setSyncingNow] = useState<boolean>(false);
 
+  const updatePendingEmailSignIn = useCallback(
+    (next: PendingEmailSignIn | null) => {
+      setPendingEmailSignIn(next);
+      void persistPendingEmailSignIn(next);
+    },
+    [],
+  );
+
   const hydrateStatus = useCallback(async () => {
     try {
-      const [sessionRes, statusRes] = await Promise.all([
+      const [sessionRes, statusRes, persistedPending] = await Promise.all([
         chrome.runtime.sendMessage({ type: "CLOUD_GET_SESSION" }) as Promise<
-          { session?: CloudSessionSnapshot } | undefined
+          { session?: CloudSessionSnapshot; error?: string } | undefined
         >,
         chrome.runtime.sendMessage({
           type: "CLOUD_GET_SYNC_STATUS",
         }) as Promise<CloudSyncStatusSnapshot | undefined>,
+        readPendingEmailSignIn(),
       ]);
-      if (sessionRes?.session) {
-        setSession(sessionRes.session);
+      const nextSession = sessionRes?.session;
+      if (nextSession) {
+        setSession(nextSession);
+      }
+      if (
+        nextSession &&
+        (nextSession.status === "Ready" ||
+          nextSession.status === "SignedInNoPlan")
+      ) {
+        updatePendingEmailSignIn(null);
+      } else {
+        setPendingEmailSignIn(persistedPending);
       }
       if (statusRes && typeof statusRes === "object" && "settings" in statusRes) {
         setLinkState(statusRes.linkState ?? "disconnected");
@@ -127,7 +244,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [updatePendingEmailSignIn]);
 
   useEffect(() => {
     let active = true;
@@ -140,6 +257,9 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
           const next = message.session as CloudSessionSnapshot | undefined;
           if (next) {
             setSession(next);
+            if (next.status === "Ready" || next.status === "SignedInNoPlan") {
+              updatePendingEmailSignIn(null);
+            }
             if (next.status === "LoggedOut" || next.status === "Revoked") {
               setDevices([]);
               setLinkState("disconnected");
@@ -201,15 +321,52 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
       active = false;
       chrome.runtime.onMessage.removeListener(listener);
     };
-  }, [hydrateStatus]);
+  }, [hydrateStatus, updatePendingEmailSignIn]);
 
   const startEmailCode = useCallback(
     async (email: string): Promise<CloudResult<EmailCodeStartResponse>> => {
+      const normalized = normalizeEmail(email);
       try {
         const res = (await chrome.runtime.sendMessage({
           type: "CLOUD_START_EMAIL_CODE",
-          email,
+          email: normalized,
         })) as CloudResult<EmailCodeStartResponse> | undefined;
+        if (res?.ok) {
+          const now = Date.now();
+          const waitSecs =
+            res.value.retryAfterSeconds > 0
+              ? res.value.retryAfterSeconds
+              : EMAIL_CODE_RESEND_COOLDOWN_SECONDS;
+          const expiresSecs =
+            res.value.expiresInSeconds > 0
+              ? res.value.expiresInSeconds
+              : DEFAULT_EMAIL_CODE_EXPIRES_SECONDS;
+          updatePendingEmailSignIn({
+            email: normalized,
+            challengeId: res.value.challengeId,
+            expiresAtMs: now + expiresSecs * 1000,
+            cooldownUntilMs: now + waitSecs * 1000,
+          });
+        } else if (
+          res &&
+          !res.ok &&
+          res.kind === "failed" &&
+          res.failure.retryAfterSeconds &&
+          res.failure.retryAfterSeconds > 0
+        ) {
+          const nextCooldown = Date.now() + res.failure.retryAfterSeconds * 1000;
+          setPendingEmailSignIn((prev) => {
+            if (!prev || prev.email !== normalized || prev.expiresAtMs <= Date.now()) {
+              return prev;
+            }
+            const updated: PendingEmailSignIn = {
+              ...prev,
+              cooldownUntilMs: Math.max(prev.cooldownUntilMs, nextCooldown),
+            };
+            void persistPendingEmailSignIn(updated);
+            return updated;
+          });
+        }
         return (
           res ??
           cloudFailed({ status: null, message: "Background worker unavailable" })
@@ -221,7 +378,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
         });
       }
     },
-    [],
+    [updatePendingEmailSignIn],
   );
 
   const verifyEmailCode = useCallback(
@@ -238,6 +395,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
           code,
         })) as CloudResult<CloudSessionSnapshot> | undefined;
         if (res?.ok) {
+          updatePendingEmailSignIn(null);
           setSession(res.value);
           void hydrateStatus();
         }
@@ -252,45 +410,58 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
         });
       }
     },
-    [hydrateStatus],
+    [hydrateStatus, updatePendingEmailSignIn],
   );
 
   const cancelPendingSignIn = useCallback(async () => {
+    updatePendingEmailSignIn(null);
     await chrome.runtime
       .sendMessage({ type: "CLOUD_CANCEL_SIGN_IN" })
       .catch(() => {});
-  }, []);
+  }, [updatePendingEmailSignIn]);
 
-  const signOut = useCallback(async (): Promise<CloudSessionSnapshot> => {
-    try {
-      const res = (await chrome.runtime.sendMessage({
-        type: "CLOUD_SIGN_OUT",
-      })) as { session?: CloudSessionSnapshot } | undefined;
-      const next = res?.session ?? INITIAL_SESSION;
-      setSession(next);
+  const signOut = useCallback(async (): Promise<
+    CloudResult<CloudSessionSnapshot>
+  > => {
+    const res = await requestCloudSignOut();
+    if (res.ok) {
+      updatePendingEmailSignIn(null);
+      setSession(res.value);
       setDevices([]);
       setLinkState("disconnected");
       setLastNotice(null);
       setOutboxPendingCount(0);
       setOutboxFailedCount(0);
-      return next;
-    } catch {
-      return INITIAL_SESSION;
+      return res;
     }
-  }, []);
+    await hydrateStatus();
+    return res;
+  }, [hydrateStatus, updatePendingEmailSignIn]);
 
-  const dismissRevoked = useCallback(async (): Promise<CloudSessionSnapshot> => {
+  const dismissRevoked = useCallback(async (): Promise<
+    CloudResult<CloudSessionSnapshot>
+  > => {
     try {
       const res = (await chrome.runtime.sendMessage({
         type: "CLOUD_DISMISS_REVOKED",
-      })) as { session?: CloudSessionSnapshot } | undefined;
-      const next = res?.session ?? INITIAL_SESSION;
-      setSession(next);
-      return next;
-    } catch {
-      return INITIAL_SESSION;
+      })) as { session?: CloudSessionSnapshot; error?: string } | undefined;
+      if (res && !res.error && res.session) {
+        setSession(res.session);
+        return cloudOk(res.session);
+      }
+      await hydrateStatus();
+      return cloudFailed({
+        status: null,
+        message: res?.error ?? "Failed to dismiss notice",
+      });
+    } catch (err) {
+      await hydrateStatus();
+      return cloudFailed({
+        status: null,
+        message: err instanceof Error ? err.message : "Failed to dismiss notice",
+      });
     }
-  }, []);
+  }, [hydrateStatus]);
 
   const refreshAccount = useCallback(async (): Promise<
     CloudResult<CloudAccount>
@@ -479,6 +650,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
       outboxFailedCount,
       lastNotice,
       downloadProgress,
+      pendingEmailSignIn,
       loading,
       refreshingAccount,
       refreshingDevices,
@@ -508,6 +680,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
       outboxFailedCount,
       lastNotice,
       downloadProgress,
+      pendingEmailSignIn,
       loading,
       refreshingAccount,
       refreshingDevices,

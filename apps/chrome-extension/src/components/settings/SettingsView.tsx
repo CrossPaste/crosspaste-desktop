@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   Globe,
   Palette,
@@ -227,7 +227,54 @@ export function SettingsView({
   const [showAbout, setShowAbout] = useState(false);
   const [showLanguages, setShowLanguages] = useState(false);
   const [confirmOverrideOpen, setConfirmOverrideOpen] = useState(false);
+  const [draftUploadMaxMib, setDraftUploadMaxMib] = useState(
+    settings.autoUploadMaxSizeMib,
+  );
+  const draftUploadMaxMibRef = useRef(settings.autoUploadMaxSizeMib);
+  const committedUploadMaxMibRef = useRef(settings.autoUploadMaxSizeMib);
+  const pendingRangeCommitRef = useRef(false);
+  const updateSettingsRef = useRef(updateSettings);
+  updateSettingsRef.current = updateSettings;
+  committedUploadMaxMibRef.current = settings.autoUploadMaxSizeMib;
+  const draggingRangeRef = useRef(false);
+  const rangeDebounceTimerRef = useRef<number | null>(null);
   const autoUploadRangeId = useId();
+
+  useEffect(() => {
+    if (!draggingRangeRef.current && !pendingRangeCommitRef.current) {
+      draftUploadMaxMibRef.current = settings.autoUploadMaxSizeMib;
+      setDraftUploadMaxMib(settings.autoUploadMaxSizeMib);
+    }
+  }, [settings.autoUploadMaxSizeMib]);
+
+  useEffect(() => {
+    return () => {
+      if (rangeDebounceTimerRef.current !== null) {
+        window.clearTimeout(rangeDebounceTimerRef.current);
+        rangeDebounceTimerRef.current = null;
+      }
+      if (
+        pendingRangeCommitRef.current &&
+        draftUploadMaxMibRef.current !== committedUploadMaxMibRef.current
+      ) {
+        pendingRangeCommitRef.current = false;
+        void updateSettingsRef.current({
+          autoUploadMaxSizeMib: draftUploadMaxMibRef.current,
+        });
+      }
+    };
+  }, []);
+
+  const commitUploadMaxMib = (value: number) => {
+    if (rangeDebounceTimerRef.current !== null) {
+      window.clearTimeout(rangeDebounceTimerRef.current);
+      rangeDebounceTimerRef.current = null;
+    }
+    pendingRangeCommitRef.current = false;
+    if (value !== committedUploadMaxMibRef.current) {
+      void updateSettingsRef.current({ autoUploadMaxSizeMib: value });
+    }
+  };
 
   if (showAbout) {
     return <AboutView onBack={() => setShowAbout(false)} />;
@@ -271,15 +318,21 @@ export function SettingsView({
 
   const accountSubtitle = !isSignedIn
     ? t("cloud_settings_account_signed_out_desc")
-    : resolvedLink === "connected"
-      ? `${t("cloud_subscription_status_active")} · ${t("cloud_sync_status_connected")}`
-      : resolvedLink === "paused_desktop_conflict"
-        ? t("cloud_sync_status_paused_desktop")
-        : badgeState === "active"
-          ? `${t("cloud_subscription_status_active")} · ${t("cloud_sync_status_reconnecting")}`
-          : badgeState === "expired"
-            ? t("cloud_subscription_status_expired")
-            : t("cloud_subscription_status_unsubscribed");
+    : badgeState === "expired"
+      ? t("cloud_subscription_status_expired")
+      : badgeState !== "active"
+        ? t("cloud_subscription_status_unsubscribed")
+        : resolvedLink === "connected"
+          ? `${t("cloud_subscription_status_active")} · ${t("cloud_sync_status_connected")}`
+          : resolvedLink === "paused_desktop_conflict"
+            ? t("cloud_sync_status_paused_desktop")
+            : resolvedLink === "reconnecting"
+              ? `${t("cloud_subscription_status_active")} · ${t("cloud_sync_status_reconnecting")}`
+              : `${t("cloud_subscription_status_active")} · ${t(
+                  settings.enableCloudSync
+                    ? "cloud_sync_status_inactive"
+                    : "cloud_sync_status_disabled",
+                )}`;
 
   return (
     <div className="flex flex-col gap-3.5 h-full overflow-y-auto px-4 py-4">
@@ -436,7 +489,7 @@ export function SettingsView({
                 {t("cloud_sync_auto_upload_max_size")}
               </label>
               <span className="inline-flex items-center rounded-md bg-m3-surface px-2 py-0.5 text-xs font-mono font-semibold text-m3-primary ring-1 ring-m3-outline-variant/60">
-                {settings.autoUploadMaxSizeMib} MB
+                {draftUploadMaxMib} MB
               </span>
             </div>
             <p className="text-xs text-m3-on-surface-variant leading-relaxed">
@@ -449,25 +502,57 @@ export function SettingsView({
               max={MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB}
               step={1}
               disabled={!isEntitled || !settings.enableCloudSync}
-              value={settings.autoUploadMaxSizeMib}
+              value={draftUploadMaxMib}
+              onPointerDown={() => {
+                draggingRangeRef.current = true;
+              }}
               onChange={(e) => {
                 const next = Number(e.target.value);
-                if (Number.isFinite(next)) {
-                  void updateSettings({ autoUploadMaxSizeMib: next });
+                if (!Number.isFinite(next)) return;
+                draftUploadMaxMibRef.current = next;
+                pendingRangeCommitRef.current = true;
+                setDraftUploadMaxMib(next);
+                if (!draggingRangeRef.current) {
+                  if (rangeDebounceTimerRef.current !== null) {
+                    window.clearTimeout(rangeDebounceTimerRef.current);
+                  }
+                  rangeDebounceTimerRef.current = window.setTimeout(() => {
+                    commitUploadMaxMib(draftUploadMaxMibRef.current);
+                  }, 250);
                 }
+              }}
+              onPointerUp={() => {
+                if (!draggingRangeRef.current) return;
+                draggingRangeRef.current = false;
+                commitUploadMaxMib(draftUploadMaxMibRef.current);
+              }}
+              onPointerCancel={() => {
+                if (!draggingRangeRef.current) return;
+                draggingRangeRef.current = false;
+                commitUploadMaxMib(draftUploadMaxMibRef.current);
+              }}
+              onKeyUp={() => {
+                commitUploadMaxMib(draftUploadMaxMibRef.current);
+              }}
+              onBlur={() => {
+                draggingRangeRef.current = false;
+                commitUploadMaxMib(draftUploadMaxMibRef.current);
               }}
               className="cp-range w-full disabled:opacity-45"
             />
             <div className="flex items-center justify-between gap-1 pt-0.5">
               {AUTO_UPLOAD_PRESETS_MIB.map((preset) => {
-                const active = settings.autoUploadMaxSizeMib === preset;
+                const active = draftUploadMaxMib === preset;
                 return (
                   <button
                     key={preset}
                     type="button"
                     disabled={!isEntitled || !settings.enableCloudSync}
                     onClick={() => {
-                      void updateSettings({ autoUploadMaxSizeMib: preset });
+                      draggingRangeRef.current = false;
+                      draftUploadMaxMibRef.current = preset;
+                      setDraftUploadMaxMib(preset);
+                      commitUploadMaxMib(preset);
                     }}
                     className={`flex-1 min-h-[26px] rounded-lg text-[11px] font-medium transition-colors disabled:opacity-45 ${
                       active

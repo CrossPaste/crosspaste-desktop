@@ -19,6 +19,7 @@ import {
   CLOUD_MAX_IMAGE_BYTES,
   MAX_OFFSCREEN_FILE_SIZE,
 } from "@/shared/paste/limits";
+import { PasteTypeInt } from "@/shared/models/paste-item";
 import type {
   ClipboardFileInfo,
   ClipboardResult,
@@ -41,6 +42,7 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
       imageDataUrl: null,
       stagedImage: null,
       files: null,
+      oversizedMedia: null,
     };
     let settled = false;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
@@ -155,6 +157,17 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
             })
             .catch(() => {})
             .finally(done);
+        } else {
+          // Exceeds 25 MiB image cap: record lightweight metadata without reading bytes
+          // (omit lastModified since Chromium assigns Date.now() per paste event).
+          const imageName = blob.name || "clipboard-image.png";
+          const imageMime = blob.type || "image/png";
+          result.oversizedMedia = {
+            pasteType: PasteTypeInt.IMAGE,
+            actualBytes: blob.size,
+            maxBytes: CLOUD_MAX_IMAGE_BYTES,
+            fingerprint: `oversize:img:${imageName}:${imageMime}:${blob.size}`,
+          };
         }
       }
 

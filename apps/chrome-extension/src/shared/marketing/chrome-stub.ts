@@ -448,6 +448,13 @@ async function handleSendMessage(
       }
       return { items: filtered.slice(offset, offset + limit) };
     }
+    case "GET_PASTE_BY_ID": {
+      const all =
+        (stubCloudDemoPastes as Awaited<ReturnType<typeof getMarketingPastes>>) ??
+        (await getMarketingPastes());
+      const targetId = message.pasteId as number;
+      return { item: all.find((p) => p._id === targetId) ?? null };
+    }
     case "DELETE_PASTE": {
       const pasteId = message.pasteId as number;
       if (Array.isArray(stubCloudDemoPastes)) {

@@ -124,29 +124,45 @@ export async function loadCloudSyncSettings(): Promise<CloudSyncSettings> {
   }
 }
 
+let settingsWriteQueue: Promise<void> = Promise.resolve();
+
+async function saveCloudSyncSettingsTransition(
+  patch: Partial<CloudSyncSettings>,
+): Promise<{ previous: CloudSyncSettings; next: CloudSyncSettings }> {
+  const op = settingsWriteQueue.then(async () => {
+    const previous = await loadCloudSyncSettings();
+    const next: CloudSyncSettings = {
+      enableCloudSync:
+        typeof patch.enableCloudSync === "boolean"
+          ? patch.enableCloudSync
+          : previous.enableCloudSync,
+      autoWriteRemoteToClipboard:
+        typeof patch.autoWriteRemoteToClipboard === "boolean"
+          ? patch.autoWriteRemoteToClipboard
+          : previous.autoWriteRemoteToClipboard,
+      autoDownloadOriginalImage:
+        typeof patch.autoDownloadOriginalImage === "boolean"
+          ? patch.autoDownloadOriginalImage
+          : previous.autoDownloadOriginalImage,
+      autoUploadMaxSizeMib:
+        patch.autoUploadMaxSizeMib !== undefined
+          ? clampAutoUploadMaxSizeMib(patch.autoUploadMaxSizeMib)
+          : previous.autoUploadMaxSizeMib,
+    };
+    await chrome.storage.local.set({ [STORAGE_KEY_CLOUD_SYNC_SETTINGS]: next });
+    return { previous, next };
+  });
+  settingsWriteQueue = op.then(
+    () => undefined,
+    () => undefined,
+  );
+  return op;
+}
+
 export async function saveCloudSyncSettings(
   patch: Partial<CloudSyncSettings>,
 ): Promise<CloudSyncSettings> {
-  const current = await loadCloudSyncSettings();
-  const next: CloudSyncSettings = {
-    enableCloudSync:
-      typeof patch.enableCloudSync === "boolean"
-        ? patch.enableCloudSync
-        : current.enableCloudSync,
-    autoWriteRemoteToClipboard:
-      typeof patch.autoWriteRemoteToClipboard === "boolean"
-        ? patch.autoWriteRemoteToClipboard
-        : current.autoWriteRemoteToClipboard,
-    autoDownloadOriginalImage:
-      typeof patch.autoDownloadOriginalImage === "boolean"
-        ? patch.autoDownloadOriginalImage
-        : current.autoDownloadOriginalImage,
-    autoUploadMaxSizeMib:
-      patch.autoUploadMaxSizeMib !== undefined
-        ? clampAutoUploadMaxSizeMib(patch.autoUploadMaxSizeMib)
-        : current.autoUploadMaxSizeMib,
-  };
-  await chrome.storage.local.set({ [STORAGE_KEY_CLOUD_SYNC_SETTINGS]: next });
+  const { next } = await saveCloudSyncSettingsTransition(patch);
   return next;
 }
 
@@ -468,8 +484,10 @@ export class CloudSyncEngine {
   async updateSettings(
     patch: Partial<CloudSyncSettings>,
   ): Promise<CloudSyncSettings> {
-    const next = await saveCloudSyncSettings(patch);
-    await this.syncLifecycleFromSession();
+    const { previous, next } = await saveCloudSyncSettingsTransition(patch);
+    if (previous.enableCloudSync !== next.enableCloudSync) {
+      await this.syncLifecycleFromSession();
+    }
     this.onBroadcast?.({ type: "CLOUD_SYNC_SETTINGS_CHANGED", settings: next });
     return next;
   }

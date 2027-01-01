@@ -37,6 +37,7 @@ export function PasteGrid() {
   const [pendingDeleteItem, setPendingDeleteItem] = useState<PasteData | null>(
     null,
   );
+  const [deleting, setDeleting] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   // Debounce search input
@@ -75,16 +76,68 @@ export function PasteGrid() {
   const { items, loading, hasMore, loadMore, deletePaste } =
     usePasteList(searchParams);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedFallback, setSelectedFallback] = useState<PasteData | null>(
+    null,
+  );
   const observer = useRef<IntersectionObserver | null>(null);
 
   const copyItem = useCopyWithNotification();
 
-  // Clear selection if the item was deleted remotely via cloud tombstone.
+  const liveSelectedItem =
+    selectedId !== null ? items.find((i) => i._id === selectedId) ?? null : null;
+
+  // Keep fallback snapshot synchronized with live items while the item is in the loaded window.
   useEffect(() => {
-    if (selectedId !== null && !items.some((i) => i._id === selectedId)) {
-      setSelectedId(null);
+    if (liveSelectedItem) {
+      setSelectedFallback(liveSelectedItem);
     }
-  }, [items, selectedId]);
+  }, [liveSelectedItem]);
+
+  // Close PasteDetailView immediately on explicit PASTE_DELETED, or refresh by ID if the
+  // selected item shifted past the currently loaded pagination window during PASTE_UPDATED.
+  useEffect(() => {
+    if (selectedId === null) return;
+    let active = true;
+    let reqSeq = 0;
+
+    const refreshSelectedById = async () => {
+      const seq = ++reqSeq;
+      try {
+        const res = (await chrome.runtime.sendMessage({
+          type: "GET_PASTE_BY_ID",
+          pasteId: selectedId,
+        })) as { item?: PasteData | null } | undefined;
+        if (!active || seq !== reqSeq || !res || !("item" in res)) return;
+        if (res.item) {
+          setSelectedFallback(res.item);
+        } else {
+          setSelectedId(null);
+          setSelectedFallback(null);
+        }
+      } catch {
+        // Ignore transient messaging error; keep detail view open.
+      }
+    };
+
+    const listener = (message: Record<string, unknown>) => {
+      if (!active || !message || typeof message !== "object") return;
+      if (message.type === "PASTE_DELETED" && message.pasteId === selectedId) {
+        setSelectedId(null);
+        setSelectedFallback(null);
+        setPendingDeleteItem((prev) =>
+          prev?._id === selectedId ? null : prev,
+        );
+      } else if (message.type === "PASTE_UPDATED") {
+        void refreshSelectedById();
+      }
+    };
+
+    chrome.runtime.onMessage.addListener(listener);
+    return () => {
+      active = false;
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, [selectedId]);
 
   const lastItemRef = useCallback(
     (node: HTMLDivElement | null) => {
@@ -109,23 +162,41 @@ export function PasteGrid() {
         setPendingDeleteItem(item);
         return;
       }
-      void deletePaste(item._id);
-      if (selectedId === item._id) setSelectedId(null);
+      const targetId = item._id;
+      void (async () => {
+        const deleted = await deletePaste(targetId);
+        if (deleted) {
+          setSelectedId((prev) => (prev === targetId ? null : prev));
+          setSelectedFallback((prev) => (prev?._id === targetId ? null : prev));
+        } else {
+          NotificationManager.error(t("cloud_delete_failed"));
+        }
+      })();
     },
-    [session, deletePaste, selectedId],
+    [session, deletePaste, t],
   );
 
   const confirmCloudDelete = useCallback(async () => {
     const target = pendingDeleteItem;
+    if (!target?._id || deleting) return;
+    setDeleting(true);
+    const deleted = await deletePaste(target._id);
+    setDeleting(false);
     setPendingDeleteItem(null);
-    if (!target?._id) return;
-    await deletePaste(target._id);
-    if (selectedId === target._id) setSelectedId(null);
-    NotificationManager.info(t("cloud_delete_synced_notice"));
-  }, [pendingDeleteItem, deletePaste, selectedId, t]);
+    if (deleted) {
+      setSelectedId((prev) => (prev === target._id ? null : prev));
+      setSelectedFallback((prev) => (prev?._id === target._id ? null : prev));
+      NotificationManager.info(t("cloud_delete_synced_notice"));
+    } else {
+      NotificationManager.error(t("cloud_delete_failed"));
+    }
+  }, [pendingDeleteItem, deleting, deletePaste, t]);
 
   const selectedItem =
-    selectedId !== null ? items.find((i) => i._id === selectedId) ?? null : null;
+    selectedId !== null
+      ? liveSelectedItem ??
+        (selectedFallback?._id === selectedId ? selectedFallback : null)
+      : null;
 
   const deleteConfirmDialog = (
     <ConfirmDialog
@@ -135,7 +206,10 @@ export function PasteGrid() {
       confirmLabel={t("delete")}
       cancelLabel={t("cancel")}
       tone="danger"
-      onCancel={() => setPendingDeleteItem(null)}
+      busy={deleting}
+      onCancel={() => {
+        if (!deleting) setPendingDeleteItem(null);
+      }}
       onConfirm={() => void confirmCloudDelete()}
     />
   );
@@ -145,7 +219,10 @@ export function PasteGrid() {
       <>
         <PasteDetailView
           data={selectedItem}
-          onBack={() => setSelectedId(null)}
+          onBack={() => {
+            setSelectedId(null);
+            setSelectedFallback(null);
+          }}
           onCopy={() => void copyItem(selectedItem)}
           onDownload={(availableFiles) =>
             void downloadPasteFiles(selectedItem, availableFiles, {
@@ -316,7 +393,10 @@ export function PasteGrid() {
             >
               <PasteCard
                 data={item}
-                onClick={() => setSelectedId(item._id ?? null)}
+                onClick={() => {
+                  setSelectedId(item._id ?? null);
+                  setSelectedFallback(item);
+                }}
                 onDelete={item._id ? () => requestDelete(item) : undefined}
               />
             </div>
