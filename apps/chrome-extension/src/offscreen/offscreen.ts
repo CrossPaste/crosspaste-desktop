@@ -5,11 +5,10 @@
  * text/plain, text/html, and image/* (as base64 data URL).
  */
 
+import { MAX_ITEM_SIZE, MAX_OFFSCREEN_FILE_SIZE } from "@/shared/paste/limits";
 import { getHtmlBackgroundColor } from "@/shared/utils/html-color";
 
 const div = document.getElementById("clipboard-area") as HTMLDivElement;
-
-const MAX_FILE_SIZE = 1 * 1024 * 1024; // 1MB per file
 
 interface ClipboardFileInfo {
   name: string;
@@ -76,7 +75,8 @@ function readClipboard(): Promise<ClipboardResult> {
           });
         } else if (item.type.startsWith("image/")) {
           const blob = item.getAsFile();
-          if (blob) {
+          // Skip reading oversized images upfront to avoid unbounded memory / IPC allocation.
+          if (blob && blob.size <= MAX_ITEM_SIZE) {
             pending++;
             const reader = new FileReader();
             reader.onloadend = () => {
@@ -97,8 +97,8 @@ function readClipboard(): Promise<ClipboardResult> {
               dataUrl: null,
             };
             result.files.push(fileInfo);
-            // Read content for files under 1MB
-            if (file.size <= MAX_FILE_SIZE) {
+            // Read content for files under the per-file offscreen limit
+            if (file.size <= MAX_OFFSCREEN_FILE_SIZE) {
               pending++;
               const reader = new FileReader();
               reader.onloadend = () => {

@@ -1,6 +1,7 @@
 import { PasteStore } from "@/shared/storage/paste-store";
 import { BlobStore } from "@/shared/storage/blob-store";
 import { CrossPasteHash } from "@/shared/core";
+import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
 import { collectPasteItems } from "@/shared/paste/paste-collector";
 import { ingestPaste } from "@/shared/paste/paste-ingestion";
 import {
@@ -15,12 +16,13 @@ let offscreenReady = false;
 
 const CLIPBOARD_POLL_INTERVAL_MS = 1000;
 const STORAGE_KEY_LAST_HASH = "clipboard_lastHash";
-// After a LOCAL_COPY write from the side panel, Chrome's clipboard.write
-// sanitizes text/html and may regenerate text/plain from the HTML, so the
-// first post-write poll reads bytes that don't match the original paste's
-// hash. Within this window we absorb the re-read hash into lastHash once
-// instead of ingesting it as a duplicate.
+// After a LOCAL_COPY write of HTML or IMAGE from the side panel, Chrome's
+// clipboard.write sanitizes text/html (and re-encodes image/png), so the first
+// post-write poll may read bytes whose hash differs from the original paste.
+// Within this window we absorb a matching-type sanitized re-read once and clear
+// the suppression immediately once consumed or matched verbatim.
 const STORAGE_KEY_LOCAL_COPY_UNTIL = "clipboard_localCopyUntil";
+const STORAGE_KEY_LOCAL_COPY_TYPE = "clipboard_localCopyType";
 const LOCAL_COPY_SUPPRESS_MS = 2000;
 
 async function ensureOffscreen(): Promise<void> {
@@ -52,13 +54,26 @@ async function setLastHash(hash: string): Promise<void> {
   await chrome.storage.session.set({ [STORAGE_KEY_LAST_HASH]: hash });
 }
 
-async function getLocalCopyUntil(): Promise<number> {
-  const result = await chrome.storage.session.get(STORAGE_KEY_LOCAL_COPY_UNTIL);
-  return (result[STORAGE_KEY_LOCAL_COPY_UNTIL] as number) ?? 0;
+async function getLocalCopySuppression(): Promise<{ until: number; pasteType: number | null }> {
+  const result = await chrome.storage.session.get([
+    STORAGE_KEY_LOCAL_COPY_UNTIL,
+    STORAGE_KEY_LOCAL_COPY_TYPE,
+  ]);
+  return {
+    until: (result[STORAGE_KEY_LOCAL_COPY_UNTIL] as number) ?? 0,
+    pasteType: (result[STORAGE_KEY_LOCAL_COPY_TYPE] as number | null) ?? null,
+  };
 }
 
-async function setLocalCopyUntil(value: number): Promise<void> {
-  await chrome.storage.session.set({ [STORAGE_KEY_LOCAL_COPY_UNTIL]: value });
+async function setLocalCopySuppression(until: number, pasteType: number | null): Promise<void> {
+  await chrome.storage.session.set({
+    [STORAGE_KEY_LOCAL_COPY_UNTIL]: until,
+    [STORAGE_KEY_LOCAL_COPY_TYPE]: pasteType,
+  });
+}
+
+async function clearLocalCopySuppression(): Promise<void> {
+  await setLocalCopySuppression(0, null);
 }
 
 /** Convert a data URL to ArrayBuffer */
@@ -111,7 +126,7 @@ async function storeFileBlobs(collected: {
   }
 }
 
-async function pollClipboard(): Promise<void> {
+export async function pollClipboard(): Promise<void> {
   try {
     await ensureOffscreen();
 
@@ -120,21 +135,40 @@ async function pollClipboard(): Promise<void> {
       response,
       CrossPasteHash.hashText,
       CrossPasteHash.hashBytes,
+      CrossPasteHash.hashFileBytes,
     );
     if (!collected) return;
 
     const lastHash = await getLastHash();
-    if (collected.hash === lastHash) return;
+    const suppression = await getLocalCopySuppression();
 
-    const suppressUntil = await getLocalCopyUntil();
-    if (Date.now() < suppressUntil) {
-      await setLastHash(collected.hash);
-      await setLocalCopyUntil(0);
+    if (collected.hash === lastHash) {
+      // Verbatim match consumes any pending local-copy suppression immediately
+      // so a quick subsequent copy by the user is never swallowed.
+      if (suppression.until > 0) {
+        await clearLocalCopySuppression();
+      }
       return;
     }
 
+    if (suppression.until > 0) {
+      await clearLocalCopySuppression();
+      if (
+        Date.now() < suppression.until &&
+        suppression.pasteType !== null &&
+        collected.pasteType === suppression.pasteType
+      ) {
+        await setLastHash(collected.hash);
+        return;
+      }
+    }
+
     await setLastHash(collected.hash);
-    await storeFileBlobs(collected);
+
+    // Reject oversized items before writing any blobs to IndexedDB.
+    if (collected.size > MAX_ITEM_SIZE) {
+      return;
+    }
 
     const appInstanceId = await ensureLocalAppInstanceId();
     const pasteData = {
@@ -151,7 +185,9 @@ async function pollClipboard(): Promise<void> {
       receivedAt: Date.now(),
     };
 
-    await ingestPaste(pasteData, broadcastToSidePanel);
+    await ingestPaste(pasteData, broadcastToSidePanel, () =>
+      storeFileBlobs(collected),
+    );
   } catch (e) {
     console.error("[pollClipboard] error:", e);
     offscreenReady = false;
@@ -201,7 +237,10 @@ let initPromise: Promise<void> | null = null;
 
 function ensureMigrated(): Promise<void> {
   if (!migrationPromise) {
-    migrationPromise = retireLegacySyncState().catch((e) => {
+    migrationPromise = (async () => {
+      await retireLegacySyncState();
+      await PasteStore.purgeDeleted().catch(() => {});
+    })().catch((e) => {
       migrationPromise = null;
       throw e;
     });
@@ -277,23 +316,32 @@ async function handleGetPastes(
 }
 
 async function handleLocalCopy(pasteId: number): Promise<unknown> {
-  const hash = await PasteStore.moveToTop(pasteId);
-  if (hash) {
-    await setLastHash(hash);
-    await setLocalCopyUntil(Date.now() + LOCAL_COPY_SUPPRESS_MS);
+  const result = await PasteStore.moveToTop(pasteId);
+  if (result) {
+    await setLastHash(result.hash);
+    if (result.needsSanitizeSuppression) {
+      await setLocalCopySuppression(
+        Date.now() + LOCAL_COPY_SUPPRESS_MS,
+        result.pasteType,
+      );
+    } else {
+      await clearLocalCopySuppression();
+    }
     broadcastToSidePanel({ type: "PASTE_UPDATED" });
   }
-  return { success: hash !== null };
+  return { success: result !== null };
 }
 
 async function handleDeletePaste(pasteId: number): Promise<unknown> {
-  const hash = await PasteStore.deleteById(pasteId);
-  if (hash !== null) {
-    await BlobStore.deleteForPaste(hash);
-    await PasteStore.purgeDeleted();
+  const candidateHashes = await PasteStore.deleteById(pasteId);
+  if (candidateHashes !== null) {
+    const unreferenced = await PasteStore.filterUnreferencedBlobHashes(candidateHashes);
+    for (const h of unreferenced) {
+      await BlobStore.deleteForPaste(h);
+    }
     broadcastToSidePanel({ type: "PASTE_DELETED", pasteId });
   }
-  return { success: hash !== null };
+  return { success: candidateHashes !== null };
 }
 
 async function handleDownloadFile(

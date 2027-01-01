@@ -8,16 +8,16 @@ import type {
   ColorPasteItem,
 } from "@/shared/models/paste-item";
 import type { PasteData } from "@/shared/models/paste-data";
-import { argbToHex } from "@/shared/utils/color";
+import { argbToComponents, argbToHex, argbToRgba } from "@/shared/utils/color";
 import { imageMimeFromFileName } from "@/shared/utils/mime";
 
 /**
  * Extract plain text for HTML5 drag-and-drop into input fields.
  *
  * A single PasteData often contains multiple representations of the same copy
- * (e.g. an HTML paste also ships the extracted TEXT sibling). Prefer the
- * plain-text sibling so a drop into <input>/<textarea> yields readable text;
- * only fall back to the HTML/RTF source when no plain sibling exists.
+ * (e.g. an HTML or Color paste also ships the original TEXT sibling). Prefer
+ * the plain-text sibling so a drop into <input>/<textarea> yields exact text;
+ * only fall back to synthetic color / HTML / RTF when no plain sibling exists.
  *
  * Returns null for types that cannot be inserted as text (pure image/file).
  */
@@ -26,16 +26,24 @@ export function getDragText(data: PasteData): string | null {
   if (data.pasteAppearItem) items.push(data.pasteAppearItem);
   items.push(...data.pasteCollection.pasteItems);
 
+  let fallbackColor: string | null = null;
   for (const item of items) {
     switch (item.type) {
       case PasteType.TEXT:
         return (item as TextPasteItem).text;
       case PasteType.URL:
         return (item as UrlPasteItem).url;
-      case PasteType.COLOR:
-        return argbToHex((item as ColorPasteItem).color);
+      case PasteType.COLOR: {
+        if (!fallbackColor) {
+          const color = (item as ColorPasteItem).color;
+          fallbackColor = argbToComponents(color).a < 255 ? argbToRgba(color) : argbToHex(color);
+        }
+        break;
+      }
     }
   }
+
+  if (fallbackColor) return fallbackColor;
 
   for (const item of items) {
     if (item.type === PasteType.HTML) return (item as HtmlPasteItem).html;

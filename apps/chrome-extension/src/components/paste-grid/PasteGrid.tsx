@@ -4,6 +4,7 @@ import { PasteCard } from "./PasteCard";
 import { PasteDetailView } from "./PasteDetailView";
 import { EmptyState } from "./EmptyState";
 import { useCopyWithNotification } from "@/shared/hooks/use-copy-with-notification";
+import { downloadPasteFiles } from "@/shared/clipboard/file-download";
 import { PasteTypeInt } from "@/shared/models/paste-item";
 import { useI18n } from "@/shared/i18n/use-i18n";
 
@@ -82,6 +83,7 @@ export function PasteGrid() {
         data={selectedItem}
         onBack={() => setSelectedId(null)}
         onCopy={() => copyItem(selectedItem)}
+        onDownload={() => void downloadPasteFiles(selectedItem)}
         onDelete={
           selectedItem._id
             ? () => {

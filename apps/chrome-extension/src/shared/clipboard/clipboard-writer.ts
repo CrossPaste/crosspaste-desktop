@@ -8,51 +8,83 @@ import type {
   ColorPasteItem,
 } from "@/shared/models/paste-item";
 import type { PasteData } from "@/shared/models/paste-data";
-import { argbToHex } from "@/shared/utils/color";
+import { argbToComponents, argbToHex, argbToRgba } from "@/shared/utils/color";
+
+function formatColorFallback(color: number): string {
+  const { a } = argbToComponents(color);
+  return a < 255 ? argbToRgba(color) : argbToHex(color);
+}
+
+function collectAllItems(data: PasteData): PasteItem[] {
+  const allItems: PasteItem[] = [];
+  if (data.pasteAppearItem) allItems.push(data.pasteAppearItem);
+  allItems.push(...data.pasteCollection.pasteItems);
+  return allItems;
+}
 
 /**
- * Extract plain text from a PasteItem (for text/plain MIME).
+ * Returns true if `data` contains at least one format that Chrome's Web Clipboard API
+ * can write (text, URL, color, HTML, or inline image). Pure file records return false.
  */
-function getPlainText(item: PasteItem): string | null {
-  switch (item.type) {
-    case PasteType.TEXT:
-      return (item as TextPasteItem).text;
-    case PasteType.URL:
-      return (item as UrlPasteItem).url;
-    case PasteType.COLOR:
-      return argbToHex((item as ColorPasteItem).color);
-    default:
-      return null;
+export function canCopyPasteData(data: PasteData): boolean {
+  for (const item of collectAllItems(data)) {
+    switch (item.type) {
+      case PasteType.TEXT:
+        if ((item as TextPasteItem).text.length > 0) return true;
+        break;
+      case PasteType.URL:
+        if ((item as UrlPasteItem).url.length > 0) return true;
+        break;
+      case PasteType.COLOR:
+        return true;
+      case PasteType.HTML:
+        if ((item as HtmlPasteItem).html.length > 0) return true;
+        break;
+      case PasteType.IMAGE:
+        if ((item as ImagesPasteItem).dataUrl) return true;
+        break;
+    }
   }
+  return false;
 }
 
 /**
  * Copy a PasteData back to the system clipboard, restoring all available formats.
- * Mirrors desktop DesktopTransferableProducer: writes all items (appear + collection)
- * as their respective MIME types so paste targets receive the best format.
+ * Prefers verbatim TEXT/URL siblings over synthetic COLOR formatting so 6-digit
+ * numbers (e.g. "123456") and alpha color strings round-trip without distortion.
  *
- * Before writing, notifies the service worker to move the paste to the top
- * and set lastHash, so the next poll deduplicates and skips re-recording.
+ * Throws if the item contains no clipboard-writable formats (e.g. pure FILE records),
+ * preventing callers from surfacing a false-positive copy-success notification.
  */
 export async function copyPasteData(data: PasteData): Promise<void> {
-  const allItems: PasteItem[] = [];
-  if (data.pasteAppearItem) allItems.push(data.pasteAppearItem);
-  allItems.push(...data.pasteCollection.pasteItems);
-
-  if (allItems.length === 0) return;
+  const allItems = collectAllItems(data);
+  if (allItems.length === 0) {
+    throw new Error("Clipboard copy is not supported for empty paste items");
+  }
 
   const blobs: Record<string, Blob> = {};
   let plainText: string | null = null;
+  let fallbackColorText: string | null = null;
 
   for (const item of allItems) {
     switch (item.type) {
       case PasteType.TEXT:
+        if (!plainText && (item as TextPasteItem).text.length > 0) {
+          plainText = (item as TextPasteItem).text;
+        }
+        break;
       case PasteType.URL:
+        if (!plainText && (item as UrlPasteItem).url.length > 0) {
+          plainText = (item as UrlPasteItem).url;
+        }
+        break;
       case PasteType.COLOR:
-        if (!plainText) plainText = getPlainText(item);
+        if (!fallbackColorText) {
+          fallbackColorText = formatColorFallback((item as ColorPasteItem).color);
+        }
         break;
       case PasteType.HTML:
-        if (!blobs["text/html"]) {
+        if (!blobs["text/html"] && (item as HtmlPasteItem).html.length > 0) {
           blobs["text/html"] = new Blob([(item as HtmlPasteItem).html], { type: "text/html" });
         }
         break;
@@ -61,19 +93,22 @@ export async function copyPasteData(data: PasteData): Promise<void> {
         if (dataUrl && !blobs["image/png"]) {
           const res = await fetch(dataUrl);
           const blob = await res.blob();
-          blobs[blob.type] = blob;
+          blobs[blob.type || "image/png"] = blob;
         }
         break;
       }
     }
   }
 
-  // Always include text/plain if available (fallback for paste targets)
-  if (plainText) {
-    blobs["text/plain"] = new Blob([plainText], { type: "text/plain" });
+  // Always prefer verbatim text/URL over synthetic color formatting.
+  const finalPlainText = plainText ?? fallbackColorText;
+  if (finalPlainText) {
+    blobs["text/plain"] = new Blob([finalPlainText], { type: "text/plain" });
   }
 
-  if (Object.keys(blobs).length === 0) return;
+  if (Object.keys(blobs).length === 0) {
+    throw new Error("Clipboard copy is not supported for this item type");
+  }
 
   // Move paste to top and set lastHash before writing clipboard.
   // The poller's lastHash dedup will then skip the re-read content.

@@ -1,3 +1,4 @@
+import { CrossPasteHash } from "@/shared/core";
 import { PasteTypeInt } from "@/shared/models/paste-item";
 import type { PasteItem } from "@/shared/models/paste-item";
 import type { PasteCollection } from "@/shared/models/paste-data";
@@ -7,14 +8,14 @@ import { RemoveHtmlImagePlugin } from "./plugin/remove-html-image-plugin";
 import { SortPlugin } from "./plugin/sort-plugin";
 import { TextToColorPlugin } from "./plugin/text-to-color-plugin";
 
-interface ClipboardFileInfo {
+export interface ClipboardFileInfo {
   name: string;
   size: number;
   mimeType: string;
   dataUrl: string | null;
 }
 
-interface ClipboardResult {
+export interface ClipboardResult {
   text: string | null;
   html: string | null;
   htmlBackgroundColor: number | null;
@@ -23,7 +24,7 @@ interface ClipboardResult {
   files: ClipboardFileInfo[] | null;
 }
 
-interface CollectedPaste {
+export interface CollectedPaste {
   pasteAppearItem: PasteItem;
   pasteCollection: PasteCollection;
   pasteType: number;
@@ -47,16 +48,14 @@ function dataUrlToBytes(dataUrl: string): Uint8Array {
   return bytes;
 }
 
-/** Hash file content — uses raw-byte hash if available, otherwise falls back to string hash. */
-function hashFileContent(
-  dataUrl: string,
-  hashText: HashFn,
-  hashBytes?: HashBytesFn,
-): string {
-  if (hashBytes) {
-    return hashBytes(dataUrlToBytes(dataUrl));
-  }
-  return hashText(dataUrl);
+/**
+ * UTF-16 code unit lexicographical comparison, matching Rust `crosspaste_core::text::cmp_utf16`
+ * and Kotlin's `String.compareTo`.
+ */
+function cmpUtf16(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
 }
 
 const MAX_FILE_SIZE = 32 * 1024 * 1024; // 32MB
@@ -64,7 +63,7 @@ const MAX_FILE_SIZE = 32 * 1024 * 1024; // 32MB
 function collectFileItems(
   files: ClipboardFileInfo[],
   hashText: HashFn,
-  hashBytes?: HashBytesFn,
+  hashFileBytes: HashBytesFn,
 ): { items: TypedItem[]; fileBlobs: Array<{ name: string; dataUrl: string; hash?: string }> } {
   const fileBlobs: Array<{ name: string; dataUrl: string; hash?: string }> = [];
   if (files.length === 0) return { items: [], fileBlobs };
@@ -72,20 +71,37 @@ function collectFileItems(
   const totalSize = files.reduce((sum, f) => sum + f.size, 0);
   if (totalSize > MAX_FILE_SIZE) return { items: [], fileBlobs };
 
-  const filesHash = hashText(files.map((f) => `${f.name}:${f.size}`).join("|"));
-  for (const f of files) {
-    if (f.dataUrl) fileBlobs.push({ name: f.name, dataUrl: f.dataUrl });
-  }
-
   // Build fileInfoTreeMap matching CrossPaste's SingleFileInfoTree wire format:
-  // { type: "file", size, hash }. Hash raw file bytes when hashBytes is available.
-  const fileInfoTreeMap: Record<string, unknown> = {};
+  // { type: "file", size, hash }. Hash raw file bytes (including 0-byte files via
+  // streaming MurmurHash3, matching Rust `codec::hash_file` / `create::files`).
+  const fileInfoTreeMap: Record<string, { type: "file"; size: number; hash: string }> = {};
   for (const f of files) {
+    const fileHash =
+      f.dataUrl !== null
+        ? hashFileBytes(dataUrlToBytes(f.dataUrl))
+        : hashText(`${f.name}:${f.size}`);
     fileInfoTreeMap[f.name] = {
       type: "file",
       size: f.size,
-      hash: f.dataUrl ? hashFileContent(f.dataUrl, hashText, hashBytes) : hashText(`${f.name}:${f.size}`),
+      hash: fileHash,
     };
+  }
+
+  // Match Rust `crosspaste_core::paste::create::files`:
+  // sort entry names in UTF-16 order and hash the concatenated child hashes.
+  const sortedNames = Object.keys(fileInfoTreeMap).sort(cmpUtf16);
+  const sortedChildHashes = sortedNames.map((name) => fileInfoTreeMap[name].hash);
+  const filesHash =
+    sortedChildHashes.length === 0
+      ? ""
+      : sortedChildHashes.length === 1
+        ? hashText(sortedChildHashes[0])
+        : hashText(sortedChildHashes.join(""));
+
+  for (const f of files) {
+    if (f.dataUrl !== null) {
+      fileBlobs.push({ name: f.name, dataUrl: f.dataUrl, hash: filesHash });
+    }
   }
 
   return {
@@ -105,10 +121,14 @@ function collectFileItems(
   };
 }
 
-function collectImageItem(imageDataUrl: string, hashText: HashFn, hashBytes?: HashBytesFn): TypedItem {
-  const base64Part = imageDataUrl.split(",")[1] ?? "";
-  const imgSize = Math.round((base64Part.length * 3) / 4);
-  const imgHash = hashFileContent(imageDataUrl, hashText, hashBytes);
+function collectImageItem(
+  imageDataUrl: string,
+  hashText: HashFn,
+  hashBytes?: HashBytesFn,
+): TypedItem {
+  const bytes = dataUrlToBytes(imageDataUrl);
+  const imgSize = bytes.byteLength;
+  const imgHash = hashBytes ? hashBytes(bytes) : hashText(imageDataUrl);
   return {
     pasteType: PasteTypeInt.IMAGE,
     item: {
@@ -156,6 +176,22 @@ function collectRtfItem(rtf: string, hashText: HashFn): TypedItem {
 function collectTextItem(text: string, hashText: HashFn): TypedItem {
   const textSize = new TextEncoder().encode(text).length;
   const detected = detectPasteType(text);
+  // Preserve original text when a color string is detected so TextToColorPlugin
+  // adds the COLOR preview item alongside the verbatim TEXT sibling (keeping
+  // 6-digit numbers like "123456" and alpha/rgba strings intact on copy-back).
+  if (detected.pasteType === PasteTypeInt.COLOR) {
+    return {
+      pasteType: PasteTypeInt.TEXT,
+      item: {
+        type: "text",
+        identifiers: ["text/plain"],
+        hash: hashText(text),
+        size: textSize,
+        text,
+        extraInfo: null,
+      },
+    };
+  }
   detected.pasteItem.hash = hashText(text);
   detected.pasteItem.size = textSize;
   return { pasteType: detected.pasteType, item: detected.pasteItem };
@@ -174,14 +210,15 @@ const pasteProcessPlugins: PasteProcessPlugin[] = [
  */
 export function collectPasteItems(
   result: ClipboardResult,
-  hashText: HashFn,
-  hashBytes?: HashBytesFn,
+  hashText: HashFn = CrossPasteHash.hashText,
+  hashBytes: HashBytesFn = CrossPasteHash.hashBytes,
+  hashFileBytes: HashBytesFn = CrossPasteHash.hashFileBytes,
 ): CollectedPaste | null {
   const items: TypedItem[] = [];
   let fileBlobs: Array<{ name: string; dataUrl: string; hash?: string }> = [];
 
   if (result.files && result.files.length > 0) {
-    const collected = collectFileItems(result.files, hashText, hashBytes);
+    const collected = collectFileItems(result.files, hashText, hashFileBytes);
     items.push(...collected.items);
     fileBlobs = collected.fileBlobs;
   }

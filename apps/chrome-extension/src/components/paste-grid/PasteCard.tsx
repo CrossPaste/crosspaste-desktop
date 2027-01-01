@@ -20,9 +20,10 @@ import { isDarkColor } from "@/shared/utils/html-color";
 import { NotificationManager } from "@/shared/notification/notification-manager";
 import { useImageUrl } from "@/shared/hooks/use-image-url";
 import { useCopyWithNotification } from "@/shared/hooks/use-copy-with-notification";
+import { canCopyPasteData } from "@/shared/clipboard/clipboard-writer";
+import { downloadPasteFiles } from "@/shared/clipboard/file-download";
+import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
 import { applyImageDragData, getDragText, setRoundedDragImage } from "@/shared/paste/paste-drag";
-
-const MAX_SIZE = 5 * 1024 * 1024;
 
 interface Props {
   data: PasteData;
@@ -223,36 +224,14 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
 
   const displayItem = data.pasteAppearItem ?? data.pasteCollection.pasteItems[0];
   const isDownloadable = data.pasteType === PasteTypeInt.FILE || data.pasteType === PasteTypeInt.IMAGE;
+  const canCopy = canCopyPasteData(data);
   const dragText = getDragText(data);
 
   const imageItem = displayItem?.type === PasteType.IMAGE ? (displayItem as ImagesPasteItem) : undefined;
   const dragImageUrl = useImageUrl(imageItem?.hash, imageItem?.relativePathList?.[0], imageItem?.dataUrl);
   const dragImageFileName = imageItem?.relativePathList?.[0];
 
-  const handleDownload = useCallback(async () => {
-    const item = data.pasteAppearItem ?? data.pasteCollection.pasteItems[0];
-    if (!item || (item.type !== "files" && item.type !== "images")) return;
-    const fileItem = item as FilesPasteItem | ImagesPasteItem;
-    const hash = fileItem.hash;
-    if (!hash || !fileItem.relativePathList?.length) return;
-
-    for (const fileName of fileItem.relativePathList) {
-      try {
-        const result = await chrome.runtime.sendMessage({
-          type: "DOWNLOAD_FILE",
-          hash,
-          fileName,
-        }) as { success: boolean; error?: string };
-        if (result.success) {
-          NotificationManager.success(`Downloading ${fileName}`);
-        } else {
-          NotificationManager.error(result.error ?? "Download failed");
-        }
-      } catch {
-        NotificationManager.error("Download failed");
-      }
-    }
-  }, [data]);
+  const handleDownload = useCallback(() => downloadPasteFiles(data), [data]);
 
   const handleDragStart = useCallback((e: React.DragEvent<HTMLDivElement>) => {
     if (data.pasteType === PasteTypeInt.FILE) {
@@ -310,7 +289,7 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
   }, [contextMenu]);
 
   if (!displayItem) return null;
-  if (data.size > MAX_SIZE) return null;
+  if (data.size > MAX_ITEM_SIZE) return null;
 
   return (
     <>
@@ -335,13 +314,15 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
           className="fixed z-50 min-w-[140px] rounded-xl bg-m3-surface-bright shadow-lg border border-m3-outline-variant/20 py-1"
           style={{ left: contextMenu.x, top: contextMenu.y }}
         >
-          <button
-            onClick={() => { setContextMenu(null); handleCopy(); }}
-            className="flex items-center gap-3 w-full px-4 py-2.5 text-sm text-m3-on-surface hover:bg-m3-surface-container transition-colors"
-          >
-            <Copy size={16} className="text-m3-on-surface-variant" />
-            <span>{t("copy")}</span>
-          </button>
+          {canCopy && (
+            <button
+              onClick={() => { setContextMenu(null); handleCopy(); }}
+              className="flex items-center gap-3 w-full px-4 py-2.5 text-sm text-m3-on-surface hover:bg-m3-surface-container transition-colors"
+            >
+              <Copy size={16} className="text-m3-on-surface-variant" />
+              <span>{t("copy")}</span>
+            </button>
+          )}
           {isDownloadable && (
             <button
               onClick={() => { setContextMenu(null); handleDownload(); }}

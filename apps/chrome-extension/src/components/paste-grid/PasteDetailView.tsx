@@ -1,5 +1,6 @@
 import { useCallback } from "react";
-import { ArrowLeft, Copy, Trash2 } from "lucide-react";
+import { ArrowLeft, Copy, Download, Trash2 } from "lucide-react";
+import { canCopyPasteData } from "@/shared/clipboard/clipboard-writer";
 import type { PasteData } from "@/shared/models/paste-data";
 import { PasteType, PASTE_TYPE_FROM_INT, PASTE_TYPE_I18N_KEYS } from "@/shared/models/paste-item";
 import type {
@@ -23,6 +24,7 @@ interface Props {
   data: PasteData;
   onBack: () => void;
   onCopy: () => void;
+  onDownload?: () => void;
   onDelete?: () => void;
 }
 
@@ -193,13 +195,15 @@ function InfoRow({ label, value }: { label: string; value: string }) {
   );
 }
 
-export function PasteDetailView({ data, onBack, onCopy, onDelete }: Props) {
+export function PasteDetailView({ data, onBack, onCopy, onDownload, onDelete }: Props) {
   const t = useI18n();
   const displayItem = data.pasteAppearItem ?? data.pasteCollection.pasteItems[0];
   const typeValue = PASTE_TYPE_FROM_INT[data.pasteType];
   const i18nKey = typeValue ? PASTE_TYPE_I18N_KEYS[typeValue] : null;
   const typeLabel = i18nKey ? t(i18nKey) : "Unknown";
   const colorClass = TYPE_COLORS[data.pasteType] ?? "bg-m3-surface text-m3-on-surface-variant";
+  const canCopy = canCopyPasteData(data);
+  const isDownloadable = typeValue === PasteType.FILE || typeValue === PasteType.IMAGE;
 
   const handleCopy = useCallback(
     (e: React.MouseEvent) => {
@@ -227,12 +231,27 @@ export function PasteDetailView({ data, onBack, onCopy, onDelete }: Props) {
           </span>
         </div>
         <div className="flex items-center gap-1">
-          <button
-            onClick={handleCopy}
-            className="flex items-center justify-center w-8 h-8 rounded-lg hover:bg-m3-surface-container transition-colors"
-          >
-            <Copy size={18} className="text-m3-on-surface-variant" />
-          </button>
+          {canCopy && (
+            <button
+              onClick={handleCopy}
+              aria-label={t("copy")}
+              className="flex items-center justify-center w-8 h-8 rounded-lg hover:bg-m3-surface-container transition-colors"
+            >
+              <Copy size={18} className="text-m3-on-surface-variant" />
+            </button>
+          )}
+          {isDownloadable && onDownload && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onDownload();
+              }}
+              aria-label={t("download")}
+              className="flex items-center justify-center w-8 h-8 rounded-lg hover:bg-m3-surface-container transition-colors"
+            >
+              <Download size={18} className="text-m3-on-surface-variant" />
+            </button>
+          )}
           {onDelete && (
             <button
               onClick={(e) => {

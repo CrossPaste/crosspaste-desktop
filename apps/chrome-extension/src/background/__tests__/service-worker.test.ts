@@ -1,29 +1,37 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { PasteTypeInt } from "@/shared/models/paste-item";
+import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
 
 const getItemsMock = vi.fn();
+const createPasteDataMock = vi.fn();
+const markDeleteSameHashMock = vi.fn();
+const evictOverLimitMock = vi.fn();
+const filterUnreferencedBlobHashesMock = vi.fn();
+const moveToTopMock = vi.fn();
+const deleteByIdMock = vi.fn();
+const purgeDeletedMock = vi.fn();
+const blobPutAllMock = vi.fn();
 
 vi.mock("@/shared/storage/paste-store", () => ({
   PasteStore: {
     getItems: (...args: unknown[]) => getItemsMock(...args),
     searchItems: vi.fn(async () => []),
-    moveToTop: vi.fn(async () => null),
-    deleteById: vi.fn(async () => null),
-    purgeDeleted: vi.fn(async () => {}),
+    createPasteData: (...args: unknown[]) => createPasteDataMock(...args),
+    markDeleteSameHash: (...args: unknown[]) => markDeleteSameHashMock(...args),
+    evictOverLimit: (...args: unknown[]) => evictOverLimitMock(...args),
+    filterUnreferencedBlobHashes: (...args: unknown[]) =>
+      filterUnreferencedBlobHashesMock(...args),
+    moveToTop: (...args: unknown[]) => moveToTopMock(...args),
+    deleteById: (...args: unknown[]) => deleteByIdMock(...args),
+    purgeDeleted: (...args: unknown[]) => purgeDeletedMock(...args),
   },
 }));
 
 vi.mock("@/shared/storage/blob-store", () => ({
   BlobStore: {
-    putAll: vi.fn(async () => {}),
+    putAll: (...args: unknown[]) => blobPutAllMock(...args),
     get: vi.fn(async () => null),
     deleteForPaste: vi.fn(async () => {}),
-  },
-}));
-
-vi.mock("@/shared/core", () => ({
-  CrossPasteHash: {
-    hashText: vi.fn(() => "hash"),
-    hashBytes: vi.fn(() => "hash"),
   },
 }));
 
@@ -33,11 +41,94 @@ type MessageListener = (
   sendResponse: (response: unknown) => void,
 ) => boolean | void;
 
-describe("service-worker message handling", () => {
+function setupChromeStub(
+  localStore: Record<string, unknown>,
+  sessionStore: Record<string, unknown>,
+  sendMessageImpl?: (message: Record<string, unknown>) => Promise<unknown>,
+) {
+  let onMessageListener: MessageListener | null = null;
+  const stalledNativePort = {
+    onMessage: { addListener: vi.fn() },
+    onDisconnect: { addListener: vi.fn() },
+    disconnect: vi.fn(),
+  };
+
+  const makeArea = (backing: Record<string, unknown>) => ({
+    get: vi.fn(async (keys?: string | string[] | Record<string, unknown> | null) => {
+      if (keys == null) return { ...backing };
+      const list =
+        typeof keys === "string"
+          ? [keys]
+          : Array.isArray(keys)
+            ? keys
+            : Object.keys(keys);
+      const out: Record<string, unknown> = {};
+      for (const k of list) {
+        if (k in backing) out[k] = backing[k];
+      }
+      return out;
+    }),
+    set: vi.fn(async (items: Record<string, unknown>) => {
+      Object.assign(backing, items);
+    }),
+    remove: vi.fn(async (keys: string | string[]) => {
+      for (const k of Array.isArray(keys) ? keys : [keys]) {
+        delete backing[k];
+      }
+    }),
+  });
+
+  vi.stubGlobal("chrome", {
+    storage: {
+      local: makeArea(localStore),
+      session: makeArea(sessionStore),
+    },
+    runtime: {
+      ContextType: { OFFSCREEN_DOCUMENT: "OFFSCREEN_DOCUMENT" },
+      getContexts: vi.fn(async () => [{ contextType: "OFFSCREEN_DOCUMENT" }]),
+      connectNative: vi.fn(() => stalledNativePort),
+      sendMessage: vi.fn(sendMessageImpl ?? (async () => ({}))),
+      onInstalled: { addListener: vi.fn() },
+      onStartup: { addListener: vi.fn() },
+      onMessage: {
+        addListener: vi.fn((fn: MessageListener) => {
+          onMessageListener = fn;
+        }),
+      },
+    },
+    offscreen: {
+      Reason: { CLIPBOARD: "CLIPBOARD" },
+      createDocument: vi.fn(async () => {}),
+    },
+    action: {
+      onClicked: { addListener: vi.fn() },
+    },
+    sidePanel: {
+      open: vi.fn(async () => {}),
+    },
+    downloads: {
+      download: vi.fn(async () => 1),
+    },
+  });
+
+  return {
+    getListener: () => onMessageListener,
+  };
+}
+
+describe("service-worker message handling and clipboard polling", () => {
   beforeEach(() => {
     vi.resetModules();
     vi.unstubAllGlobals();
     getItemsMock.mockReset();
+    createPasteDataMock.mockReset().mockResolvedValue(1);
+    markDeleteSameHashMock.mockReset().mockResolvedValue([]);
+    evictOverLimitMock.mockReset().mockResolvedValue([]);
+    filterUnreferencedBlobHashesMock.mockReset().mockResolvedValue([]);
+    moveToTopMock.mockReset().mockResolvedValue(null);
+    deleteByIdMock.mockReset().mockResolvedValue(null);
+    purgeDeletedMock.mockReset().mockResolvedValue(undefined);
+    blobPutAllMock.mockReset().mockResolvedValue(undefined);
   });
 
   it("serves GET_PASTES promptly when native host handshake stalls and retires legacy keys", async () => {
@@ -46,83 +137,18 @@ describe("service-worker message handling", () => {
       devices: [{ targetAppInstanceId: "desktop-1", trusted: true }],
       sync_retired_notice_pending: true,
     };
-    let onMessageListener: MessageListener | null = null;
-
-    // Native port stays open indefinitely without ever sending a message or disconnecting.
-    const stalledNativePort = {
-      onMessage: { addListener: vi.fn() },
-      onDisconnect: { addListener: vi.fn() },
-      disconnect: vi.fn(),
-    };
-
-    vi.stubGlobal("chrome", {
-      storage: {
-        local: {
-          get: vi.fn(async (keys?: string | string[] | Record<string, unknown> | null) => {
-            if (keys == null) return { ...localStore };
-            const list =
-              typeof keys === "string"
-                ? [keys]
-                : Array.isArray(keys)
-                  ? keys
-                  : Object.keys(keys);
-            const out: Record<string, unknown> = {};
-            for (const k of list) {
-              if (k in localStore) out[k] = localStore[k];
-            }
-            return out;
-          }),
-          set: vi.fn(async (items: Record<string, unknown>) => {
-            Object.assign(localStore, items);
-          }),
-          remove: vi.fn(async (keys: string | string[]) => {
-            for (const k of Array.isArray(keys) ? keys : [keys]) {
-              delete localStore[k];
-            }
-          }),
-        },
-        session: {
-          get: vi.fn(async () => ({})),
-          set: vi.fn(async () => {}),
-        },
-      },
-      runtime: {
-        ContextType: { OFFSCREEN_DOCUMENT: "OFFSCREEN_DOCUMENT" },
-        getContexts: vi.fn(async () => [{ contextType: "OFFSCREEN_DOCUMENT" }]),
-        connectNative: vi.fn(() => stalledNativePort),
-        sendMessage: vi.fn(async () => ({})),
-        onInstalled: { addListener: vi.fn() },
-        onStartup: { addListener: vi.fn() },
-        onMessage: {
-          addListener: vi.fn((fn: MessageListener) => {
-            onMessageListener = fn;
-          }),
-        },
-      },
-      offscreen: {
-        Reason: { CLIPBOARD: "CLIPBOARD" },
-        createDocument: vi.fn(async () => {}),
-      },
-      action: {
-        onClicked: { addListener: vi.fn() },
-      },
-      sidePanel: {
-        open: vi.fn(async () => {}),
-      },
-      downloads: {
-        download: vi.fn(async () => 1),
-      },
-    });
+    const { getListener } = setupChromeStub(localStore, {});
 
     const sampleItems = [{ _id: 1, hash: "h1" }];
     getItemsMock.mockResolvedValue(sampleItems);
 
     await import("../service-worker");
-    expect(onMessageListener).not.toBeNull();
+    const listener = getListener();
+    expect(listener).not.toBeNull();
 
     const dispatch = (message: Record<string, unknown>) =>
       new Promise<unknown>((resolve) => {
-        const keepOpen = onMessageListener!(message, {}, resolve);
+        const keepOpen = listener!(message, {}, resolve);
         expect(keepOpen).toBe(true);
       });
 
@@ -138,5 +164,103 @@ describe("service-worker message handling", () => {
       expect(localStore.connection_config).toBeUndefined();
       expect(localStore.sync_retired_notice_pending).toBeUndefined();
     });
+  });
+
+  it("does not swallow a subsequent user copy within 2s after copying from the side panel", async () => {
+    const { CrossPasteHash } = await import("@/shared/core");
+    const sessionStore: Record<string, unknown> = {};
+    let clipboardSnapshot: Record<string, unknown> = {
+      text: "first",
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+    };
+
+    const { getListener } = setupChromeStub(
+      { local_app_instance_id: "inst-1" },
+      sessionStore,
+      async (msg) => {
+        if (msg.type === "READ_CLIPBOARD") return clipboardSnapshot;
+        return {};
+      },
+    );
+
+    const mod = await import("../service-worker");
+    const listener = getListener()!;
+    const dispatch = (message: Record<string, unknown>) =>
+      new Promise<unknown>((resolve) => {
+        listener(message, {}, resolve);
+      });
+
+    // 1. Plain-text LOCAL_COPY followed immediately by a new user copy "second"
+    moveToTopMock.mockResolvedValueOnce({
+      hash: CrossPasteHash.hashText("first"),
+      pasteType: PasteTypeInt.TEXT,
+      needsSanitizeSuppression: false,
+    });
+    await dispatch({ type: "LOCAL_COPY", pasteId: 1 });
+    await mod.pollClipboard(); // reads "first" (deduped)
+    expect(createPasteDataMock).not.toHaveBeenCalled();
+
+    clipboardSnapshot = { ...clipboardSnapshot, text: "second" };
+    await mod.pollClipboard(); // reads "second" within 2s -> MUST ingest!
+    expect(createPasteDataMock).toHaveBeenCalledTimes(1);
+    expect(createPasteDataMock.mock.calls[0][0].hash).toBe(CrossPasteHash.hashText("second"));
+
+    // 2. HTML LOCAL_COPY whose verbatim re-read matches immediately consumes suppression
+    createPasteDataMock.mockClear();
+    const htmlA = "<b>alpha</b>";
+    moveToTopMock.mockResolvedValueOnce({
+      hash: CrossPasteHash.hashText(htmlA),
+      pasteType: PasteTypeInt.HTML,
+      needsSanitizeSuppression: true,
+    });
+    await dispatch({ type: "LOCAL_COPY", pasteId: 2 });
+    clipboardSnapshot = { ...clipboardSnapshot, text: null, html: htmlA };
+    await mod.pollClipboard(); // verbatim match clears suppression immediately
+    expect(createPasteDataMock).not.toHaveBeenCalled();
+
+    clipboardSnapshot = { ...clipboardSnapshot, text: null, html: "<b>beta</b>" };
+    await mod.pollClipboard(); // new HTML copy within 2s -> MUST ingest!
+    expect(createPasteDataMock).toHaveBeenCalledTimes(1);
+    expect(createPasteDataMock.mock.calls[0][0].hash).toBe(
+      CrossPasteHash.hashText("<b>beta</b>"),
+    );
+  });
+
+  it("rejects oversized images before writing any blobs to BlobStore", async () => {
+    const oversizedBytes = new Uint8Array(MAX_ITEM_SIZE + 1);
+    let binary = "";
+    const CHUNK = 0x8000;
+    for (let i = 0; i < oversizedBytes.length; i += CHUNK) {
+      binary += String.fromCharCode(...oversizedBytes.subarray(i, i + CHUNK));
+    }
+    const hugeDataUrl = `data:image/png;base64,${btoa(binary)}`;
+
+    setupChromeStub(
+      { local_app_instance_id: "inst-1" },
+      {},
+      async (msg) => {
+        if (msg.type === "READ_CLIPBOARD") {
+          return {
+            text: null,
+            html: null,
+            htmlBackgroundColor: null,
+            rtf: null,
+            imageDataUrl: hugeDataUrl,
+            files: null,
+          };
+        }
+        return {};
+      },
+    );
+
+    const mod = await import("../service-worker");
+    await mod.pollClipboard();
+
+    expect(blobPutAllMock).not.toHaveBeenCalled();
+    expect(createPasteDataMock).not.toHaveBeenCalled();
   });
 });

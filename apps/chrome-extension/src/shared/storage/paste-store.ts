@@ -1,14 +1,14 @@
 import { openDB, type IDBPDatabase } from "idb";
 import type { PasteData } from "@/shared/models/paste-data";
 import { PasteState } from "@/shared/models/paste-data";
-import { PASTE_TYPE_FROM_INT } from "@/shared/models/paste-item";
+import { PASTE_TYPE_FROM_INT, PasteType } from "@/shared/models/paste-item";
 import type { PasteItem } from "@/shared/models/paste-item";
+import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
 
 const DB_NAME = "crosspaste";
 const STORE_NAME = "pastes";
 const DB_VERSION = 1;
 const MAX_ITEMS = 100;
-const MAX_ITEM_SIZE = 5 * 1024 * 1024; // 5MB
 
 async function getDb(): Promise<IDBPDatabase> {
   return openDB(DB_NAME, DB_VERSION, {
@@ -26,10 +26,32 @@ async function getDb(): Promise<IDBPDatabase> {
   });
 }
 
+/** Collect all BlobStore lookup hashes referenced by a PasteData record. */
+export function collectPasteBlobHashes(data: PasteData): string[] {
+  const hashes = new Set<string>();
+  const inspect = (item: PasteItem | null | undefined) => {
+    if (!item) return;
+    if ((item.type === PasteType.FILE || item.type === PasteType.IMAGE) && item.hash) {
+      hashes.add(item.hash);
+    }
+  };
+  inspect(data.pasteAppearItem);
+  for (const item of data.pasteCollection?.pasteItems ?? []) {
+    inspect(item);
+  }
+  return [...hashes];
+}
+
+export interface LocalCopyResult {
+  hash: string;
+  pasteType: number;
+  needsSanitizeSuppression: boolean;
+}
+
 export const PasteStore = {
   /**
    * Create a new paste record (LOADED state).
-   * Matches desktop flow: always insert a new record, then mark-delete old same-hash entries.
+   * Matches desktop flow: always insert a new record, then remove old same-hash entries.
    * Returns the new record's _id, or null if rejected (oversized).
    */
   async createPasteData(data: PasteData): Promise<number | null> {
@@ -39,77 +61,106 @@ export const PasteStore = {
     const id = (await db.add(STORE_NAME, {
       ...data,
       pasteState: PasteState.LOADED,
-      receivedAt: Date.now(),
+      receivedAt: data.receivedAt ?? Date.now(),
     })) as number;
 
     return id;
   },
 
   /**
-   * Mark-delete old entries with the same hash, excluding the given id.
-   * Matches desktop PasteReleaseService.markDeleteSameHash().
-   * Returns hashes of deleted entries for blob cleanup.
+   * Delete old entries with the same hash, excluding the given id.
+   * Returns candidate blob hashes from the removed rows (callers must check
+   * `filterUnreferencedBlobHashes` before deleting from `BlobStore`).
    */
   async markDeleteSameHash(excludeId: number, hash: string): Promise<string[]> {
     const db = await getDb();
     const tx = db.transaction(STORE_NAME, "readwrite");
     const hashIndex = tx.store.index("hash");
-    const deletedHashes: string[] = [];
+    const candidateHashes = new Set<string>();
 
     let cursor = await hashIndex.openCursor(hash);
     while (cursor) {
       const entry = cursor.value as PasteData;
-      if (entry._id !== excludeId && entry.pasteState !== PasteState.DELETED) {
-        entry.pasteState = PasteState.DELETED;
-        await cursor.update(entry);
-        deletedHashes.push(entry.hash);
+      if (entry._id !== excludeId) {
+        for (const h of collectPasteBlobHashes(entry)) {
+          candidateHashes.add(h);
+        }
+        await cursor.delete();
       }
       cursor = await cursor.continue();
     }
 
     await tx.done;
-    return deletedHashes;
+    return [...candidateHashes];
   },
 
   /**
-   * Evict oldest LOADED items if over limit.
-   * Returns hashes of evicted entries for blob cleanup.
+   * Delete oldest LOADED items if over limit, reclaiming IndexedDB rows immediately.
+   * Returns candidate blob hashes from evicted rows (callers must check
+   * `filterUnreferencedBlobHashes` before deleting from `BlobStore`).
    */
   async evictOverLimit(): Promise<string[]> {
     const db = await getDb();
-
-    // Count only LOADED items
-    const tx = db.transaction(STORE_NAME, "readonly");
+    const tx = db.transaction(STORE_NAME, "readwrite");
     const stateIndex = tx.store.index("pasteState");
     const loadedCount = await stateIndex.count(PasteState.LOADED);
-    await tx.done;
 
-    if (loadedCount <= MAX_ITEMS) return [];
+    if (loadedCount <= MAX_ITEMS) {
+      await tx.done;
+      return [];
+    }
 
-    const evictedHashes: string[] = [];
-    const evictTx = db.transaction(STORE_NAME, "readwrite");
-    const timeIndex = evictTx.store.index("receivedAt");
+    const candidateHashes = new Set<string>();
+    const timeIndex = tx.store.index("receivedAt");
     let cursor = await timeIndex.openCursor();
     let toDelete = loadedCount - MAX_ITEMS;
 
     while (cursor && toDelete > 0) {
       const entry = cursor.value as PasteData;
       if (entry.pasteState === PasteState.LOADED) {
-        entry.pasteState = PasteState.DELETED;
-        await cursor.update(entry);
-        evictedHashes.push(entry.hash);
+        for (const h of collectPasteBlobHashes(entry)) {
+          candidateHashes.add(h);
+        }
+        await cursor.delete();
         toDelete--;
       }
       cursor = await cursor.continue();
     }
 
-    await evictTx.done;
-    return evictedHashes;
+    await tx.done;
+    return [...candidateHashes];
   },
 
   /**
-   * Purge all DELETED records from the store.
-   * Call periodically to reclaim storage.
+   * Return the subset of `candidateHashes` that are no longer referenced by any
+   * remaining `LOADED` record in IndexedDB and are therefore safe to delete from `BlobStore`.
+   */
+  async filterUnreferencedBlobHashes(candidateHashes: Iterable<string>): Promise<string[]> {
+    const remaining = new Set<string>();
+    for (const h of candidateHashes) {
+      if (h) remaining.add(h);
+    }
+    if (remaining.size === 0) return [];
+
+    const db = await getDb();
+    const tx = db.transaction(STORE_NAME, "readonly");
+    const stateIndex = tx.store.index("pasteState");
+    let cursor = await stateIndex.openCursor(PasteState.LOADED);
+
+    while (cursor && remaining.size > 0) {
+      const entry = cursor.value as PasteData;
+      for (const h of collectPasteBlobHashes(entry)) {
+        remaining.delete(h);
+      }
+      cursor = await cursor.continue();
+    }
+
+    await tx.done;
+    return [...remaining];
+  },
+
+  /**
+   * Purge any legacy DELETED records left behind by earlier extension versions.
    */
   async purgeDeleted(): Promise<void> {
     const db = await getDb();
@@ -173,27 +224,41 @@ export const PasteStore = {
     return latest;
   },
 
-  /** Mark a paste as DELETED by auto-increment ID. Returns the hash if found. */
-  async deleteById(id: number): Promise<string | null> {
+  /** Delete a paste by auto-increment ID. Returns candidate blob hashes if found, or null. */
+  async deleteById(id: number): Promise<string[] | null> {
     const db = await getDb();
     const existing = await db.get(STORE_NAME, id);
     if (!existing) return null;
 
     const entry = existing as PasteData;
-    entry.pasteState = PasteState.DELETED;
-    await db.put(STORE_NAME, entry);
-    return entry.hash;
+    await db.delete(STORE_NAME, id);
+    return collectPasteBlobHashes(entry);
   },
 
-  /** Move a paste to the top by updating its receivedAt to now. Returns its hash. */
-  async moveToTop(id: number): Promise<string | null> {
+  /**
+   * Move a paste to the top by updating its receivedAt to now.
+   * Returns metadata needed by the clipboard poller to suppress echo loops cleanly.
+   */
+  async moveToTop(id: number): Promise<LocalCopyResult | null> {
     const db = await getDb();
     const entry = await db.get(STORE_NAME, id);
     if (!entry) return null;
     const paste = entry as PasteData;
     paste.receivedAt = Date.now();
     await db.put(STORE_NAME, paste);
-    return paste.hash;
+
+    const allItems: PasteItem[] = [];
+    if (paste.pasteAppearItem) allItems.push(paste.pasteAppearItem);
+    allItems.push(...(paste.pasteCollection?.pasteItems ?? []));
+    const needsSanitizeSuppression = allItems.some(
+      (item) => item.type === PasteType.HTML || item.type === PasteType.IMAGE,
+    );
+
+    return {
+      hash: paste.hash,
+      pasteType: paste.pasteType,
+      needsSanitizeSuppression,
+    };
   },
 
   /** Clear all stored pastes */
