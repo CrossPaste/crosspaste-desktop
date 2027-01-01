@@ -458,6 +458,7 @@ struct PendingOwnEcho<Id = ObjectId> {
     normalized_mimes: Vec<String>,
     local_only: bool,
     write_change_count: i64,
+    write_seq: u64,
 }
 
 impl<Id> PendingOwnEcho<Id> {
@@ -467,6 +468,7 @@ impl<Id> PendingOwnEcho<Id> {
         mime_set: &[String],
         local_only: bool,
         write_change_count: i64,
+        write_seq: u64,
     ) -> Self {
         Self {
             source_id,
@@ -474,6 +476,7 @@ impl<Id> PendingOwnEcho<Id> {
             normalized_mimes: mime_set.iter().map(|m| normalize_mime(m)).collect(),
             local_only,
             write_change_count,
+            write_seq,
         }
     }
 
@@ -538,6 +541,7 @@ struct SelectionEchoTracker<Id = ObjectId> {
     pending_own_echoes: VecDeque<PendingOwnEcho<Id>>,
     current_own_source_id: Option<Id>,
     active_selection: ActiveSelection<Id>,
+    pending_own_clear_seq: Option<u64>,
 }
 
 impl<Id> Default for SelectionEchoTracker<Id> {
@@ -546,6 +550,7 @@ impl<Id> Default for SelectionEchoTracker<Id> {
             pending_own_echoes: VecDeque::new(),
             current_own_source_id: None,
             active_selection: ActiveSelection::Empty,
+            pending_own_clear_seq: None,
         }
     }
 }
@@ -558,6 +563,7 @@ impl<Id: Clone + PartialEq> SelectionEchoTracker<Id> {
         mime_set: &[String],
         local_only: bool,
         change_count: i64,
+        write_seq: u64,
     ) {
         if self.pending_own_echoes.len() >= MAX_PENDING_OWN_ECHOES {
             self.pending_own_echoes.pop_front();
@@ -568,12 +574,22 @@ impl<Id: Clone + PartialEq> SelectionEchoTracker<Id> {
             mime_set,
             local_only,
             change_count,
+            write_seq,
         ));
         self.current_own_source_id = Some(source_id.clone());
         self.active_selection = ActiveSelection::OwnSource {
             source_id,
             change_count,
         };
+    }
+
+    /// Records an explicit CrossPaste `set_selection(None)` clear so any earlier in-flight write
+    /// echo cannot resurrect the cleared selection into metadata and the matching `Selection(None)`
+    /// echo is suppressed even if a subsequent `WriteSelection` runs before the clear echo arrives.
+    fn record_own_clear(&mut self, clear_seq: u64) {
+        self.current_own_source_id = None;
+        self.active_selection = ActiveSelection::Empty;
+        self.pending_own_clear_seq = Some(clear_seq);
     }
 
     /// Removes `source_id` from pending echo tracking and active ownership. Returns `true` when
@@ -594,12 +610,26 @@ impl<Id: Clone + PartialEq> SelectionEchoTracker<Id> {
         false
     }
 
-    fn on_selection_cleared(&mut self) {
+    /// Handles a compositor `Selection(None)` event. Returns `true` if this was an echo of our
+    /// own pending `set_selection(None)` and should be suppressed without clobbering any newer
+    /// post-clear `WriteSelection`.
+    fn on_selection_cleared_event(&mut self) -> bool {
+        if self.pending_own_clear_seq.take().is_some() {
+            return true;
+        }
         self.active_selection = ActiveSelection::Empty;
+        false
     }
 
     fn on_selection_offer(&mut self, offered_mimes: &[String]) -> SelectionEchoOutcome<Id> {
         if let Some(matched) = self.match_pending_echo(offered_mimes) {
+            if self
+                .pending_own_clear_seq
+                .is_some_and(|clear_seq| matched.write_seq > clear_seq)
+            {
+                // The compositor coalesced our clear and jumped directly to a newer post-clear write.
+                self.pending_own_clear_seq = None;
+            }
             let is_current_own = self.current_own_source_id.as_ref() == Some(&matched.source_id);
             let active_is_current_own = matches!(
                 &self.active_selection,
@@ -619,7 +649,9 @@ impl<Id: Clone + PartialEq> SelectionEchoTracker<Id> {
         }
 
         // Not a pending own echo: clear any prior own-source binding until the caller records the
-        // new external offer's `change_count`.
+        // new external offer's `change_count`, and stop suppressing a subsequent `Selection(None)`
+        // so that an eventual clear still wipes this external selection's metadata.
+        self.pending_own_clear_seq = None;
         self.active_selection = ActiveSelection::Empty;
         SelectionEchoOutcome::External
     }
@@ -734,7 +766,6 @@ struct WaylandState {
     active_send_threads: Arc<AtomicUsize>,
 
     initial_roundtrip_done: bool,
-    pending_own_clear: bool,
     finished: bool,
 }
 
@@ -766,7 +797,6 @@ impl WaylandState {
             next_echo_seq: 0,
             active_send_threads: Arc::new(AtomicUsize::new(0)),
             initial_roundtrip_done: false,
-            pending_own_clear: false,
             finished: false,
         }
     }
@@ -818,12 +848,10 @@ impl WaylandState {
         }
 
         let Some(offer) = new_offer else {
-            if self.pending_own_clear {
-                self.pending_own_clear = false;
+            if self.echo_tracker.on_selection_cleared_event() {
                 debug!("Wayland selection echoed our own clear; keeping current change_count");
                 return;
             }
-            self.echo_tracker.on_selection_cleared();
             let notify = {
                 let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
                 guard.own_write_origin_change_count = None;
@@ -843,8 +871,6 @@ impl WaylandState {
             }
             return;
         };
-
-        self.pending_own_clear = false;
 
         let offer_id = offer.id();
         let raw_mime_types = self.pending_offers.remove(&offer_id).unwrap_or_default();
@@ -1056,7 +1082,6 @@ impl WaylandState {
             return None;
         }
 
-        self.pending_own_clear = false;
         self.active_sources.insert(
             source_id.clone(),
             StoredSource {
@@ -1081,6 +1106,7 @@ impl WaylandState {
             &mime_set,
             local_only,
             new_count,
+            self.next_echo_seq,
         );
         Some(new_count)
     }
@@ -1106,8 +1132,8 @@ impl WaylandState {
         if let Some(old) = self.current_offer.take() {
             old.destroy();
         }
-        self.echo_tracker.on_selection_cleared();
-        self.pending_own_clear = true;
+        self.next_echo_seq = self.next_echo_seq.wrapping_add(1);
+        self.echo_tracker.record_own_clear(self.next_echo_seq);
         let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         guard.change_count += 1;
         guard.own_write_origin_change_count = None;
@@ -1391,6 +1417,14 @@ fn run_event_loop(
                     expected_change_count,
                     reply,
                 } => {
+                    // Non-blocking socket drain right before clearing so any already-arrived
+                    // external Selection event on the Wayland socket is observed first.
+                    if !drain_wayland_socket_nonblocking(&mut event_queue, &mut state)
+                        || state.finished
+                    {
+                        let _ = reply.send(ClearClipboardOutcome::TemporaryFailure);
+                        break 'outer;
+                    }
                     let result = state.handle_clear_selection(expected_change_count);
                     let _ = reply.send(result);
                 }
@@ -1463,6 +1497,51 @@ fn run_event_loop(
     }
 
     state.teardown();
+}
+
+/// Non-blocking read + dispatch of any already-buffered bytes on the Wayland socket so
+/// `ClearSelection` observes in-flight external clipboard changes before checking `change_count`.
+fn drain_wayland_socket_nonblocking(
+    event_queue: &mut EventQueue<WaylandState>,
+    state: &mut WaylandState,
+) -> bool {
+    if let Err(e) = event_queue.dispatch_pending(state) {
+        warn!("Wayland dispatch_pending failed: {e}");
+        return false;
+    }
+    if let Some(guard) = event_queue.prepare_read() {
+        let mut pfd = libc::pollfd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a valid live Wayland socket fd for this 0ms poll.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            if let Err(e) = guard.read() {
+                let is_would_block = matches!(
+                    e,
+                    wayland_client::backend::WaylandError::Io(ref io_err)
+                        if io_err.kind() == io::ErrorKind::WouldBlock
+                );
+                if !is_would_block {
+                    warn!("Wayland non-blocking read failed: {e}");
+                    return false;
+                }
+            }
+        } else {
+            drop(guard);
+            if rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                warn!("Wayland connection closed (revents={})", pfd.revents);
+                return false;
+            }
+        }
+    }
+    if let Err(e) = event_queue.dispatch_pending(state) {
+        warn!("Wayland dispatch_pending failed: {e}");
+        return false;
+    }
+    true
 }
 
 // ---- Unix pipe helpers ----
@@ -1629,8 +1708,8 @@ mod tests {
         let tok2 = make_echo_token_mime(2);
 
         // Two rapid writes land before either compositor echo arrives.
-        tracker.record_own_write(1, tok1.clone(), &text_mimes, false, 1);
-        tracker.record_own_write(2, tok2.clone(), &image_mimes, false, 2);
+        tracker.record_own_write(1, tok1.clone(), &text_mimes, false, 1, 1);
+        tracker.record_own_write(2, tok2.clone(), &image_mimes, false, 2, 2);
         assert_eq!(tracker.pending_own_echoes.len(), 2);
         assert_eq!(
             tracker.resolve_read_target(2),
@@ -1692,8 +1771,8 @@ mod tests {
 
         // Two consecutive `local_only = false` writes (text then PNG) execute while an external
         // PNG selection from another app is already queued on the Wayland socket.
-        tracker.record_own_write(1, tok1.clone(), &text_mimes, false, 1);
-        tracker.record_own_write(2, tok2.clone(), &png_mimes, false, 2);
+        tracker.record_own_write(1, tok1.clone(), &text_mimes, false, 1, 1);
+        tracker.record_own_write(2, tok2.clone(), &png_mimes, false, 2, 2);
 
         // The external PNG offer lacks our per-write echo token, so it MUST be treated as an
         // external selection and MUST NOT drain `pending_own_echoes`.
@@ -1742,8 +1821,8 @@ mod tests {
         let tok1 = make_echo_token_mime(1);
         let tok2 = make_echo_token_mime(2);
 
-        tracker.record_own_write(1, tok1.clone(), &text_mimes, false, 1);
-        tracker.record_own_write(2, tok2.clone(), &text_mimes, false, 2);
+        tracker.record_own_write(1, tok1.clone(), &text_mimes, false, 1, 1);
+        tracker.record_own_write(2, tok2.clone(), &text_mimes, false, 2, 2);
 
         assert_eq!(
             tracker.on_selection_offer(&with_token(
@@ -1784,8 +1863,8 @@ mod tests {
         let tok1 = make_echo_token_mime(1);
         let tok2 = make_echo_token_mime(2);
 
-        tracker.record_own_write(1, tok1, &plain, false, 1);
-        tracker.record_own_write(2, tok2.clone(), &html_and_plain, false, 2);
+        tracker.record_own_write(1, tok1, &plain, false, 1, 1);
+        tracker.record_own_write(2, tok2.clone(), &html_and_plain, false, 2, 2);
 
         // Compositor coalesced source 1 and only emitted source 2's selection offer (carrying tok2).
         // Token matching picks source 2 directly and drains both entries.
@@ -1806,8 +1885,8 @@ mod tests {
         // MIME: even if a bridge stripped echo tokens while keeping `CROSSPASTE_ORIGIN_MIME`,
         // fallback matching must pick source 4 rather than source 3.
         let local_plain = mimes(&["text/plain;charset=utf-8", CROSSPASTE_ORIGIN_MIME]);
-        tracker.record_own_write(3, make_echo_token_mime(3), &plain, false, 3);
-        tracker.record_own_write(4, make_echo_token_mime(4), &local_plain, true, 4);
+        tracker.record_own_write(3, make_echo_token_mime(3), &plain, false, 3, 3);
+        tracker.record_own_write(4, make_echo_token_mime(4), &local_plain, true, 4, 4);
 
         assert_eq!(
             tracker.on_selection_offer(&local_plain),
@@ -1828,8 +1907,8 @@ mod tests {
         let tok1 = make_echo_token_mime(1);
         let tok2 = make_echo_token_mime(2);
 
-        tracker.record_own_write(1, tok1, &text_mimes, false, 1);
-        tracker.record_own_write(2, tok2.clone(), &image_mimes, false, 2);
+        tracker.record_own_write(1, tok1, &text_mimes, false, 1, 1);
+        tracker.record_own_write(2, tok2.clone(), &image_mimes, false, 2, 2);
 
         // Compositor cancels source 1 before emitting any echo for it.
         assert!(!tracker.on_source_cancelled(&1));
@@ -1867,8 +1946,8 @@ mod tests {
         let tok1 = make_echo_token_mime(1);
         let tok2 = make_echo_token_mime(2);
 
-        tracker.record_own_write(1, tok1.clone(), &source_1_mimes, false, 1);
-        tracker.record_own_write(2, tok2, &source_2_mimes, false, 2);
+        tracker.record_own_write(1, tok1.clone(), &source_1_mimes, false, 1, 1);
+        tracker.record_own_write(2, tok2, &source_2_mimes, false, 2, 2);
 
         // Suppose source 1 was cancelled before a selection offer carrying source 1's MIME
         // arrives (or an external offer with `text/plain` arrives while source 2 is still alive).
@@ -1890,7 +1969,7 @@ mod tests {
         assert_eq!(tracker.resolve_read_target(2), ReadMimeTarget::Unavailable);
 
         // Clearing the selection while source 2 is still alive also disables inline read-back.
-        tracker.on_selection_cleared();
+        assert!(!tracker.on_selection_cleared_event());
         assert_eq!(tracker.current_own_source_id, Some(2));
         assert_eq!(tracker.resolve_read_target(3), ReadMimeTarget::Unavailable);
         assert_eq!(tracker.resolve_read_target(2), ReadMimeTarget::Unavailable);
@@ -1905,8 +1984,8 @@ mod tests {
         let tok1 = make_echo_token_mime(1);
         let tok2 = make_echo_token_mime(2);
 
-        tracker.record_own_write(1, tok1.clone(), &source_1_mimes, false, 1);
-        tracker.record_own_write(2, tok2.clone(), &source_2_mimes, false, 2);
+        tracker.record_own_write(1, tok1.clone(), &source_1_mimes, false, 1, 1);
+        tracker.record_own_write(2, tok2.clone(), &source_2_mimes, false, 2, 2);
 
         // An external selection already in flight from the compositor arrives before our echoes.
         assert_eq!(
@@ -1962,6 +2041,7 @@ mod tests {
                 &mime,
                 false,
                 i64::from(id),
+                u64::from(id),
             );
         }
 
@@ -2003,7 +2083,7 @@ mod tests {
             "UTF8_STRING",
             CROSSPASTE_ORIGIN_MIME,
         ]);
-        tracker.record_own_write(1, make_echo_token_mime(1), &written, true, 1);
+        tracker.record_own_write(1, make_echo_token_mime(1), &written, true, 1, 1);
 
         // Compositor/bridge dropped `UTF8_STRING` and our echo token, but preserved
         // CrossPaste's origin marker.
@@ -2022,8 +2102,8 @@ mod tests {
         // newer still-pending `local_only` write via fallback.
         let tok2 = make_echo_token_mime(2);
         let tok3 = make_echo_token_mime(3);
-        tracker.record_own_write(2, tok2.clone(), &written, true, 2);
-        tracker.record_own_write(3, tok3.clone(), &written, true, 3);
+        tracker.record_own_write(2, tok2.clone(), &written, true, 2, 2);
+        tracker.record_own_write(3, tok3.clone(), &written, true, 3, 3);
         assert!(!tracker.on_source_cancelled(&2));
 
         assert_eq!(
@@ -2129,5 +2209,82 @@ mod tests {
             "blocking pipe write stalled past timeout: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn write_then_clear_before_write_echo_never_resurrects_cleared_selection() {
+        let mut tracker: SelectionEchoTracker<u32> = SelectionEchoTracker::default();
+        let text_mimes = mimes(&["text/plain;charset=utf-8"]);
+        let tok1 = make_echo_token_mime(1);
+
+        // Write source 1 (seq 1), then clear (seq 2) before compositor echoes source 1.
+        tracker.record_own_write(1, tok1.clone(), &text_mimes, false, 5, 1);
+        tracker.record_own_clear(2);
+        assert_eq!(tracker.current_own_source_id, None);
+        assert_eq!(tracker.resolve_read_target(5), ReadMimeTarget::Unavailable);
+
+        // Delayed echo of pre-clear source 1 arrives: must be ignored WITHOUT requesting
+        // metadata resync and WITHOUT disarming suppression for our pending clear echo.
+        assert_eq!(
+            tracker.on_selection_offer(&with_token(&["text/plain;charset=utf-8"], &tok1)),
+            SelectionEchoOutcome::OwnEcho {
+                source_id: 1,
+                write_change_count: 5,
+                needs_meta_resync: false,
+            }
+        );
+
+        // Compositor's matching `Selection(None)` clear echo arrives next and is suppressed.
+        assert!(tracker.on_selection_cleared_event());
+        // A later external clear is NOT suppressed.
+        assert!(!tracker.on_selection_cleared_event());
+    }
+
+    #[test]
+    fn clear_then_write_before_clear_echo_preserves_new_own_selection() {
+        let mut tracker: SelectionEchoTracker<u32> = SelectionEchoTracker::default();
+        let text_mimes = mimes(&["text/plain;charset=utf-8"]);
+        let tok2 = make_echo_token_mime(2);
+
+        // Clear (seq 1), then write source 2 (seq 2) before compositor echoes `Selection(None)`.
+        tracker.record_own_clear(1);
+        tracker.record_own_write(2, tok2.clone(), &text_mimes, false, 7, 2);
+
+        // Delayed `Selection(None)` from our own clear arrives: must be suppressed and must NOT
+        // wipe `active_selection` for source 2.
+        assert!(tracker.on_selection_cleared_event());
+        assert_eq!(
+            tracker.resolve_read_target(7),
+            ReadMimeTarget::InlineOwn(&2)
+        );
+
+        // Source 2's echo arrives cleanly without requiring resync.
+        assert_eq!(
+            tracker.on_selection_offer(&with_token(&["text/plain;charset=utf-8"], &tok2)),
+            SelectionEchoOutcome::OwnEcho {
+                source_id: 2,
+                write_change_count: 7,
+                needs_meta_resync: false,
+            }
+        );
+        assert_eq!(
+            tracker.resolve_read_target(7),
+            ReadMimeTarget::InlineOwn(&2)
+        );
+
+        // Also verify coalesced clear: Clear (seq 3) -> Write source 3 (seq 4), compositor skips
+        // `Selection(None)` and emits source 3 directly -> later external `Selection(None)` is not suppressed.
+        let tok3 = make_echo_token_mime(4);
+        tracker.record_own_clear(3);
+        tracker.record_own_write(3, tok3.clone(), &text_mimes, false, 9, 4);
+        assert_eq!(
+            tracker.on_selection_offer(&with_token(&["text/plain;charset=utf-8"], &tok3)),
+            SelectionEchoOutcome::OwnEcho {
+                source_id: 3,
+                write_change_count: 9,
+                needs_meta_resync: false,
+            }
+        );
+        assert!(!tracker.on_selection_cleared_event());
     }
 }

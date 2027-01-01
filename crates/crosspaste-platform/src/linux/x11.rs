@@ -53,6 +53,48 @@ const NO_XFIXES_POLL_INTERVAL: Duration = Duration::from_millis(300);
 /// Maximum time spent waiting for a `PropertyNotify` server timestamp during selection writes.
 const SERVER_TIMESTAMP_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// Maximum number of in-flight `ClearSelection` XFixes echo timestamps retained in FIFO order.
+const MAX_PENDING_X11_CLEAR_ECHOES: usize = 32;
+
+/// Tracks X server timestamps of our own `SetSelectionOwner(NONE, CLIPBOARD, ts)` calls so
+/// asynchronous `XFixesSelectionNotify(owner == NONE)` echoes are suppressed even when a
+/// subsequent `WriteSelection` runs before the clear echo arrives on the X11 socket.
+#[derive(Debug, Default)]
+struct X11ClearEchoTracker {
+    pending_timestamps: VecDeque<u32>,
+}
+
+impl X11ClearEchoTracker {
+    fn record_own_clear(&mut self, server_timestamp: u32) {
+        if server_timestamp == x11rb::CURRENT_TIME {
+            return;
+        }
+        if self.pending_timestamps.len() >= MAX_PENDING_X11_CLEAR_ECHOES {
+            self.pending_timestamps.pop_front();
+        }
+        self.pending_timestamps.push_back(server_timestamp);
+    }
+
+    fn is_pending_own_clear(&self, owner: Window, selection_timestamp: u32) -> bool {
+        owner == x11rb::NONE && self.pending_timestamps.contains(&selection_timestamp)
+    }
+
+    fn consume_clear_echo(&mut self, owner: Window, selection_timestamp: u32) -> bool {
+        if owner != x11rb::NONE {
+            return false;
+        }
+        let Some(idx) = self
+            .pending_timestamps
+            .iter()
+            .position(|&ts| ts == selection_timestamp)
+        else {
+            return false;
+        };
+        self.pending_timestamps.drain(..=idx);
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SelectionIdentity {
     owner: Window,
@@ -537,7 +579,7 @@ fn run_x11_loop(
         })
     };
     let mut last_poll_at = Instant::now();
-    let mut pending_own_clear = false;
+    let mut clear_echo_tracker = X11ClearEchoTracker::default();
     let x11_fd = conn.stream().as_raw_fd();
     let max_direct_bytes = conn
         .maximum_request_bytes()
@@ -545,7 +587,27 @@ fn run_x11_loop(
         .clamp(64 * 1024, OUTGOING_INCR_CHUNK_BYTES * 4);
 
     'outer: loop {
-        // 1. Drain commands.
+        // 1. Drain already-buffered/deferred X11 events first so older external selection changes
+        //    are reflected in `meta` before processing local commands (especially ClearSelection).
+        if !drain_x11_events(
+            &conn,
+            owner_window,
+            &atoms,
+            &meta,
+            &subscribers,
+            &active_app_resolver,
+            &mut owned_by_atom,
+            &mut owned_order,
+            ownership_timestamp,
+            &mut outgoing_incrs,
+            max_direct_bytes,
+            &mut clear_echo_tracker,
+            &mut deferred_events,
+        ) {
+            break 'outer;
+        }
+
+        // 2. Drain commands.
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 Command::WriteSelection {
@@ -553,7 +615,6 @@ fn run_x11_loop(
                     local_only,
                     reply,
                 } => {
-                    pending_own_clear = false;
                     let result = handle_write_selection(
                         &conn,
                         owner_window,
@@ -578,6 +639,26 @@ fn run_x11_loop(
                     expected_change_count,
                     reply,
                 } => {
+                    // Drain any events deferred by an earlier command in the same batch before
+                    // checking `expected_change_count` and clearing the selection.
+                    if !drain_x11_events(
+                        &conn,
+                        owner_window,
+                        &atoms,
+                        &meta,
+                        &subscribers,
+                        &active_app_resolver,
+                        &mut owned_by_atom,
+                        &mut owned_order,
+                        ownership_timestamp,
+                        &mut outgoing_incrs,
+                        max_direct_bytes,
+                        &mut clear_echo_tracker,
+                        &mut deferred_events,
+                    ) {
+                        let _ = reply.send(ClearClipboardOutcome::TemporaryFailure);
+                        break 'outer;
+                    }
                     let result = handle_clear_selection(
                         &conn,
                         owner_window,
@@ -590,10 +671,10 @@ fn run_x11_loop(
                         expected_change_count,
                         &mut owned_by_atom,
                         &mut owned_order,
+                        &mut clear_echo_tracker,
                         &mut deferred_events,
                     );
                     if matches!(result, ClearClipboardOutcome::Cleared(_)) {
-                        pending_own_clear = xfixes_active;
                         if let Some(polled) = last_polled_identity.as_mut() {
                             polled.owner = x11rb::NONE;
                             polled.timestamp = None;
@@ -621,52 +702,26 @@ fn run_x11_loop(
             }
         }
 
-        // 2. Expire stale outgoing INCR sessions (> 30s without progress).
+        // 3. Expire stale outgoing INCR sessions (> 30s without progress) and drain any events
+        //    queued during command round trips.
         outgoing_incrs.retain(|_, state| state.started_at.elapsed() < Duration::from_secs(30));
 
-        // 3. Drain deferred and already-buffered X11 events.
-        while let Some(event) = deferred_events.pop_front() {
-            handle_x11_event(
-                &conn,
-                owner_window,
-                &atoms,
-                &meta,
-                &subscribers,
-                &active_app_resolver,
-                &mut owned_by_atom,
-                &mut owned_order,
-                ownership_timestamp,
-                &mut outgoing_incrs,
-                max_direct_bytes,
-                &mut pending_own_clear,
-                event,
-            );
-        }
-        loop {
-            match conn.poll_for_event() {
-                Ok(Some(event)) => {
-                    handle_x11_event(
-                        &conn,
-                        owner_window,
-                        &atoms,
-                        &meta,
-                        &subscribers,
-                        &active_app_resolver,
-                        &mut owned_by_atom,
-                        &mut owned_order,
-                        ownership_timestamp,
-                        &mut outgoing_incrs,
-                        max_direct_bytes,
-                        &mut pending_own_clear,
-                        event,
-                    );
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    warn!("X11 clipboard connection error: {e}");
-                    break 'outer;
-                }
-            }
+        if !drain_x11_events(
+            &conn,
+            owner_window,
+            &atoms,
+            &meta,
+            &subscribers,
+            &active_app_resolver,
+            &mut owned_by_atom,
+            &mut owned_order,
+            ownership_timestamp,
+            &mut outgoing_incrs,
+            max_direct_bytes,
+            &mut clear_echo_tracker,
+            &mut deferred_events,
+        ) {
+            break 'outer;
         }
 
         // 3b. When XFixes is unavailable, poll CLIPBOARD owner + TIMESTAMP periodically.
@@ -756,7 +811,7 @@ fn run_x11_loop(
                         ownership_timestamp,
                         &mut outgoing_incrs,
                         max_direct_bytes,
-                        &mut pending_own_clear,
+                        &mut clear_echo_tracker,
                         event,
                     );
                 }
@@ -770,6 +825,67 @@ fn run_x11_loop(
 
     let _ = conn.destroy_window(owner_window);
     let _ = conn.flush();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_x11_events(
+    conn: &RustConnection,
+    owner_window: Window,
+    atoms: &X11Atoms,
+    meta: &Arc<Mutex<X11SnapshotMeta>>,
+    subscribers: &Arc<SubscriberRegistry>,
+    active_app_resolver: &Arc<ActiveAppResolver>,
+    owned_by_atom: &mut HashMap<Atom, Arc<Vec<u8>>>,
+    owned_order: &mut Vec<(String, Atom, Arc<Vec<u8>>)>,
+    ownership_timestamp: u32,
+    outgoing_incrs: &mut HashMap<(Window, Atom), OutgoingIncr>,
+    max_direct_bytes: usize,
+    clear_echo_tracker: &mut X11ClearEchoTracker,
+    deferred_events: &mut VecDeque<Event>,
+) -> bool {
+    while let Some(event) = deferred_events.pop_front() {
+        handle_x11_event(
+            conn,
+            owner_window,
+            atoms,
+            meta,
+            subscribers,
+            active_app_resolver,
+            owned_by_atom,
+            owned_order,
+            ownership_timestamp,
+            outgoing_incrs,
+            max_direct_bytes,
+            clear_echo_tracker,
+            event,
+        );
+    }
+    loop {
+        match conn.poll_for_event() {
+            Ok(Some(event)) => {
+                handle_x11_event(
+                    conn,
+                    owner_window,
+                    atoms,
+                    meta,
+                    subscribers,
+                    active_app_resolver,
+                    owned_by_atom,
+                    owned_order,
+                    ownership_timestamp,
+                    outgoing_incrs,
+                    max_direct_bytes,
+                    clear_echo_tracker,
+                    event,
+                );
+            }
+            Ok(None) => return true,
+            Err(e) => {
+                warn!("X11 clipboard connection error: {e}");
+                return false;
+            }
+        }
+    }
 }
 
 /// Obtains a valid X server timestamp via a zero-length `ChangeProperty` + `PropertyNotify`
@@ -1020,6 +1136,7 @@ fn handle_clear_selection(
     expected_change_count: i64,
     owned_by_atom: &mut HashMap<Atom, Arc<Vec<u8>>>,
     owned_order: &mut Vec<(String, Atom, Arc<Vec<u8>>)>,
+    clear_echo_tracker: &mut X11ClearEchoTracker,
     deferred_events: &mut VecDeque<Event>,
 ) -> ClearClipboardOutcome {
     if meta.lock().unwrap_or_else(|e| e.into_inner()).change_count != expected_change_count {
@@ -1050,7 +1167,9 @@ fn handle_clear_selection(
             matches!(
                 ev,
                 Event::XfixesSelectionNotify(n)
-                    if n.selection == atoms.clipboard && n.owner != owner_window
+                    if n.selection == atoms.clipboard
+                        && n.owner != owner_window
+                        && !clear_echo_tracker.is_pending_own_clear(n.owner, n.selection_timestamp)
             ) || matches!(ev, Event::SelectionClear(c) if c.selection == atoms.clipboard)
         });
         if saw_external_change {
@@ -1125,6 +1244,9 @@ fn handle_clear_selection(
 
     owned_by_atom.clear();
     owned_order.clear();
+    if xfixes_active {
+        clear_echo_tracker.record_own_clear(ts);
+    }
 
     let mut guard = meta.lock().unwrap_or_else(|e| e.into_inner());
     if guard.change_count != expected_change_count {
@@ -1150,7 +1272,7 @@ fn handle_x11_event(
     ownership_timestamp: u32,
     outgoing_incrs: &mut HashMap<(Window, Atom), OutgoingIncr>,
     max_direct_bytes: usize,
-    pending_own_clear: &mut bool,
+    clear_echo_tracker: &mut X11ClearEchoTracker,
     event: Event,
 ) {
     match event {
@@ -1159,12 +1281,13 @@ fn handle_x11_event(
                 debug!("XFixesSelectionNotify echoed our own CLIPBOARD ownership");
                 return;
             }
-            if ev.owner == x11rb::NONE && *pending_own_clear {
-                *pending_own_clear = false;
-                debug!("XFixesSelectionNotify echoed our own CLIPBOARD clear");
+            if clear_echo_tracker.consume_clear_echo(ev.owner, ev.selection_timestamp) {
+                debug!(
+                    selection_timestamp = ev.selection_timestamp,
+                    "XFixesSelectionNotify echoed our own CLIPBOARD clear"
+                );
                 return;
             }
-            *pending_own_clear = false;
             record_external_clipboard_change(ev.owner, meta, subscribers, active_app_resolver);
         }
         Event::SelectionClear(ev) if ev.selection == atoms.clipboard => {
@@ -2396,5 +2519,28 @@ mod tests {
                 record_external_owner: Some(x11rb::NONE),
             }
         );
+    }
+
+    #[test]
+    fn x11_clear_echo_tracker_suppresses_matching_clear_even_across_subsequent_writes() {
+        let mut tracker = X11ClearEchoTracker::default();
+        tracker.record_own_clear(1000);
+        tracker.record_own_clear(2000);
+
+        // Non-NONE owner or mismatched timestamp is never suppressed.
+        assert!(!tracker.is_pending_own_clear(42, 1000));
+        assert!(!tracker.consume_clear_echo(42, 1000));
+        assert!(!tracker.is_pending_own_clear(x11rb::NONE, 1500));
+        assert!(!tracker.consume_clear_echo(x11rb::NONE, 1500));
+
+        // Exact matching clear timestamp is recognized and consumed (along with older coalesced ones).
+        assert!(tracker.is_pending_own_clear(x11rb::NONE, 2000));
+        assert!(tracker.consume_clear_echo(x11rb::NONE, 2000));
+        assert!(!tracker.consume_clear_echo(x11rb::NONE, 1000));
+        assert!(!tracker.consume_clear_echo(x11rb::NONE, 2000));
+
+        // CURRENT_TIME (0) is never recorded as a matchable timestamp.
+        tracker.record_own_clear(x11rb::CURRENT_TIME);
+        assert!(!tracker.consume_clear_echo(x11rb::NONE, x11rb::CURRENT_TIME));
     }
 }
