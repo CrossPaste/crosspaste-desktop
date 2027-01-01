@@ -36,10 +36,12 @@ import {
 } from "./rules";
 import {
   ChromeStorageCloudSessionStore,
+  createInitialSessionState,
   toSessionSnapshot,
   type CloudSessionStore,
   type PersistedAccessTokenRecord,
   type PersistedCloudSessionState,
+  type PersistedSignInRollbackRecord,
 } from "./session-store";
 import {
   CloudFailureCode,
@@ -87,12 +89,6 @@ interface InFlightContentKeyFetch {
   readonly promise: Promise<CloudResult<CloudContentKey>>;
 }
 
-interface PendingSignInRollback {
-  readonly expectedEpoch: number;
-  readonly prevState: PersistedCloudSessionState;
-  readonly prevToken: PersistedAccessTokenRecord | null;
-}
-
 export interface CloudSessionOptions {
   readonly client?: CloudAuthClient;
   readonly identityProvider?: CloudDeviceIdentityProvider;
@@ -130,6 +126,7 @@ function matchesPinned(
   pinned: PinnedSession,
 ): boolean {
   return (
+    !state.unconfirmedCommit &&
     isActiveStatus(state.status) &&
     state.sessionEpoch === pinned.epoch &&
     state.accountId === pinned.accountId &&
@@ -172,7 +169,6 @@ export class CloudSession {
   private inFlightRefresh: InFlightTokenRefresh | null = null;
   private inFlightContentKey: InFlightContentKeyFetch | null = null;
   private pendingSignOutRevoke: Promise<void> | null = null;
-  private pendingRollback: PendingSignInRollback | null = null;
   private signInGeneration = 0;
 
   constructor(options: CloudSessionOptions = {}) {
@@ -249,29 +245,46 @@ export class CloudSession {
     return matchesPinned(latest, pinned);
   }
 
-  private async flushPendingRollbackIfNeeded(): Promise<void> {
-    if (!this.pendingRollback) return;
+  /**
+   * Recovers any unconfirmed 2-phase sign-in commit persisted in storage BEFORE
+   * running any `pendingContentKeyDeletes` or serving any session state — works
+   * across full MV3 Service Worker restarts.
+   */
+  private async recoverUnconfirmedCommitIfNeeded(): Promise<void> {
+    const state = await this.sessionStore.loadState();
+    if (!state.unconfirmedCommit) {
+      return;
+    }
     await this.runSerialized(async () => {
-      const rb = this.pendingRollback;
-      if (!rb) return;
       const latest = await this.sessionStore.loadState();
-      if (latest.sessionEpoch !== rb.expectedEpoch) {
-        this.pendingRollback = null;
+      if (!latest.unconfirmedCommit) {
         return;
       }
-      await this.sessionStore.saveStateAndToken(rb.prevState, rb.prevToken);
-      this.pendingRollback = null;
-      this.emitSnapshot(rb.prevState);
+      const rb = await this.sessionStore.loadRollback();
+      if (rb && rb.expectedEpoch === latest.sessionEpoch) {
+        const restoredState: PersistedCloudSessionState = {
+          ...rb.prevState,
+          unconfirmedCommit: false,
+        };
+        await this.sessionStore.restoreFromRollback(restoredState, rb.prevToken);
+        this.emitSnapshot(restoredState);
+        return;
+      }
+      // Unconfirmed state without matching rollback record: never activate it and
+      // never run its pendingContentKeyDeletes; reset safely to LoggedOut.
+      const fallback = createInitialSessionState(latest.sessionEpoch + 1);
+      await this.sessionStore.restoreFromRollback(fallback, null);
+      this.emitSnapshot(fallback);
     });
   }
 
   /**
-   * Loads persisted state, completes any deferred sign-in rollback, flushes any
-   * pending content-key deletions from earlier storage failures, and clears active
-   * sessions cleanly to `LoggedOut` if the local ECDSA signing key was rotated.
+   * Loads persisted state, recovers any unconfirmed 2-phase sign-in commit FIRST,
+   * flushes pending content-key deletions from earlier storage failures, and clears
+   * active sessions cleanly to `LoggedOut` if the local ECDSA signing key rotated.
    */
   private async loadCheckedState(): Promise<PersistedCloudSessionState> {
-    await this.flushPendingRollbackIfNeeded();
+    await this.recoverUnconfirmedCommitIfNeeded();
     let state = await this.sessionStore.loadState();
 
     if (state.pendingContentKeyDeletes.length > 0) {
@@ -347,6 +360,7 @@ export class CloudSession {
         resendCooldownEmail: latest.resendCooldownEmail,
         clockOffsetSeconds: latest.clockOffsetSeconds,
         pendingContentKeyDeletes: remainingDeletes,
+        unconfirmedCommit: false,
       };
       await this.sessionStore.saveStateAndToken(cleared, null);
       this.emitSnapshot(cleared);
@@ -397,6 +411,7 @@ export class CloudSession {
     }
 
     const nowMs = this.clockMs();
+    await this.recoverUnconfirmedCommitIfNeeded();
     const state = await this.sessionStore.loadState();
     if (
       state.resendCooldownEmail === normalized &&
@@ -533,36 +548,40 @@ export class CloudSession {
         if (this.signInGeneration !== attempt) {
           return { outcome: "stale" };
         }
-        const prev = await this.sessionStore.loadState();
-        const prevToken = await this.sessionStore.loadToken();
-        // Re-check after async reads in case cancellation occurred while reading storage.
+        const rawPrev = await this.sessionStore.loadState();
+        const rawPrevToken = await this.sessionStore.loadToken();
+        const existingRb = rawPrev.unconfirmedCommit
+          ? await this.sessionStore.loadRollback()
+          : null;
+        // Re-check after all async reads in case cancellation occurred while reading storage.
         if (this.signInGeneration !== attempt) {
           return { outcome: "stale" };
         }
 
-        const pendingRb =
-          this.pendingRollback &&
-          this.pendingRollback.expectedEpoch === prev.sessionEpoch
-            ? this.pendingRollback
-            : null;
-        const rollbackState = pendingRb ? pendingRb.prevState : prev;
-        const rollbackToken = pendingRb
-          ? pendingRb.prevToken
-          : prevToken && tokenMatchesState(prevToken, prev)
-            ? prevToken
+        const hasMatchingRb =
+          existingRb !== null &&
+          existingRb.expectedEpoch === rawPrev.sessionEpoch;
+        const rollbackState: PersistedCloudSessionState = hasMatchingRb
+          ? { ...existingRb.prevState, unconfirmedCommit: false }
+          : { ...rawPrev, unconfirmedCommit: false };
+        const rollbackToken: PersistedAccessTokenRecord | null = hasMatchingRb
+          ? existingRb.prevToken
+          : rawPrevToken && tokenMatchesState(rawPrevToken, rawPrev)
+            ? rawPrevToken
             : null;
 
-        const nextEpoch = prev.sessionEpoch + 1;
+        const nextEpoch = rawPrev.sessionEpoch + 1;
 
-        // WAL durability: record replaced account(s) in pendingContentKeyDeletes BEFORE
-        // the first write so an abrupt SW termination or double failure can never
-        // lose track of an old account's content key.
+        // WAL durability: record replaced account(s) in pendingContentKeyDeletes
+        // before confirmation so an abrupt SW termination after confirmation can
+        // never lose track of an old account's content key. While unconfirmedCommit
+        // is true, recovery rolls back to rollbackState BEFORE processing deletes.
         const pendingDeletes = new Set([
-          ...prev.pendingContentKeyDeletes,
-          ...(rollbackState.pendingContentKeyDeletes ?? []),
+          ...rawPrev.pendingContentKeyDeletes,
+          ...rollbackState.pendingContentKeyDeletes,
         ]);
         pendingDeletes.delete(auth.accountId.trim());
-        for (const oldId of [prev.accountId, rollbackState.accountId]) {
+        for (const oldId of [rawPrev.accountId, rollbackState.accountId]) {
           if (oldId && oldId !== auth.accountId) {
             pendingDeletes.add(oldId.trim());
           }
@@ -575,7 +594,7 @@ export class CloudSession {
           quota: auth.token.quota,
           usedBytes: 0,
         };
-        const nextState: PersistedCloudSessionState = {
+        const stagedState: PersistedCloudSessionState = {
           schemaVersion: 1,
           status: deriveSignedInStatus(auth.token.plan),
           sessionEpoch: nextEpoch,
@@ -590,8 +609,9 @@ export class CloudSession {
           revokedAt: null,
           resendCooldownUntil: null,
           resendCooldownEmail: null,
-          clockOffsetSeconds: prev.clockOffsetSeconds,
+          clockOffsetSeconds: rollbackState.clockOffsetSeconds,
           pendingContentKeyDeletes: [...pendingDeletes],
+          unconfirmedCommit: true,
         };
         const tokenRecord: PersistedAccessTokenRecord = {
           schemaVersion: 1,
@@ -602,37 +622,44 @@ export class CloudSession {
           issuedAtSecs: nowSecs,
           expiresAtSecs: nowSecs + Math.max(0, auth.token.expiresIn),
         };
+        const rollbackRecord: PersistedSignInRollbackRecord = {
+          schemaVersion: 1,
+          expectedEpoch: nextEpoch,
+          prevState: rollbackState,
+          prevToken: rollbackToken,
+        };
 
+        // Phase 1 (Stage): atomically persist unconfirmed state + candidate token +
+        // rollback record. If cancelled or crashed before Phase 2 confirms, any new
+        // Service Worker will restore rollbackState + rollbackToken untouched.
         try {
-          await this.sessionStore.saveStateAndToken(nextState, tokenRecord);
+          await this.sessionStore.stageSignInCommit(
+            stagedState,
+            tokenRecord,
+            rollbackRecord,
+          );
         } catch (err) {
           return {
             outcome: "persist_failed",
             message:
               err instanceof Error
                 ? err.message
-                : "failed to persist cloud session",
+                : "failed to stage cloud session",
           };
         }
 
         if (this.signInGeneration !== attempt) {
-          // Cancelled while the atomic write was in flight: restore BOTH the
-          // previous state AND its valid token so account switches remain intact.
           try {
-            await this.sessionStore.saveStateAndToken(
+            await this.sessionStore.restoreFromRollback(
               rollbackState,
               rollbackToken,
             );
-            this.pendingRollback = null;
             return { outcome: "stale" };
           } catch (err) {
-            this.pendingRollback = {
-              expectedEpoch: nextEpoch,
-              prevState: rollbackState,
-              prevToken: rollbackToken,
-            };
+            // Persisted unconfirmedCommit + cloud_session_rollback ensures even a
+            // brand-new Service Worker after crash/restart recovers rollbackState!
             console.error(
-              "[CloudSession] Failed to roll back cancelled sign-in commit",
+              "[CloudSession] Failed to roll back cancelled staged sign-in",
             );
             return {
               outcome: "persist_failed",
@@ -644,27 +671,52 @@ export class CloudSession {
           }
         }
 
-        // Now committed: delete previous account's content key (and any prior
-        // pending deletes) and prune succeeded entries from pendingContentKeyDeletes.
+        // Phase 2 (Confirm): single atomic commit point clearing unconfirmedCommit
+        // and removing cloud_session_rollback.
+        const confirmedState: PersistedCloudSessionState = {
+          ...stagedState,
+          unconfirmedCommit: false,
+        };
+        try {
+          await this.sessionStore.confirmSignInCommit(confirmedState);
+        } catch (err) {
+          // Confirm failed while unconfirmedCommit + rollbackRecord remain durable on
+          // disk; attempt immediate rollback (next SW wakeup also recovers safely).
+          await this.sessionStore
+            .restoreFromRollback(rollbackState, rollbackToken)
+            .catch(() => {});
+          return {
+            outcome: "persist_failed",
+            message:
+              err instanceof Error
+                ? err.message
+                : "failed to confirm cloud session commit",
+          };
+        }
+
+        // Confirmed on disk with prevAccountId already in pendingContentKeyDeletes:
+        // delete previous account's content key and best-effort prune succeeded entries.
         const remainingDeletes = await this.flushPendingKeyDeletes(
           pendingDeletes,
           auth.accountId,
         );
-        let finalState = nextState;
+        let finalState = confirmedState;
         if (
-          !stringArraysEqual(remainingDeletes, nextState.pendingContentKeyDeletes)
+          !stringArraysEqual(
+            remainingDeletes,
+            confirmedState.pendingContentKeyDeletes,
+          )
         ) {
           finalState = {
-            ...nextState,
+            ...confirmedState,
             pendingContentKeyDeletes: remainingDeletes,
           };
           await this.sessionStore.saveState(finalState).catch(() => {
             // Non-fatal: the already-deleted keys remain idempotent on future wakeup.
-            finalState = nextState;
+            finalState = confirmedState;
           });
         }
 
-        this.pendingRollback = null;
         this.inFlightRefresh = null;
         this.inFlightContentKey = null;
         this.emitSnapshot(finalState);
@@ -1250,28 +1302,45 @@ export class CloudSession {
       const cleanup = await this.runSerialized(async () => {
         const latest = await this.sessionStore.loadState();
         const prevToken = await this.sessionStore.loadToken();
+        const unconfirmedRb = latest.unconfirmedCommit
+          ? await this.sessionStore.loadRollback()
+          : null;
+        const effectiveState =
+          unconfirmedRb && unconfirmedRb.expectedEpoch === latest.sessionEpoch
+            ? unconfirmedRb.prevState
+            : latest;
+        const effectiveToken =
+          unconfirmedRb && unconfirmedRb.expectedEpoch === latest.sessionEpoch
+            ? unconfirmedRb.prevToken
+            : prevToken;
+
         const nowSecs = Math.floor(this.clockMs() / 1000);
         const reusableJwt =
-          prevToken &&
-          tokenMatchesState(prevToken, latest) &&
-          isTokenUnexpiredAt(prevToken, nowSecs)
-            ? prevToken.accessToken
+          effectiveToken &&
+          tokenMatchesState(effectiveToken, effectiveState) &&
+          isTokenUnexpiredAt(effectiveToken, nowSecs)
+            ? effectiveToken.accessToken
             : null;
         const revokeTarget =
-          isActiveStatus(latest.status) && latest.deviceId
+          !effectiveState.unconfirmedCommit &&
+          isActiveStatus(effectiveState.status) &&
+          effectiveState.deviceId
             ? {
-                deviceId: latest.deviceId,
-                clockOffsetSeconds: latest.clockOffsetSeconds,
+                deviceId: effectiveState.deviceId,
+                clockOffsetSeconds: effectiveState.clockOffsetSeconds,
                 reusableJwt,
               }
             : null;
 
-        const pendingDeletes = new Set(latest.pendingContentKeyDeletes);
+        const pendingDeletes = new Set([
+          ...latest.pendingContentKeyDeletes,
+          ...effectiveState.pendingContentKeyDeletes,
+        ]);
         if (latest.accountId) {
           pendingDeletes.add(latest.accountId.trim());
         }
-        if (this.pendingRollback?.prevState.accountId) {
-          pendingDeletes.add(this.pendingRollback.prevState.accountId.trim());
+        if (effectiveState.accountId) {
+          pendingDeletes.add(effectiveState.accountId.trim());
         }
 
         const remainingDeletes = await this.flushPendingKeyDeletes(
@@ -1297,11 +1366,11 @@ export class CloudSession {
           revokedAt: null,
           resendCooldownUntil: null,
           resendCooldownEmail: null,
-          clockOffsetSeconds: latest.clockOffsetSeconds,
+          clockOffsetSeconds: effectiveState.clockOffsetSeconds,
           pendingContentKeyDeletes: remainingDeletes,
+          unconfirmedCommit: false,
         };
-        await this.sessionStore.saveStateAndToken(loggedOut, null);
-        this.pendingRollback = null;
+        await this.sessionStore.restoreFromRollback(loggedOut, null);
         this.inFlightRefresh = null;
         this.inFlightContentKey = null;
         const snapshot = this.emitSnapshot(loggedOut);
@@ -1330,6 +1399,7 @@ export class CloudSession {
 
   /** Transitions `Revoked` -> `LoggedOut` after the user acknowledges the revocation notice. */
   async dismissRevoked(): Promise<CloudSessionSnapshot> {
+    await this.recoverUnconfirmedCommitIfNeeded();
     return this.runSerialized(async () => {
       const latest = await this.sessionStore.loadState();
       if (latest.status !== "Revoked") {
@@ -1366,9 +1436,10 @@ export class CloudSession {
    * `Ready` -> `SignedInNoPlan` and invalidating cached JWT claims.
    */
   async markSubscriptionRequired(): Promise<CloudSessionSnapshot> {
+    await this.recoverUnconfirmedCommitIfNeeded();
     return this.runSerialized(async () => {
       const latest = await this.sessionStore.loadState();
-      if (!isActiveStatus(latest.status)) {
+      if (latest.unconfirmedCommit || !isActiveStatus(latest.status)) {
         return toSessionSnapshot(latest);
       }
       const nextState: PersistedCloudSessionState = {
@@ -1395,9 +1466,10 @@ export class CloudSession {
     rawPlan: string | CloudPlan,
   ): Promise<CloudResult<AccessToken>> {
     const plan = normalizeCloudPlan(rawPlan);
+    await this.recoverUnconfirmedCommitIfNeeded();
     await this.runSerialized(async () => {
       const latest = await this.sessionStore.loadState();
-      if (!isActiveStatus(latest.status)) return;
+      if (latest.unconfirmedCommit || !isActiveStatus(latest.status)) return;
       const nextState: PersistedCloudSessionState = {
         ...latest,
         status: deriveSignedInStatus(plan),
@@ -1455,9 +1527,9 @@ export class CloudSession {
         resendCooldownEmail: null,
         clockOffsetSeconds: latest.clockOffsetSeconds,
         pendingContentKeyDeletes: remainingDeletes,
+        unconfirmedCommit: false,
       };
       await this.sessionStore.saveStateAndToken(revokedState, null);
-      this.pendingRollback = null;
       this.inFlightRefresh = null;
       this.inFlightContentKey = null;
       return { transitioned: true, snapshot: this.emitSnapshot(revokedState) };
@@ -1500,9 +1572,9 @@ export class CloudSession {
         resendCooldownEmail: null,
         clockOffsetSeconds: latest.clockOffsetSeconds,
         pendingContentKeyDeletes: remainingDeletes,
+        unconfirmedCommit: false,
       };
       await this.sessionStore.saveStateAndToken(loggedOut, null);
-      this.pendingRollback = null;
       this.inFlightRefresh = null;
       this.inFlightContentKey = null;
       return this.emitSnapshot(loggedOut);

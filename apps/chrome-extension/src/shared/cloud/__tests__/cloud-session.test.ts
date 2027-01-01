@@ -11,6 +11,7 @@ import {
   EXTENSION_CLOUD_PLATFORM,
   HttpCloudAuthClient,
   InMemoryDeviceKeyStore,
+  STORAGE_KEY_CLOUD_SESSION_ROLLBACK,
   STORAGE_KEY_CLOUD_SESSION_STATE,
   STORAGE_KEY_CLOUD_SESSION_TOKEN,
   base64Decode,
@@ -1022,6 +1023,7 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
       resendCooldownEmail: null,
       clockOffsetSeconds: 0,
       pendingContentKeyDeletes: [],
+      unconfirmedCommit: false,
     });
 
     const staleRemovePromise = session.removeDevice("remote-dev-A");
@@ -1108,6 +1110,17 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
           await clearRelease;
         }
         return baseStore.saveStateAndToken(s, t);
+      },
+      loadRollback: () => baseStore.loadRollback(),
+      stageSignInCommit: (s, t, rb) => baseStore.stageSignInCommit(s, t, rb),
+      confirmSignInCommit: (s) => baseStore.confirmSignInCommit(s),
+      restoreFromRollback: async (s, t) => {
+        if (pauseNextClearToken && t === null) {
+          pauseNextClearToken = false;
+          signalClearPaused();
+          await clearRelease;
+        }
+        return baseStore.restoreFromRollback(s, t);
       },
     };
 
@@ -1330,6 +1343,7 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
       resendCooldownEmail: null,
       clockOffsetSeconds: 0,
       pendingContentKeyDeletes: [],
+      unconfirmedCommit: false,
     });
 
     const oldRefreshPromise = session.getValidAccessToken(true);
@@ -1508,31 +1522,33 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
     expect(elapsed).toBeLessThan(100);
   });
 
-  it("preserves previous account token on cancelled switch and surfaces rollback failure cleanly", async () => {
-    installChromeStorageMock({ local_app_instance_id: "ext-inst-rb" });
+  it("preserves previous account token on cancelled switch and recovers Account A across full SW restart if rollback fails", async () => {
+    const { backing } = installChromeStorageMock({
+      local_app_instance_id: "ext-inst-rb",
+    });
     const nowMs = 1_766_716_800_000;
     const deviceKey = await CloudDeviceKey.generate(false);
     const keyStore = new InMemoryDeviceKeyStore(deviceKey);
     const baseStore = new ChromeStorageCloudSessionStore();
     const contentKeyStore = new ChromeStorageCloudContentKeyStore();
 
-    let pauseCommitWrite = false;
+    let pauseStageWrite = false;
     let failRollbackWrite = false;
-    let signalCommitPaused!: () => void;
-    let commitPaused = new Promise<void>((resolve) => {
-      signalCommitPaused = resolve;
+    let signalStagePaused!: () => void;
+    let stagePaused = new Promise<void>((resolve) => {
+      signalStagePaused = resolve;
     });
-    let releaseCommit!: () => void;
-    let commitRelease = new Promise<void>((resolve) => {
-      releaseCommit = resolve;
+    let releaseStage!: () => void;
+    let stageRelease = new Promise<void>((resolve) => {
+      releaseStage = resolve;
     });
 
-    const resetCommitPause = () => {
-      commitPaused = new Promise<void>((resolve) => {
-        signalCommitPaused = resolve;
+    const resetStagePause = () => {
+      stagePaused = new Promise<void>((resolve) => {
+        signalStagePaused = resolve;
       });
-      commitRelease = new Promise<void>((resolve) => {
-        releaseCommit = resolve;
+      stageRelease = new Promise<void>((resolve) => {
+        releaseStage = resolve;
       });
     };
 
@@ -1542,19 +1558,25 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
       loadToken: () => baseStore.loadToken(),
       saveToken: (t) => baseStore.saveToken(t),
       clearToken: () => baseStore.clearToken(),
-      saveStateAndToken: async (s, t) => {
-        if (pauseCommitWrite && s.accountId === "acc-B") {
-          pauseCommitWrite = false;
-          await baseStore.saveStateAndToken(s, t);
-          signalCommitPaused();
-          await commitRelease;
+      saveStateAndToken: (s, t) => baseStore.saveStateAndToken(s, t),
+      loadRollback: () => baseStore.loadRollback(),
+      stageSignInCommit: async (s, t, rb) => {
+        if (pauseStageWrite && s.accountId === "acc-B") {
+          pauseStageWrite = false;
+          await baseStore.stageSignInCommit(s, t, rb);
+          signalStagePaused();
+          await stageRelease;
           return;
         }
+        return baseStore.stageSignInCommit(s, t, rb);
+      },
+      confirmSignInCommit: (s) => baseStore.confirmSignInCommit(s),
+      restoreFromRollback: async (s, t) => {
         if (failRollbackWrite && s.accountId === "acc-A") {
           failRollbackWrite = false;
           throw new Error("simulated rollback write failure");
         }
-        return baseStore.saveStateAndToken(s, t);
+        return baseStore.restoreFromRollback(s, t);
       },
     };
 
@@ -1614,28 +1636,31 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
       return jsonResponse(404, { error: { code: "not_found", message: "404" } });
     });
 
+    const client = new HttpCloudAuthClient({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      nowMs: () => nowMs,
+    });
     const session = new CloudSession({
-      client: new HttpCloudAuthClient({
-        fetchImpl: fetchMock as unknown as typeof fetch,
-        nowMs: () => nowMs,
-      }),
+      client,
       identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
       sessionStore: wrappedStore,
       contentKeyStore,
       clockMs: () => nowMs,
     });
 
-    // Sign in as Account A.
+    // Sign in as Account A (persists Account A's session, JWT, and content key).
     expect((await session.verifyEmailCode("a@example.com", "chg-a", "111111")).ok).toBe(true);
+    const keyAStorageKey = contentKeyStorageKey("acc-A");
+    expect(backing[keyAStorageKey]).toBeDefined();
 
-    // 1. Cancel switch to Account B while commit write is in flight (rollback succeeds) ->
-    //    Account A's state AND valid JWT are preserved even while device-token is down!
+    // 1. Cancel switch to Account B while staging write is in flight (rollback succeeds) ->
+    //    Account A's state, valid JWT, AND content key are preserved even while device-token is down!
     verifyTarget = "acc-B";
-    pauseCommitWrite = true;
+    pauseStageWrite = true;
     const switch1 = session.verifyEmailCode("b@example.com", "chg-b1", "222222");
-    await commitPaused;
+    await stagePaused;
     session.cancelPendingSignIn();
-    releaseCommit();
+    releaseStage();
     const res1 = await switch1;
     expect(res1.ok).toBe(false);
     if (!res1.ok && res1.kind === "failed") {
@@ -1643,26 +1668,48 @@ describe("CloudSession MV3 email login, token renewal, clock skew, and revocatio
     }
     expect((await session.getSnapshot()).accountId).toBe("acc-A");
     expect((await session.refreshDevices()).ok).toBe(true);
+    expect(backing[keyAStorageKey]).toBeDefined();
+    expect(backing[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]).toBeUndefined();
 
     // 2. Cancel switch to Account B when rollback write fails -> returns SESSION_PERSIST_FAILED
-    //    (NOT stale_sign_in!) and deferred rollback restores Account A on next wakeup!
-    resetCommitPause();
-    pauseCommitWrite = true;
+    //    and leaves persisted unconfirmedCommit + cloud_session_rollback on disk.
+    resetStagePause();
+    pauseStageWrite = true;
     failRollbackWrite = true;
     const switch2 = session.verifyEmailCode("b@example.com", "chg-b2", "333333");
-    await commitPaused;
+    await stagePaused;
     session.cancelPendingSignIn();
-    releaseCommit();
+    releaseStage();
     const res2 = await switch2;
     expect(res2.ok).toBe(false);
     if (!res2.ok && res2.kind === "failed") {
       expect(res2.failure.code).toBe(CloudFailureCode.SESSION_PERSIST_FAILED);
     }
+    expect(backing[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]).toBeDefined();
+    expect(backing[keyAStorageKey]).toBeDefined();
 
-    // Storage recovered -> restoreOnWakeup completes deferred rollback to Account A.
-    const recovered = await session.restoreOnWakeup();
+    // 3. Simulate FULL MV3 Service Worker termination and restart with brand-new
+    //    CloudSession + fresh ChromeStorageCloudSessionStore + fresh ContentKeyStore!
+    //    Must restore Account A (NOT cancelled Account B), keep Account A's JWT usable,
+    //    and NEVER delete Account A's local content key!
+    const restartedSession = new CloudSession({
+      client,
+      identityProvider: new CloudDeviceIdentityProvider({ keyStore }),
+      sessionStore: new ChromeStorageCloudSessionStore(),
+      contentKeyStore: new ChromeStorageCloudContentKeyStore(),
+      clockMs: () => nowMs,
+    });
+
+    const recovered = await restartedSession.restoreOnWakeup();
+    expect(recovered.status).toBe("Ready");
     expect(recovered.accountId).toBe("acc-A");
-    expect((await session.refreshDevices()).ok).toBe(true);
+    expect(recovered.deviceId).toBe("dev-acc-A");
+    expect(backing[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]).toBeUndefined();
+    expect(backing[keyAStorageKey]).toBeDefined();
+
+    const keyAfterRestart = await restartedSession.getContentKey("ck_rb");
+    expect(keyAfterRestart.ok).toBe(true);
+    expect((await restartedSession.refreshDevices()).ok).toBe(true);
   });
 
   it("persists previous account in pendingContentKeyDeletes before deleting during account switch (WAL)", async () => {

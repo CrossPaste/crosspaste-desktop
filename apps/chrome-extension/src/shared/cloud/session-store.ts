@@ -17,9 +17,11 @@ import {
 
 export const STORAGE_KEY_CLOUD_SESSION_STATE = "cloud_session_state";
 export const STORAGE_KEY_CLOUD_SESSION_TOKEN = "cloud_session_token";
+export const STORAGE_KEY_CLOUD_SESSION_ROLLBACK = "cloud_session_rollback";
 
 const SESSION_SCHEMA_VERSION = 1;
 const TOKEN_SCHEMA_VERSION = 1;
+const ROLLBACK_SCHEMA_VERSION = 1;
 
 const VALID_STATUSES = new Set<CloudSessionStatus>([
   "LoggedOut",
@@ -46,6 +48,12 @@ export interface PersistedCloudSessionState {
   readonly clockOffsetSeconds: number;
   /** Account IDs whose content-key deletion failed and must be retried on wakeup/transitions. */
   readonly pendingContentKeyDeletes: readonly string[];
+  /**
+   * True only during the brief staged phase of a 2-phase sign-in commit before
+   * confirmation. If a Service Worker restarts while `true`, recovery restores
+   * `cloud_session_rollback` before running any `pendingContentKeyDeletes`.
+   */
+  readonly unconfirmedCommit: boolean;
 }
 
 export interface PersistedAccessTokenRecord {
@@ -58,6 +66,13 @@ export interface PersistedAccessTokenRecord {
   readonly expiresAtSecs: number;
 }
 
+export interface PersistedSignInRollbackRecord {
+  readonly schemaVersion: 1;
+  readonly expectedEpoch: number;
+  readonly prevState: PersistedCloudSessionState;
+  readonly prevToken: PersistedAccessTokenRecord | null;
+}
+
 export interface CloudSessionStore {
   loadState(): Promise<PersistedCloudSessionState>;
   saveState(state: PersistedCloudSessionState): Promise<void>;
@@ -68,6 +83,20 @@ export interface CloudSessionStore {
   saveStateAndToken(
     state: PersistedCloudSessionState,
     token: PersistedAccessTokenRecord | null,
+  ): Promise<void>;
+  loadRollback(): Promise<PersistedSignInRollbackRecord | null>;
+  /** Phase 1: atomically writes staged unconfirmed state, candidate token, and rollback record. */
+  stageSignInCommit(
+    stagedState: PersistedCloudSessionState,
+    token: PersistedAccessTokenRecord,
+    rollback: PersistedSignInRollbackRecord,
+  ): Promise<void>;
+  /** Phase 2: atomically confirms the staged state (`unconfirmedCommit: false`) and clears rollback. */
+  confirmSignInCommit(confirmedState: PersistedCloudSessionState): Promise<void>;
+  /** Atomically restores `prevState` + `prevToken` (or clears token) and removes rollback record. */
+  restoreFromRollback(
+    prevState: PersistedCloudSessionState,
+    prevToken: PersistedAccessTokenRecord | null,
   ): Promise<void>;
 }
 
@@ -91,6 +120,7 @@ export function createInitialSessionState(
     resendCooldownEmail: null,
     clockOffsetSeconds: 0,
     pendingContentKeyDeletes: [],
+    unconfirmedCommit: false,
   };
 }
 
@@ -258,6 +288,7 @@ function parsePersistedState(raw: unknown): PersistedCloudSessionState {
     pendingContentKeyDeletes: parsePendingContentKeyDeletes(
       obj.pendingContentKeyDeletes,
     ),
+    unconfirmedCommit: Boolean(obj.unconfirmedCommit),
   };
 }
 
@@ -303,6 +334,35 @@ function parsePersistedToken(raw: unknown): PersistedAccessTokenRecord | null {
     accessToken: obj.accessToken,
     issuedAtSecs: obj.issuedAtSecs,
     expiresAtSecs: obj.expiresAtSecs,
+  };
+}
+
+function parsePersistedRollback(
+  raw: unknown,
+): PersistedSignInRollbackRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    obj.schemaVersion !== ROLLBACK_SCHEMA_VERSION ||
+    typeof obj.expectedEpoch !== "number" ||
+    !Number.isSafeInteger(obj.expectedEpoch) ||
+    obj.expectedEpoch < 0 ||
+    !obj.prevState ||
+    typeof obj.prevState !== "object" ||
+    Array.isArray(obj.prevState)
+  ) {
+    return null;
+  }
+  const prevState = parsePersistedState(obj.prevState);
+  const prevToken =
+    obj.prevToken === null || obj.prevToken === undefined
+      ? null
+      : parsePersistedToken(obj.prevToken);
+  return {
+    schemaVersion: ROLLBACK_SCHEMA_VERSION,
+    expectedEpoch: obj.expectedEpoch,
+    prevState: { ...prevState, unconfirmedCommit: false },
+    prevToken,
   };
 }
 
@@ -364,11 +424,75 @@ export class ChromeStorageCloudSessionStore implements CloudSessionStore {
       .remove(STORAGE_KEY_CLOUD_SESSION_TOKEN)
       .catch(() => {});
   }
+
+  async loadRollback(): Promise<PersistedSignInRollbackRecord | null> {
+    try {
+      const stored = await chrome.storage.local.get(
+        STORAGE_KEY_CLOUD_SESSION_ROLLBACK,
+      );
+      return parsePersistedRollback(stored[STORAGE_KEY_CLOUD_SESSION_ROLLBACK]);
+    } catch {
+      return null;
+    }
+  }
+
+  async stageSignInCommit(
+    stagedState: PersistedCloudSessionState,
+    token: PersistedAccessTokenRecord,
+    rollback: PersistedSignInRollbackRecord,
+  ): Promise<void> {
+    await chrome.storage.local.set({
+      [STORAGE_KEY_CLOUD_SESSION_STATE]: stagedState,
+      [STORAGE_KEY_CLOUD_SESSION_TOKEN]: token,
+      [STORAGE_KEY_CLOUD_SESSION_ROLLBACK]: rollback,
+    });
+  }
+
+  async confirmSignInCommit(
+    confirmedState: PersistedCloudSessionState,
+  ): Promise<void> {
+    await chrome.storage.local.set({
+      [STORAGE_KEY_CLOUD_SESSION_STATE]: confirmedState,
+      [STORAGE_KEY_CLOUD_SESSION_ROLLBACK]: null,
+    });
+    await chrome.storage.local
+      .remove(STORAGE_KEY_CLOUD_SESSION_ROLLBACK)
+      .catch(() => {});
+  }
+
+  async restoreFromRollback(
+    prevState: PersistedCloudSessionState,
+    prevToken: PersistedAccessTokenRecord | null,
+  ): Promise<void> {
+    if (prevToken !== null) {
+      await chrome.storage.local.set({
+        [STORAGE_KEY_CLOUD_SESSION_STATE]: prevState,
+        [STORAGE_KEY_CLOUD_SESSION_TOKEN]: prevToken,
+        [STORAGE_KEY_CLOUD_SESSION_ROLLBACK]: null,
+      });
+      await chrome.storage.local
+        .remove(STORAGE_KEY_CLOUD_SESSION_ROLLBACK)
+        .catch(() => {});
+      return;
+    }
+    await chrome.storage.local.set({
+      [STORAGE_KEY_CLOUD_SESSION_STATE]: prevState,
+      [STORAGE_KEY_CLOUD_SESSION_TOKEN]: null,
+      [STORAGE_KEY_CLOUD_SESSION_ROLLBACK]: null,
+    });
+    await chrome.storage.local
+      .remove([
+        STORAGE_KEY_CLOUD_SESSION_TOKEN,
+        STORAGE_KEY_CLOUD_SESSION_ROLLBACK,
+      ])
+      .catch(() => {});
+  }
 }
 
 export class InMemoryCloudSessionStore implements CloudSessionStore {
   private state: PersistedCloudSessionState;
   private token: PersistedAccessTokenRecord | null;
+  private rollback: PersistedSignInRollbackRecord | null = null;
 
   constructor(
     initialState?: PersistedCloudSessionState,
@@ -404,5 +528,35 @@ export class InMemoryCloudSessionStore implements CloudSessionStore {
   ): Promise<void> {
     this.state = structuredClone(state);
     this.token = token ? structuredClone(token) : null;
+  }
+
+  async loadRollback(): Promise<PersistedSignInRollbackRecord | null> {
+    return this.rollback ? parsePersistedRollback(structuredClone(this.rollback)) : null;
+  }
+
+  async stageSignInCommit(
+    stagedState: PersistedCloudSessionState,
+    token: PersistedAccessTokenRecord,
+    rollback: PersistedSignInRollbackRecord,
+  ): Promise<void> {
+    this.state = structuredClone(stagedState);
+    this.token = structuredClone(token);
+    this.rollback = structuredClone(rollback);
+  }
+
+  async confirmSignInCommit(
+    confirmedState: PersistedCloudSessionState,
+  ): Promise<void> {
+    this.state = structuredClone(confirmedState);
+    this.rollback = null;
+  }
+
+  async restoreFromRollback(
+    prevState: PersistedCloudSessionState,
+    prevToken: PersistedAccessTokenRecord | null,
+  ): Promise<void> {
+    this.state = structuredClone(prevState);
+    this.token = prevToken ? structuredClone(prevToken) : null;
+    this.rollback = null;
   }
 }
