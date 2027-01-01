@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { PasteTypeInt } from "@/shared/models/paste-item";
+import { PasteState } from "@/shared/models/paste-data";
+import { PasteType, PasteTypeInt } from "@/shared/models/paste-item";
 import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
 
 const getItemsMock = vi.fn();
@@ -11,6 +12,9 @@ const moveToTopMock = vi.fn();
 const deleteByIdMock = vi.fn();
 const purgeDeletedMock = vi.fn();
 const blobReplaceAllMock = vi.fn();
+const blobCommitStagedMock = vi.fn();
+const blobDeleteStagedMock = vi.fn();
+const deleteLocalPasteAtomicallyMock = vi.fn();
 
 vi.mock("@/shared/storage/paste-store", () => ({
   PasteStore: {
@@ -30,11 +34,27 @@ vi.mock("@/shared/storage/paste-store", () => ({
 vi.mock("@/shared/storage/blob-store", () => ({
   BlobStore: {
     putAll: vi.fn(async () => {}),
+    putStaged: vi.fn(async () => {}),
     replaceAll: (...args: unknown[]) => blobReplaceAllMock(...args),
+    commitStaged: (...args: unknown[]) => blobCommitStagedMock(...args),
+    deleteStaged: (...args: unknown[]) => blobDeleteStagedMock(...args),
     get: vi.fn(async () => null),
     deleteForPaste: vi.fn(async () => {}),
   },
 }));
+
+vi.mock("@/shared/storage/cloud-sync-store", async (importOriginal) => {
+  const orig =
+    await importOriginal<typeof import("@/shared/storage/cloud-sync-store")>();
+  return {
+    ...orig,
+    CloudSyncStore: {
+      ...orig.CloudSyncStore,
+      deleteLocalPasteAtomically: (...args: unknown[]) =>
+        deleteLocalPasteAtomicallyMock(...args),
+    },
+  };
+});
 
 type MessageListener = (
   message: Record<string, unknown>,
@@ -42,17 +62,39 @@ type MessageListener = (
   sendResponse: (response: unknown) => void,
 ) => boolean | void;
 
+type AlarmListener = (alarm: { name: string }) => void;
+
 function setupChromeStub(
   localStore: Record<string, unknown>,
   sessionStore: Record<string, unknown>,
   sendMessageImpl?: (message: Record<string, unknown>) => Promise<unknown>,
+  options?: {
+    nativeHostMode?: "stall" | "disconnect" | "connected";
+  },
 ) {
   let onMessageListener: MessageListener | null = null;
-  const stalledNativePort = {
-    onMessage: { addListener: vi.fn() },
-    onDisconnect: { addListener: vi.fn() },
-    disconnect: vi.fn(),
-  };
+  let onAlarmListener: AlarmListener | null = null;
+  const connectNativeMock = vi.fn(() => {
+    const mode = options?.nativeHostMode ?? "stall";
+    const port = {
+      onMessage: {
+        addListener: vi.fn((cb: (msg: unknown) => void) => {
+          if (mode === "connected") {
+            queueMicrotask(() => cb({ type: "hello" }));
+          }
+        }),
+      },
+      onDisconnect: {
+        addListener: vi.fn((cb: () => void) => {
+          if (mode === "disconnect") {
+            queueMicrotask(() => cb());
+          }
+        }),
+      },
+      disconnect: vi.fn(),
+    };
+    return port;
+  });
 
   const makeArea = (backing: Record<string, unknown>) => ({
     get: vi.fn(async (keys?: string | string[] | Record<string, unknown> | null) => {
@@ -87,7 +129,7 @@ function setupChromeStub(
     runtime: {
       ContextType: { OFFSCREEN_DOCUMENT: "OFFSCREEN_DOCUMENT" },
       getContexts: vi.fn(async () => [{ contextType: "OFFSCREEN_DOCUMENT" }]),
-      connectNative: vi.fn(() => stalledNativePort),
+      connectNative: connectNativeMock,
       sendMessage: vi.fn(sendMessageImpl ?? (async () => ({}))),
       onInstalled: { addListener: vi.fn() },
       onStartup: { addListener: vi.fn() },
@@ -110,10 +152,22 @@ function setupChromeStub(
     downloads: {
       download: vi.fn(async () => 1),
     },
+    alarms: {
+      create: vi.fn(async () => {}),
+      get: vi.fn(async () => undefined),
+      clear: vi.fn(async () => true),
+      onAlarm: {
+        addListener: vi.fn((fn: AlarmListener) => {
+          onAlarmListener = fn;
+        }),
+      },
+    },
   });
 
   return {
     getListener: () => onMessageListener,
+    getAlarmListener: () => onAlarmListener,
+    connectNativeMock,
   };
 }
 
@@ -130,6 +184,9 @@ describe("service-worker message handling and clipboard polling", () => {
     deleteByIdMock.mockReset().mockResolvedValue(null);
     purgeDeletedMock.mockReset().mockResolvedValue(undefined);
     blobReplaceAllMock.mockReset().mockResolvedValue(undefined);
+    blobCommitStagedMock.mockReset().mockResolvedValue(undefined);
+    blobDeleteStagedMock.mockReset().mockResolvedValue(undefined);
+    deleteLocalPasteAtomicallyMock.mockReset().mockResolvedValue(null);
   });
 
   it("serves GET_PASTES promptly when native host handshake stalls and retires legacy keys", async () => {
@@ -341,5 +398,257 @@ describe("service-worker message handling and clipboard polling", () => {
 
     expect(blobReplaceAllMock).not.toHaveBeenCalled();
     expect(createPasteDataMock).not.toHaveBeenCalled();
+  });
+
+  it("writes remote cloud text and Chrome-sanitized HTML to system clipboard with zero echo-loop recapture or re-upload", async () => {
+    const { CrossPasteHash } = await import("@/shared/core");
+    const sessionStore: Record<string, unknown> = {};
+    let clipboardSnapshot: Record<string, unknown> = {
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+    };
+
+    setupChromeStub(
+      { local_app_instance_id: "inst-1" },
+      sessionStore,
+      async (msg) => {
+        if (msg.type === "WRITE_CLIPBOARD") {
+          const p = msg.payload as {
+            text: string | null;
+            html: string | null;
+            rtf: string | null;
+          };
+          // Simulate Chrome's HTML clipboard sanitizer injecting <meta> + fragment comments.
+          clipboardSnapshot = {
+            text: p.text,
+            html: p.html
+              ? `<meta charset="utf-8"><!--StartFragment-->${p.html}<!--EndFragment-->`
+              : null,
+            htmlBackgroundColor: null,
+            rtf: p.rtf,
+            imageDataUrl: null,
+            files: null,
+          };
+          return { success: true };
+        }
+        if (msg.type === "READ_CLIPBOARD") {
+          return clipboardSnapshot;
+        }
+        return {};
+      },
+    );
+
+    const mod = await import("../service-worker");
+    const onLocalSpy = vi.spyOn(
+      mod.getCloudSyncEngine(),
+      "onLocalPasteCaptured",
+    );
+
+    // 1. Remote HTML arrives from peer device -> written to clipboard via offscreen.ts.
+    const remoteHtml = "<b>from macOS</b>";
+    const remoteHtmlHash = CrossPasteHash.hashText(remoteHtml);
+    const wrote = await mod.writeRemotePasteToClipboard({
+      id: 1000,
+      appInstanceId: "inst-mac-1",
+      originDeviceId: "dev-mac-1",
+      pasteUuid: "01950000-0000-7000-8000-000000000101",
+      remote: true,
+      favorite: false,
+      pasteAppearItem: {
+        type: PasteType.HTML,
+        identifiers: ["text/html"],
+        hash: remoteHtmlHash,
+        size: remoteHtml.length,
+        html: remoteHtml,
+      },
+      pasteCollection: { pasteItems: [] },
+      pasteType: PasteTypeInt.HTML,
+      source: "Safari",
+      size: remoteHtml.length,
+      hash: remoteHtmlHash,
+      pasteState: PasteState.LOADED,
+      receivedAt: 1000,
+    });
+    expect(wrote).toBe(true);
+
+    // Polling multiple times right after remote write MUST produce ZERO re-captures and ZERO re-uploads.
+    await mod.pollClipboard();
+    await mod.pollClipboard();
+    expect(createPasteDataMock).not.toHaveBeenCalled();
+    expect(onLocalSpy).not.toHaveBeenCalled();
+
+    // Even if Chrome further re-wraps HTML on a subsequent read while the suppression window is open,
+    // comparable visible plain text still suppresses the echo!
+    const remoteHtml2 = "<i>second remote</i>";
+    await mod.writeRemotePasteToClipboard({
+      id: 2000,
+      appInstanceId: "inst-mac-1",
+      originDeviceId: "dev-mac-1",
+      pasteUuid: "01950000-0000-7000-8000-000000000102",
+      remote: true,
+      favorite: false,
+      pasteAppearItem: {
+        type: PasteType.HTML,
+        identifiers: ["text/html"],
+        hash: CrossPasteHash.hashText(remoteHtml2),
+        size: remoteHtml2.length,
+        html: remoteHtml2,
+      },
+      pasteCollection: { pasteItems: [] },
+      pasteType: PasteTypeInt.HTML,
+      source: "Safari",
+      size: remoteHtml2.length,
+      hash: CrossPasteHash.hashText(remoteHtml2),
+      pasteState: PasteState.LOADED,
+      receivedAt: 2000,
+    });
+    // Mutate HTML markup again to a differently wrapped sanitized form with identical visible text.
+    clipboardSnapshot = {
+      ...clipboardSnapshot,
+      html: `<html><body><span>${remoteHtml2}</span></body></html>`,
+    };
+    await mod.pollClipboard();
+    expect(createPasteDataMock).not.toHaveBeenCalled();
+    expect(onLocalSpy).not.toHaveBeenCalled();
+
+    // 2. Immediately afterward, a genuine NEW local user copy IS captured and enqueued for upload.
+    clipboardSnapshot = {
+      text: "brand new user copy",
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+    };
+    await mod.pollClipboard();
+    expect(createPasteDataMock).toHaveBeenCalledTimes(1);
+    expect(createPasteDataMock.mock.calls[0][0].remote).toBe(false);
+    expect(onLocalSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores native host detection and clipboard polling on cold watchdog alarm wakeup", async () => {
+    let readCount = 0;
+    const { getAlarmListener, connectNativeMock } = setupChromeStub(
+      { local_app_instance_id: "inst-wake" },
+      {},
+      async (msg) => {
+        if (msg.type === "READ_CLIPBOARD") {
+          readCount += 1;
+          return {
+            text: null,
+            html: null,
+            htmlBackgroundColor: null,
+            rtf: null,
+            imageDataUrl: null,
+            files: null,
+          };
+        }
+        return {};
+      },
+      { nativeHostMode: "disconnect" },
+    );
+
+    const { CLOUD_SYNC_WATCHDOG_ALARM } = await import("@/shared/cloud");
+    await import("../service-worker");
+    const onAlarm = getAlarmListener();
+    expect(onAlarm).not.toBeNull();
+
+    onAlarm!({ name: CLOUD_SYNC_WATCHDOG_ALARM });
+    await vi.waitFor(() => {
+      expect(connectNativeMock).toHaveBeenCalledTimes(1);
+      expect(readCount).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  it("surfaces atomic delete transaction failure on DELETE_PASTE instead of returning success", async () => {
+    const { getListener } = setupChromeStub({ local_app_instance_id: "inst-del" }, {});
+    deleteLocalPasteAtomicallyMock.mockRejectedValueOnce(new Error("idb_tx_aborted"));
+
+    await import("../service-worker");
+    const listener = getListener()!;
+    const response = (await new Promise<unknown>((resolve) => {
+      listener({ type: "DELETE_PASTE", pasteId: 42 }, {}, resolve);
+    })) as { success: boolean; error?: string };
+
+    expect(response.success).toBe(false);
+    expect(response.error).toContain("idb_tx_aborted");
+  });
+
+  it("commits IndexedDB-staged large files (<= 100 MiB) and images (<= 25 MiB) without base64 IPC bloat", async () => {
+    const { CrossPasteHash } = await import("@/shared/core");
+    const sessionStore: Record<string, unknown> = {};
+    const bigFileSize = 9 * 1024 * 1024;
+    const bigImgSize = 10 * 1024 * 1024;
+    const fileContentHash = CrossPasteHash.hashText("staged-9mb-file");
+    const imgContentHash = CrossPasteHash.hashText("staged-10mb-img");
+
+    let clipboardSnapshot: Record<string, unknown> = {
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      stagedImage: null,
+      files: [
+        {
+          name: "video-9mb.bin",
+          size: bigFileSize,
+          mimeType: "application/octet-stream",
+          dataUrl: null,
+          stagedBlobId: "stage-file-1",
+          contentHash: fileContentHash,
+        },
+      ],
+    };
+
+    setupChromeStub(
+      { local_app_instance_id: "inst-big" },
+      sessionStore,
+      async (msg) => (msg.type === "READ_CLIPBOARD" ? clipboardSnapshot : {}),
+    );
+
+    const mod = await import("../service-worker");
+    await mod.pollClipboard();
+
+    expect(createPasteDataMock).toHaveBeenCalledTimes(1);
+    expect(createPasteDataMock.mock.calls[0][0].pasteType).toBe(PasteTypeInt.FILE);
+    expect(createPasteDataMock.mock.calls[0][0].size).toBe(bigFileSize);
+    expect(blobCommitStagedMock).toHaveBeenCalledTimes(1);
+    expect(blobCommitStagedMock.mock.calls[0][1]).toEqual([
+      { name: "video-9mb.bin", stageId: "stage-file-1" },
+    ]);
+    // Staged blob was consumed by commitStaged so deleteStaged was NOT called for it.
+    expect(blobDeleteStagedMock).not.toHaveBeenCalled();
+
+    // Next capture: 10 MiB staged image -> accepted without inline dataUrl and committed to BlobStore.
+    clipboardSnapshot = {
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      stagedImage: {
+        name: "clipboard-image.png",
+        size: bigImgSize,
+        mimeType: "image/png",
+        stagedBlobId: "stage-img-1",
+        contentHash: imgContentHash,
+      },
+      files: null,
+    };
+    await mod.pollClipboard();
+
+    expect(createPasteDataMock).toHaveBeenCalledTimes(2);
+    expect(createPasteDataMock.mock.calls[1][0].pasteType).toBe(PasteTypeInt.IMAGE);
+    expect(createPasteDataMock.mock.calls[1][0].size).toBe(bigImgSize);
+    expect(createPasteDataMock.mock.calls[1][0].pasteAppearItem.dataUrl).toBeUndefined();
+    expect(blobCommitStagedMock).toHaveBeenCalledTimes(2);
+    expect(blobCommitStagedMock.mock.calls[1][1]).toEqual([
+      { name: "clipboard-image.png", stageId: "stage-img-1" },
+    ]);
   });
 });

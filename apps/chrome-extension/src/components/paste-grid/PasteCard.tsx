@@ -23,7 +23,7 @@ import { useAvailableFiles } from "@/shared/hooks/use-available-files";
 import { useCopyWithNotification } from "@/shared/hooks/use-copy-with-notification";
 import { canCopyPasteData } from "@/shared/clipboard/clipboard-writer";
 import { downloadPasteFiles } from "@/shared/clipboard/file-download";
-import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
+import { getMaxStoredPasteSize } from "@/shared/paste/limits";
 import { applyImageDragData, getDragText, setRoundedDragImage } from "@/shared/paste/paste-drag";
 
 interface Props {
@@ -103,6 +103,7 @@ function ImageContent({ item, imageUrl }: { item: ImagesPasteItem; imageUrl: str
         <img
           src={imageUrl}
           alt=""
+          draggable={false}
           className="w-full h-full object-cover"
         />
       </div>
@@ -227,12 +228,19 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
   const { availableFiles } = useAvailableFiles(data);
   const isDownloadable =
     (data.pasteType === PasteTypeInt.FILE || data.pasteType === PasteTypeInt.IMAGE) &&
-    availableFiles.length > 0;
-  const canCopy = canCopyPasteData(data);
+    (availableFiles.length > 0 || (data.cloudBlobs?.some((b) => b.kind !== "payload") ?? false));
+  const canCopy = canCopyPasteData(data, availableFiles);
   const dragText = getDragText(data);
 
   const imageItem = displayItem?.type === PasteType.IMAGE ? (displayItem as ImagesPasteItem) : undefined;
-  const dragImageUrl = useImageUrl(imageItem?.hash, imageItem?.relativePathList?.[0], imageItem?.dataUrl);
+  // Original full-resolution URL only (never falls back to low-res cloud thumbnail).
+  const fullImageUrl = useImageUrl(
+    imageItem?.hash,
+    imageItem?.relativePathList?.[0],
+    imageItem?.dataUrl,
+  );
+  // Display preview may show the inline cloud thumbnail until the original finishes downloading.
+  const previewImageUrl = fullImageUrl ?? data.thumbnailDataUrl;
   const dragImageFileName = imageItem?.relativePathList?.[0];
 
   const handleDownload = useCallback(
@@ -257,11 +265,22 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
       return;
     }
     if (data.pasteType === PasteTypeInt.IMAGE) {
-      if (!dragImageUrl || !dragImageFileName) {
+      if (!fullImageUrl || !dragImageFileName) {
         e.preventDefault();
+        if (isDownloadable) {
+          NotificationManager.warning(
+            t("file_content_not_saved"),
+            undefined,
+            3000,
+            {
+              label: t("download"),
+              onClick: handleDownload,
+            },
+          );
+        }
         return;
       }
-      applyImageDragData(e.dataTransfer, dragImageUrl, dragImageFileName);
+      applyImageDragData(e.dataTransfer, fullImageUrl, dragImageFileName);
       setRoundedDragImage(e.currentTarget, e.dataTransfer, e.clientX, e.clientY);
       return;
     }
@@ -272,12 +291,12 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
     e.dataTransfer.setData("text/plain", dragText);
     e.dataTransfer.effectAllowed = "copy";
     setRoundedDragImage(e.currentTarget, e.dataTransfer, e.clientX, e.clientY);
-  }, [data.pasteType, dragText, dragImageUrl, dragImageFileName, isDownloadable, t, handleDownload]);
+  }, [data.pasteType, dragText, fullImageUrl, dragImageFileName, isDownloadable, t, handleDownload]);
 
   const canDrag =
     !!dragText ||
     data.pasteType === PasteTypeInt.FILE ||
-    (data.pasteType === PasteTypeInt.IMAGE && !!dragImageUrl && !!dragImageFileName);
+    (data.pasteType === PasteTypeInt.IMAGE && !!fullImageUrl && !!dragImageFileName);
 
   const handleContextMenu = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -303,7 +322,7 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
   }, [contextMenu]);
 
   if (!displayItem) return null;
-  if (data.size > MAX_ITEM_SIZE) return null;
+  if (data.size > getMaxStoredPasteSize(data)) return null;
 
   return (
     <>
@@ -318,7 +337,7 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
         <GridTitle data={data} />
 
         {/* Content */}
-        {renderContent(displayItem, dragImageUrl)}
+        {renderContent(displayItem, previewImageUrl)}
       </div>
 
       {/* Context Menu */}

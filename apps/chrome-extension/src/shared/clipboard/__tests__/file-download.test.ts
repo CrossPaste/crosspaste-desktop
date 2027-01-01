@@ -92,4 +92,48 @@ describe("downloadPasteFiles availability filtering", () => {
       fileName: "small.txt",
     });
   });
+
+  it("downloads all files for a partially cached multi-file cloud paste so missing R2 blobs are fetched", async () => {
+    const cloudPaste: PasteData = {
+      ...makeFilePaste(["cached.txt", "unfetched.txt"]),
+      pasteUuid: "01950000-0000-7000-8000-000000000777",
+      cloudBlobs: [
+        {
+          idx: 0,
+          fileName: "cached.txt",
+          size: 10,
+          sha256: "a".repeat(64),
+          kind: "file",
+          chunkSize: 4 * 1024 * 1024,
+          status: "downloaded",
+        },
+        {
+          idx: 1,
+          fileName: "unfetched.txt",
+          size: 20,
+          sha256: "b".repeat(64),
+          kind: "file",
+          chunkSize: 4 * 1024 * 1024,
+          status: "pending",
+        },
+      ],
+    };
+
+    const ok = await downloadPasteFiles(cloudPaste, ["cached.txt"]);
+
+    expect(ok).toBe(true);
+    expect(sendMessageMock).toHaveBeenCalledTimes(2);
+    expect(sendMessageMock).toHaveBeenNthCalledWith(1, {
+      type: "DOWNLOAD_FILE",
+      hash: "file-hash",
+      fileName: "cached.txt",
+      pasteUuid: "01950000-0000-7000-8000-000000000777",
+    });
+    expect(sendMessageMock).toHaveBeenNthCalledWith(2, {
+      type: "DOWNLOAD_FILE",
+      hash: "file-hash",
+      fileName: "unfetched.txt",
+      pasteUuid: "01950000-0000-7000-8000-000000000777",
+    });
+  });
 });

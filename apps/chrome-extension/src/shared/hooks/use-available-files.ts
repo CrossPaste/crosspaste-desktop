@@ -3,6 +3,7 @@ import type { PasteData } from "@/shared/models/paste-data";
 import { PasteType } from "@/shared/models/paste-item";
 import type { FilesPasteItem, ImagesPasteItem } from "@/shared/models/paste-item";
 import { BlobStore } from "@/shared/storage/blob-store";
+import { ensureBlobReadyBridge } from "./use-blob-data";
 
 export interface AvailableFilesState {
   /** File names whose binary content is present in local BlobStore. */
@@ -30,6 +31,10 @@ export function useAvailableFiles(data: PasteData): AvailableFilesState {
     availableFiles: [],
     checked: !isFileOrImage,
   });
+
+  useEffect(() => {
+    ensureBlobReadyBridge();
+  }, []);
 
   useEffect(() => {
     if (!fileItem || !hash) {
