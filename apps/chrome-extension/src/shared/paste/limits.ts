@@ -29,14 +29,13 @@ export function getCloudMaxBytesForPasteType(pasteType: number): number {
 
 /**
  * Maximum stored byte size allowed in `PasteStore` / `PasteCard`.
- * Local offscreen captures remain bounded by `MAX_ITEM_SIZE` (5 MiB), while remote cloud
- * entries allow metadata/thumbnail storage up to the CrossPaste Cloud type ceiling (up to 100 MiB).
+ * Non-file items stay bounded by `MAX_ITEM_SIZE` (5 MiB), while images (<= 25 MiB)
+ * and files (<= 100 MiB) align with the CrossPaste Cloud media ceiling for both
+ * locally staged clipboard captures and remote cloud items.
  */
 export function getMaxStoredPasteSize(data: {
   remote?: boolean;
   pasteType: number;
 }): number {
-  return data.remote
-    ? Math.max(MAX_ITEM_SIZE, getCloudMaxBytesForPasteType(data.pasteType))
-    : MAX_ITEM_SIZE;
+  return Math.max(MAX_ITEM_SIZE, getCloudMaxBytesForPasteType(data.pasteType));
 }

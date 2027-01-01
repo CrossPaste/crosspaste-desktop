@@ -61,6 +61,7 @@ export interface CloudBlobDownloaderOptions {
   readonly triggerBrowserDownload?: (
     params: CloudBrowserDownloadParams,
   ) => Promise<boolean>;
+  readonly onBlobsReady?: (hash: string) => void;
   readonly onPasteUpdated?: () => void;
   readonly onPasteDeleted?: (pasteId: number) => void;
 }
@@ -89,6 +90,7 @@ export class CloudBlobDownloader {
   private readonly triggerBrowserDownload?: (
     params: CloudBrowserDownloadParams,
   ) => Promise<boolean>;
+  private readonly onBlobsReady?: (hash: string) => void;
   private readonly onPasteUpdated?: () => void;
   private readonly onPasteDeleted?: (pasteId: number) => void;
 
@@ -100,6 +102,7 @@ export class CloudBlobDownloader {
     this.r2Client = options.r2Client;
     this.clockMs = options.clockMs ?? Date.now;
     this.triggerBrowserDownload = options.triggerBrowserDownload;
+    this.onBlobsReady = options.onBlobsReady;
     this.onPasteUpdated = options.onPasteUpdated;
     this.onPasteDeleted = options.onPasteDeleted;
   }
@@ -336,6 +339,7 @@ export class CloudBlobDownloader {
       const storeName = resolveBlobStoreFileName(blob);
       await BlobStore.put(blobStoreHash, storeName, r2Res.value.bytes.buffer);
       BlobStore.notifyChange(blobStoreHash);
+      this.onBlobsReady?.(blobStoreHash);
       await this.updateBlobStatuses(paste._id, [blob.idx], "downloaded");
       downloadedFiles.push(storeName);
 

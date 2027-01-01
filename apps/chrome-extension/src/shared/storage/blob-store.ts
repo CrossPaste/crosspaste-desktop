@@ -52,11 +52,91 @@ function blobKey(pasteHash: string, fileName: string): string {
   return `${pasteHash}/${fileName}`;
 }
 
+const STAGED_BLOB_PREFIX = "__staged__:";
+
+function stagedBlobKey(stageId: string, fileName: string): string {
+  return `${STAGED_BLOB_PREFIX}${stageId}/${fileName}`;
+}
+
 export const BlobStore = {
   /** Store a file blob */
   async put(pasteHash: string, fileName: string, data: ArrayBuffer): Promise<void> {
     const db = await getDb();
     await db.put(STORE_NAME, data, blobKey(pasteHash, fileName));
+  },
+
+  /** Store a temporary staged blob written by the offscreen clipboard reader. */
+  async putStaged(
+    stageId: string,
+    fileName: string,
+    data: ArrayBuffer,
+  ): Promise<void> {
+    const db = await getDb();
+    await db.put(STORE_NAME, data, stagedBlobKey(stageId, fileName));
+  },
+
+  /**
+   * Atomically promotes staged blobs (and any inline buffers) under `pasteHash`,
+   * removing stale filenames under `pasteHash` and cleaning up the temporary staged keys.
+   */
+  async commitStaged(
+    pasteHash: string,
+    entries: Array<{ name: string; stageId?: string; data?: ArrayBuffer }>,
+  ): Promise<void> {
+    const db = await getDb();
+    const prefix = `${pasteHash}/`;
+    const nextNames = new Set(entries.map((e) => e.name));
+    const tx = db.transaction(STORE_NAME, "readwrite");
+
+    const resolved: Array<{ name: string; data: ArrayBuffer; stagedKey?: string }> = [];
+    for (const entry of entries) {
+      if (entry.stageId) {
+        const sKey = stagedBlobKey(entry.stageId, entry.name);
+        const stagedBuf = (await tx.store.get(sKey)) as ArrayBuffer | undefined;
+        if (!stagedBuf) {
+          throw new Error(`Staged clipboard blob missing: ${entry.name}`);
+        }
+        resolved.push({ name: entry.name, data: stagedBuf, stagedKey: sKey });
+      } else if (entry.data) {
+        resolved.push({ name: entry.name, data: entry.data });
+      }
+    }
+
+    let cursor = await tx.store.openCursor(IDBKeyRange.bound(prefix, prefix + "\uffff"));
+    while (cursor) {
+      const fileName = (cursor.key as string).slice(prefix.length);
+      if (!nextNames.has(fileName)) {
+        await cursor.delete();
+      }
+      cursor = await cursor.continue();
+    }
+
+    for (const item of resolved) {
+      await tx.store.put(item.data, blobKey(pasteHash, item.name));
+      if (item.stagedKey) {
+        await tx.store.delete(item.stagedKey);
+      }
+    }
+    await tx.done;
+  },
+
+  /** Delete any temporary staged blobs for the given stage IDs. */
+  async deleteStaged(stageIds: readonly string[]): Promise<void> {
+    const unique = [...new Set(stageIds.filter((id) => id.length > 0))];
+    if (unique.length === 0) return;
+    const db = await getDb();
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    for (const stageId of unique) {
+      const prefix = `${STAGED_BLOB_PREFIX}${stageId}/`;
+      let cursor = await tx.store.openCursor(
+        IDBKeyRange.bound(prefix, prefix + "\uffff"),
+      );
+      while (cursor) {
+        await cursor.delete();
+        cursor = await cursor.continue();
+      }
+    }
+    await tx.done;
   },
 
   /** Store multiple file blobs for a single paste */

@@ -23,6 +23,8 @@ export const PONG_FRAME = '{"type":"pong"}';
 export const WS_CLOSE_NORMAL = 1000;
 export const WS_CLOSE_GOING_AWAY = 1001;
 export const WS_CLOSE_POLICY_VIOLATION = 1008;
+/** Browser-legal client close code (RFC 6455 / WHATWG allows only 1000 or 3000..4999). */
+export const WS_CLOSE_CLIENT_HEARTBEAT_TIMEOUT = 4000;
 export const WS_CLOSE_DEVICE_REVOKED = 4001;
 export const WS_CLOSE_UNAUTHORIZED = 4401;
 
@@ -330,6 +332,7 @@ export class CloudLink {
   private generation = 0;
   private socket: CloudWebSocketLike | null = null;
   private backoffAttempt = 0;
+  private handshakeRefreshUsed = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
@@ -376,6 +379,7 @@ export class CloudLink {
     this.stop();
     this.activeAccountId = trimmed;
     this.backoffAttempt = 0;
+    this.handshakeRefreshUsed = false;
     const gen = ++this.generation;
     void this.connectOnce(trimmed, gen, false);
   }
@@ -410,6 +414,7 @@ export class CloudLink {
     this.stop();
     this.activeAccountId = trimmed;
     this.backoffAttempt = 0;
+    this.handshakeRefreshUsed = false;
     const gen = ++this.generation;
     void this.connectOnce(trimmed, gen, false);
   }
@@ -422,12 +427,14 @@ export class CloudLink {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
       this.backoffAttempt = 0;
+      this.handshakeRefreshUsed = false;
       const gen = ++this.generation;
       void this.connectOnce(accountId, gen, false);
       return;
     }
     if (this.state === "disconnected") {
       this.backoffAttempt = 0;
+      this.handshakeRefreshUsed = false;
       const gen = ++this.generation;
       void this.connectOnce(accountId, gen, false);
     }
@@ -438,6 +445,7 @@ export class CloudLink {
     this.generation += 1;
     this.activeAccountId = null;
     this.backoffAttempt = 0;
+    this.handshakeRefreshUsed = false;
     this.clearTimers();
     const sock = this.socket;
     this.socket = null;
@@ -584,6 +592,7 @@ export class CloudLink {
       }
       opened = true;
       connectedAtMs = this.clockMs();
+      this.handshakeRefreshUsed = false;
       this.setState("connected", accountId);
       startHeartbeat();
     };
@@ -670,7 +679,7 @@ export class CloudLink {
       this.waitingForPong = false;
       onHeartbeatTimeout?.();
       try {
-        sock.close(WS_CLOSE_GOING_AWAY, "ping_send_failed");
+        sock.close(WS_CLOSE_CLIENT_HEARTBEAT_TIMEOUT, "ping_send_failed");
       } catch {
         // ignore
       }
@@ -688,7 +697,7 @@ export class CloudLink {
         `[CloudLink] Heartbeat pong timed out after ${pongTimeoutMs}ms; reconnecting`,
       );
       try {
-        sock.close(WS_CLOSE_GOING_AWAY, "heartbeat_timeout");
+        sock.close(WS_CLOSE_CLIENT_HEARTBEAT_TIMEOUT, "heartbeat_timeout");
       } catch {
         // ignore
       }
@@ -773,8 +782,10 @@ export class CloudLink {
     }
 
     // 2. Handshake failure before `open` (e.g. HTTP 401 from expired JWT):
-    //    force one single-flight device-token renewal and retry immediately if renewed.
-    if (!info.opened && !info.alreadyForcedRefresh) {
+    //    force at most ONE single-flight device-token renewal and immediate retry per
+    //    disconnect cycle; subsequent handshake failures fall through to exponential backoff.
+    if (!info.opened && !info.alreadyForcedRefresh && !this.handshakeRefreshUsed) {
+      this.handshakeRefreshUsed = true;
       const refresh = await this.session.forceRefreshAccessToken();
       if (!this.isCurrent(accountId, gen)) return;
       if (!refresh.ok && refresh.kind === "signed_out") {

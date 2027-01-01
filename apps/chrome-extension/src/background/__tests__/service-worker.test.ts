@@ -12,6 +12,9 @@ const moveToTopMock = vi.fn();
 const deleteByIdMock = vi.fn();
 const purgeDeletedMock = vi.fn();
 const blobReplaceAllMock = vi.fn();
+const blobCommitStagedMock = vi.fn();
+const blobDeleteStagedMock = vi.fn();
+const deleteLocalPasteAtomicallyMock = vi.fn();
 
 vi.mock("@/shared/storage/paste-store", () => ({
   PasteStore: {
@@ -31,11 +34,27 @@ vi.mock("@/shared/storage/paste-store", () => ({
 vi.mock("@/shared/storage/blob-store", () => ({
   BlobStore: {
     putAll: vi.fn(async () => {}),
+    putStaged: vi.fn(async () => {}),
     replaceAll: (...args: unknown[]) => blobReplaceAllMock(...args),
+    commitStaged: (...args: unknown[]) => blobCommitStagedMock(...args),
+    deleteStaged: (...args: unknown[]) => blobDeleteStagedMock(...args),
     get: vi.fn(async () => null),
     deleteForPaste: vi.fn(async () => {}),
   },
 }));
+
+vi.mock("@/shared/storage/cloud-sync-store", async (importOriginal) => {
+  const orig =
+    await importOriginal<typeof import("@/shared/storage/cloud-sync-store")>();
+  return {
+    ...orig,
+    CloudSyncStore: {
+      ...orig.CloudSyncStore,
+      deleteLocalPasteAtomically: (...args: unknown[]) =>
+        deleteLocalPasteAtomicallyMock(...args),
+    },
+  };
+});
 
 type MessageListener = (
   message: Record<string, unknown>,
@@ -43,17 +62,39 @@ type MessageListener = (
   sendResponse: (response: unknown) => void,
 ) => boolean | void;
 
+type AlarmListener = (alarm: { name: string }) => void;
+
 function setupChromeStub(
   localStore: Record<string, unknown>,
   sessionStore: Record<string, unknown>,
   sendMessageImpl?: (message: Record<string, unknown>) => Promise<unknown>,
+  options?: {
+    nativeHostMode?: "stall" | "disconnect" | "connected";
+  },
 ) {
   let onMessageListener: MessageListener | null = null;
-  const stalledNativePort = {
-    onMessage: { addListener: vi.fn() },
-    onDisconnect: { addListener: vi.fn() },
-    disconnect: vi.fn(),
-  };
+  let onAlarmListener: AlarmListener | null = null;
+  const connectNativeMock = vi.fn(() => {
+    const mode = options?.nativeHostMode ?? "stall";
+    const port = {
+      onMessage: {
+        addListener: vi.fn((cb: (msg: unknown) => void) => {
+          if (mode === "connected") {
+            queueMicrotask(() => cb({ type: "hello" }));
+          }
+        }),
+      },
+      onDisconnect: {
+        addListener: vi.fn((cb: () => void) => {
+          if (mode === "disconnect") {
+            queueMicrotask(() => cb());
+          }
+        }),
+      },
+      disconnect: vi.fn(),
+    };
+    return port;
+  });
 
   const makeArea = (backing: Record<string, unknown>) => ({
     get: vi.fn(async (keys?: string | string[] | Record<string, unknown> | null) => {
@@ -88,7 +129,7 @@ function setupChromeStub(
     runtime: {
       ContextType: { OFFSCREEN_DOCUMENT: "OFFSCREEN_DOCUMENT" },
       getContexts: vi.fn(async () => [{ contextType: "OFFSCREEN_DOCUMENT" }]),
-      connectNative: vi.fn(() => stalledNativePort),
+      connectNative: connectNativeMock,
       sendMessage: vi.fn(sendMessageImpl ?? (async () => ({}))),
       onInstalled: { addListener: vi.fn() },
       onStartup: { addListener: vi.fn() },
@@ -115,12 +156,18 @@ function setupChromeStub(
       create: vi.fn(async () => {}),
       get: vi.fn(async () => undefined),
       clear: vi.fn(async () => true),
-      onAlarm: { addListener: vi.fn() },
+      onAlarm: {
+        addListener: vi.fn((fn: AlarmListener) => {
+          onAlarmListener = fn;
+        }),
+      },
     },
   });
 
   return {
     getListener: () => onMessageListener,
+    getAlarmListener: () => onAlarmListener,
+    connectNativeMock,
   };
 }
 
@@ -137,6 +184,9 @@ describe("service-worker message handling and clipboard polling", () => {
     deleteByIdMock.mockReset().mockResolvedValue(null);
     purgeDeletedMock.mockReset().mockResolvedValue(undefined);
     blobReplaceAllMock.mockReset().mockResolvedValue(undefined);
+    blobCommitStagedMock.mockReset().mockResolvedValue(undefined);
+    blobDeleteStagedMock.mockReset().mockResolvedValue(undefined);
+    deleteLocalPasteAtomicallyMock.mockReset().mockResolvedValue(null);
   });
 
   it("serves GET_PASTES promptly when native host handshake stalls and retires legacy keys", async () => {
@@ -478,5 +528,127 @@ describe("service-worker message handling and clipboard polling", () => {
     expect(createPasteDataMock).toHaveBeenCalledTimes(1);
     expect(createPasteDataMock.mock.calls[0][0].remote).toBe(false);
     expect(onLocalSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores native host detection and clipboard polling on cold watchdog alarm wakeup", async () => {
+    let readCount = 0;
+    const { getAlarmListener, connectNativeMock } = setupChromeStub(
+      { local_app_instance_id: "inst-wake" },
+      {},
+      async (msg) => {
+        if (msg.type === "READ_CLIPBOARD") {
+          readCount += 1;
+          return {
+            text: null,
+            html: null,
+            htmlBackgroundColor: null,
+            rtf: null,
+            imageDataUrl: null,
+            files: null,
+          };
+        }
+        return {};
+      },
+      { nativeHostMode: "disconnect" },
+    );
+
+    const { CLOUD_SYNC_WATCHDOG_ALARM } = await import("@/shared/cloud");
+    await import("../service-worker");
+    const onAlarm = getAlarmListener();
+    expect(onAlarm).not.toBeNull();
+
+    onAlarm!({ name: CLOUD_SYNC_WATCHDOG_ALARM });
+    await vi.waitFor(() => {
+      expect(connectNativeMock).toHaveBeenCalledTimes(1);
+      expect(readCount).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  it("surfaces atomic delete transaction failure on DELETE_PASTE instead of returning success", async () => {
+    const { getListener } = setupChromeStub({ local_app_instance_id: "inst-del" }, {});
+    deleteLocalPasteAtomicallyMock.mockRejectedValueOnce(new Error("idb_tx_aborted"));
+
+    await import("../service-worker");
+    const listener = getListener()!;
+    const response = (await new Promise<unknown>((resolve) => {
+      listener({ type: "DELETE_PASTE", pasteId: 42 }, {}, resolve);
+    })) as { success: boolean; error?: string };
+
+    expect(response.success).toBe(false);
+    expect(response.error).toContain("idb_tx_aborted");
+  });
+
+  it("commits IndexedDB-staged large files (<= 100 MiB) and images (<= 25 MiB) without base64 IPC bloat", async () => {
+    const { CrossPasteHash } = await import("@/shared/core");
+    const sessionStore: Record<string, unknown> = {};
+    const bigFileSize = 9 * 1024 * 1024;
+    const bigImgSize = 10 * 1024 * 1024;
+    const fileContentHash = CrossPasteHash.hashText("staged-9mb-file");
+    const imgContentHash = CrossPasteHash.hashText("staged-10mb-img");
+
+    let clipboardSnapshot: Record<string, unknown> = {
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      stagedImage: null,
+      files: [
+        {
+          name: "video-9mb.bin",
+          size: bigFileSize,
+          mimeType: "application/octet-stream",
+          dataUrl: null,
+          stagedBlobId: "stage-file-1",
+          contentHash: fileContentHash,
+        },
+      ],
+    };
+
+    setupChromeStub(
+      { local_app_instance_id: "inst-big" },
+      sessionStore,
+      async (msg) => (msg.type === "READ_CLIPBOARD" ? clipboardSnapshot : {}),
+    );
+
+    const mod = await import("../service-worker");
+    await mod.pollClipboard();
+
+    expect(createPasteDataMock).toHaveBeenCalledTimes(1);
+    expect(createPasteDataMock.mock.calls[0][0].pasteType).toBe(PasteTypeInt.FILE);
+    expect(createPasteDataMock.mock.calls[0][0].size).toBe(bigFileSize);
+    expect(blobCommitStagedMock).toHaveBeenCalledTimes(1);
+    expect(blobCommitStagedMock.mock.calls[0][1]).toEqual([
+      { name: "video-9mb.bin", stageId: "stage-file-1" },
+    ]);
+    // Staged blob was consumed by commitStaged so deleteStaged was NOT called for it.
+    expect(blobDeleteStagedMock).not.toHaveBeenCalled();
+
+    // Next capture: 10 MiB staged image -> accepted without inline dataUrl and committed to BlobStore.
+    clipboardSnapshot = {
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      stagedImage: {
+        name: "clipboard-image.png",
+        size: bigImgSize,
+        mimeType: "image/png",
+        stagedBlobId: "stage-img-1",
+        contentHash: imgContentHash,
+      },
+      files: null,
+    };
+    await mod.pollClipboard();
+
+    expect(createPasteDataMock).toHaveBeenCalledTimes(2);
+    expect(createPasteDataMock.mock.calls[1][0].pasteType).toBe(PasteTypeInt.IMAGE);
+    expect(createPasteDataMock.mock.calls[1][0].size).toBe(bigImgSize);
+    expect(createPasteDataMock.mock.calls[1][0].pasteAppearItem.dataUrl).toBeUndefined();
+    expect(blobCommitStagedMock).toHaveBeenCalledTimes(2);
+    expect(blobCommitStagedMock.mock.calls[1][1]).toEqual([
+      { name: "clipboard-image.png", stageId: "stage-img-1" },
+    ]);
   });
 });

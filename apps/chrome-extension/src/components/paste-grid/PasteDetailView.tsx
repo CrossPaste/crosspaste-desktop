@@ -128,13 +128,15 @@ function ImageDetailContent({
   item: ImagesPasteItem;
   thumbnailDataUrl?: string;
 }) {
-  const imageUrl = useImageItemUrl(item, thumbnailDataUrl);
+  const fullImageUrl = useImageItemUrl(item);
+  const imageUrl = fullImageUrl ?? thumbnailDataUrl;
   if (imageUrl) {
     return (
       <div className="flex-1 min-h-0 rounded-[14px] bg-m3-surface-container flex items-center justify-center overflow-hidden">
         <img
           src={imageUrl}
           alt="clipboard image"
+          draggable={Boolean(fullImageUrl)}
           className="w-full max-h-full object-contain"
         />
       </div>

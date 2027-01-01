@@ -194,6 +194,7 @@ export class CloudListener {
   private readonly onPasteDeleted?: (pasteId: number) => void;
 
   private drainQueue: Promise<unknown> = Promise.resolve();
+  private activeGeneration = 0;
   private lastPruneAtMs = 0;
 
   constructor(options: CloudListenerOptions) {
@@ -214,14 +215,20 @@ export class CloudListener {
     this.onPasteDeleted = options.onPasteDeleted;
   }
 
+  /** Cancels any queued or in-flight catch-up loops (e.g. on sign-out or account switch). */
+  stop(): void {
+    this.activeGeneration += 1;
+  }
+
   /**
    * Executes one serialized `GET /v1/items?after=lastSeq&limit=100` paginated catch-up pass.
    * Safe to invoke concurrently from WS `seq` events, reconnects, and `chrome.alarms` watchdogs.
    */
   catchUpOnce(livePush: boolean, accountIdOverride?: string): Promise<CatchUpResult> {
+    const expectedGeneration = this.activeGeneration;
     const task = this.drainQueue.then(
-      () => this.catchUpSerialized(livePush, accountIdOverride),
-      () => this.catchUpSerialized(livePush, accountIdOverride),
+      () => this.catchUpSerialized(livePush, expectedGeneration, accountIdOverride),
+      () => this.catchUpSerialized(livePush, expectedGeneration, accountIdOverride),
     );
     this.drainQueue = task.then(
       () => undefined,
@@ -230,15 +237,38 @@ export class CloudListener {
     return task;
   }
 
+  private async isSessionStillMatching(
+    accountId: string,
+    expectedGeneration: number,
+  ): Promise<boolean> {
+    if (this.activeGeneration !== expectedGeneration) return false;
+    const snap = await this.session.getSnapshot();
+    if (this.activeGeneration !== expectedGeneration) return false;
+    return (
+      snap.accountId === accountId &&
+      (snap.status === "Ready" || snap.status === "SignedInNoPlan")
+    );
+  }
+
   private async catchUpSerialized(
     livePush: boolean,
+    expectedGeneration: number,
     accountIdOverride?: string,
   ): Promise<CatchUpResult> {
+    if (this.activeGeneration !== expectedGeneration) {
+      return {
+        examined: 0,
+        lastSeq: 0,
+        status: "stopped",
+        retryAfterSeconds: null,
+      };
+    }
+
     const snapshot = await this.session.getSnapshot();
-    const accountId = accountIdOverride ?? snapshot.accountId;
-    const selfDeviceId = snapshot.deviceId ?? "";
+    const activeAccountId = snapshot.accountId;
     if (
-      !accountId ||
+      !activeAccountId ||
+      (accountIdOverride !== undefined && accountIdOverride !== activeAccountId) ||
       (snapshot.status !== "Ready" && snapshot.status !== "SignedInNoPlan")
     ) {
       return {
@@ -248,8 +278,18 @@ export class CloudListener {
         retryAfterSeconds: null,
       };
     }
+    const accountId = activeAccountId;
+    const selfDeviceId = snapshot.deviceId ?? "";
 
     await this.maybePruneTombstones();
+    if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+      return {
+        examined: 0,
+        lastSeq: 0,
+        status: "stopped",
+        retryAfterSeconds: null,
+      };
+    }
 
     const selfAppInstanceId = (await this.getAppInstanceId()).trim();
     const existingState = await CloudSyncStore.getSyncState(accountId);
@@ -261,10 +301,27 @@ export class CloudListener {
     let latestClipboardCandidate: PasteData | null = null;
 
     for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+      if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+        return {
+          examined: totalExamined,
+          lastSeq: currentAfter,
+          status: "stopped",
+          retryAfterSeconds: null,
+        };
+      }
+
       const pageRes = await this.syncClient.listItems(
         currentAfter,
         this.config.pageLimit,
       );
+      if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+        return {
+          examined: totalExamined,
+          lastSeq: currentAfter,
+          status: "stopped",
+          retryAfterSeconds: null,
+        };
+      }
       if (!pageRes.ok) {
         if (pageRes.kind === "signed_out") {
           return {
@@ -296,15 +353,25 @@ export class CloudListener {
       const sorted = [...page.items].sort((a, b) => a.seq - b.seq);
 
       if (sorted.length === 0) {
+        if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+          return {
+            examined: totalExamined,
+            lastSeq: currentAfter,
+            status: "stopped",
+            retryAfterSeconds: null,
+          };
+        }
         const nextSeq = Math.max(currentAfter, page.nextAfter);
         await CloudSyncStore.advanceLastSeq(accountId, nextSeq, this.clockMs());
         const prevAfter = currentAfter;
         currentAfter = nextSeq;
         if (!page.hasMore) {
-          await this.maybeWriteLatestClipboard(
-            latestClipboardCandidate,
-            livePush && !initialBootstrap,
-          );
+          if (await this.isSessionStillMatching(accountId, expectedGeneration)) {
+            await this.maybeWriteLatestClipboard(
+              latestClipboardCandidate,
+              livePush && !initialBootstrap,
+            );
+          }
           return {
             examined: totalExamined,
             lastSeq: currentAfter,
@@ -332,10 +399,19 @@ export class CloudListener {
       }
 
       for (const item of sorted) {
+        if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+          return {
+            examined: totalExamined,
+            lastSeq: currentAfter,
+            status: "stopped",
+            retryAfterSeconds: null,
+          };
+        }
         const outcome = await this.processItem(
           accountId,
           selfDeviceId,
           selfAppInstanceId,
+          expectedGeneration,
           item,
         );
         if (outcome.kind === "stopped") {
@@ -364,6 +440,15 @@ export class CloudListener {
         }
       }
 
+      if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+        return {
+          examined: totalExamined,
+          lastSeq: currentAfter,
+          status: "stopped",
+          retryAfterSeconds: null,
+        };
+      }
+
       if (page.nextAfter > currentAfter) {
         await CloudSyncStore.advanceLastSeq(
           accountId,
@@ -374,10 +459,12 @@ export class CloudListener {
       }
 
       if (!page.hasMore) {
-        await this.maybeWriteLatestClipboard(
-          latestClipboardCandidate,
-          livePush && !initialBootstrap,
-        );
+        if (await this.isSessionStillMatching(accountId, expectedGeneration)) {
+          await this.maybeWriteLatestClipboard(
+            latestClipboardCandidate,
+            livePush && !initialBootstrap,
+          );
+        }
         return {
           examined: totalExamined,
           lastSeq: currentAfter,
@@ -395,10 +482,12 @@ export class CloudListener {
       }
     }
 
-    await this.maybeWriteLatestClipboard(
-      latestClipboardCandidate,
-      livePush && !initialBootstrap,
-    );
+    if (await this.isSessionStillMatching(accountId, expectedGeneration)) {
+      await this.maybeWriteLatestClipboard(
+        latestClipboardCandidate,
+        livePush && !initialBootstrap,
+      );
+    }
     return {
       examined: totalExamined,
       lastSeq: currentAfter,
@@ -440,8 +529,12 @@ export class CloudListener {
     accountId: string,
     selfDeviceId: string,
     selfAppInstanceId: string,
+    expectedGeneration: number,
     item: CloudItem,
   ): Promise<ItemProcessOutcome> {
+    if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+      return { kind: "stopped" };
+    }
     const now = this.clockMs();
 
     // ─── L0: Remote Tombstone (atomic persist + local delete + lastSeq advance) ─
@@ -501,6 +594,9 @@ export class CloudListener {
     }
 
     const keyRes = await this.session.getContentKey(item.keyId || undefined);
+    if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+      return { kind: "stopped" };
+    }
     if (!keyRes.ok) {
       if (keyRes.kind === "signed_out") return { kind: "stopped" };
       if (keyRes.kind === "clock_skew") {
@@ -560,6 +656,9 @@ export class CloudListener {
     }
 
     await this.onRemoteItemExamined?.(item, payload);
+    if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+      return { kind: "stopped" };
+    }
 
     const originAppInstanceId =
       item.originAppInstanceId?.trim() ||
@@ -647,6 +746,7 @@ export class CloudListener {
     if (isLargePayloadBlob) {
       return this.ingestLargePayloadItem(
         accountId,
+        expectedGeneration,
         item,
         payload,
         keyRes.value.keyBytes,
@@ -658,11 +758,16 @@ export class CloudListener {
     if (payload.blobs.length > 0 || !payload.appearItem) {
       return this.ingestBlobBackedMediaItem(
         accountId,
+        expectedGeneration,
         item,
         payload,
         originAppInstanceId,
         now,
       );
+    }
+
+    if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+      return { kind: "stopped" };
     }
 
     const pasteData: PasteData = {
@@ -698,6 +803,7 @@ export class CloudListener {
 
   private async ingestLargePayloadItem(
     accountId: string,
+    expectedGeneration: number,
     item: CloudItem,
     payload: CloudItemPayloadV1,
     keyBytes: Uint8Array,
@@ -706,6 +812,9 @@ export class CloudListener {
   ): Promise<ItemProcessOutcome> {
     const desc = payload.blobs[0];
     const dlRes = await this.syncClient.getItemDownloads(item.itemId);
+    if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+      return { kind: "stopped" };
+    }
     if (!dlRes.ok) {
       if (dlRes.kind === "signed_out") return { kind: "stopped" };
       if (dlRes.kind === "clock_skew") {
@@ -750,6 +859,9 @@ export class CloudListener {
       r2Res.kind === "failed" &&
       r2Res.failure.code === CloudFailureCode.PRESIGNED_EXPIRED
     ) {
+      if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+        return { kind: "stopped" };
+      }
       const refreshedDl = await this.syncClient.getItemDownloads(item.itemId);
       const refreshedTarget = refreshedDl.ok
         ? refreshedDl.value.blobs.find((b) => b.idx === desc.idx)
@@ -765,6 +877,9 @@ export class CloudListener {
           expectedPlaintextSha256: desc.sha256,
         });
       }
+    }
+    if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+      return { kind: "stopped" };
     }
     if (!r2Res.ok) {
       if (r2Res.kind === "signed_out") return { kind: "stopped" };
@@ -834,11 +949,15 @@ export class CloudListener {
 
   private async ingestBlobBackedMediaItem(
     accountId: string,
+    expectedGeneration: number,
     item: CloudItem,
     payload: CloudItemPayloadV1,
     originAppInstanceId: string,
     now: number,
   ): Promise<ItemProcessOutcome> {
+    if (!(await this.isSessionStillMatching(accountId, expectedGeneration))) {
+      return { kind: "stopped" };
+    }
     const isImage =
       payload.pasteType === PasteTypeInt.IMAGE ||
       payload.blobs.some((b) => b.kind === "image");

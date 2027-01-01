@@ -78,6 +78,7 @@ import {
   type CloudContentKey,
   type CloudFailure,
   type CloudItemKind,
+  type CloudSessionSnapshot,
   type CloudSyncNotice,
   type CloudUploadTarget,
 } from "./types";
@@ -180,6 +181,8 @@ export class CloudOutbox {
 
   private activeDrain: Promise<number> | null = null;
   private rerunRequested = false;
+  private rerunAccountId: string | undefined = undefined;
+  private runGeneration = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private resetInFlightDoneForAccount: string | null = null;
 
@@ -199,8 +202,14 @@ export class CloudOutbox {
     this.onPasteDeleted = options.onPasteDeleted;
   }
 
-  /** Cancels any scheduled in-memory retry timer (IDB outbox rows remain intact). */
+  /**
+   * Cancels any active drain loop and scheduled in-memory retry timer
+   * (IDB outbox rows remain intact).
+   */
   stop(): void {
+    this.runGeneration += 1;
+    this.rerunRequested = false;
+    this.rerunAccountId = undefined;
     if (this.retryTimer !== null) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -285,13 +294,18 @@ export class CloudOutbox {
   triggerDrain(accountId?: string): Promise<number> {
     if (this.activeDrain) {
       this.rerunRequested = true;
+      this.rerunAccountId = accountId;
       return this.activeDrain;
     }
+    let nextAccountId = accountId;
     const run = (async () => {
       let total = 0;
       do {
         this.rerunRequested = false;
-        total += await this.drainDueOnce(accountId);
+        const targetAccountId = nextAccountId;
+        this.rerunAccountId = undefined;
+        total += await this.drainDueOnce(targetAccountId);
+        nextAccountId = this.rerunAccountId;
       } while (this.rerunRequested);
       return total;
     })().finally(() => {
@@ -301,34 +315,75 @@ export class CloudOutbox {
     return run;
   }
 
+  private async canProcessUploadsNow(
+    snapshot: CloudSessionSnapshot,
+  ): Promise<boolean> {
+    if (
+      snapshot.status !== "Ready" ||
+      !hasCloudEntitlement(snapshot.entitlement.plan)
+    ) {
+      return false;
+    }
+    if (this.isUploadPaused()) {
+      return false;
+    }
+    return this.isCloudSyncEnabled();
+  }
+
   /**
    * Resets interrupted `in_flight` rows once per wakeup cycle and drains all currently due
    * outbox entries for `accountId`. Exposed for deterministic Vitest tests and alarm wakeups.
    */
   async drainDueOnce(accountIdOverride?: string): Promise<number> {
+    const gen = this.runGeneration;
     const snapshot = await this.session.getSnapshot();
-    const accountId = accountIdOverride ?? snapshot.accountId;
-    if (!accountId) return 0;
+    if (this.runGeneration !== gen) return 0;
+    const activeAccountId = snapshot.accountId;
+    if (
+      !activeAccountId ||
+      (accountIdOverride !== undefined && accountIdOverride !== activeAccountId)
+    ) {
+      return 0;
+    }
     if (
       snapshot.status !== "Ready" &&
       snapshot.status !== "SignedInNoPlan"
     ) {
       return 0;
     }
+    const accountId = activeAccountId;
 
     if (this.resetInFlightDoneForAccount !== accountId) {
       await CloudSyncStore.resetInFlightToPending(accountId, this.clockMs());
+      if (this.runGeneration !== gen) return 0;
       this.resetInFlightDoneForAccount = accountId;
     }
 
     let processed = 0;
-    const syncEnabled = await this.isCloudSyncEnabled();
 
     while (true) {
+      if (this.runGeneration !== gen) {
+        return processed;
+      }
+      const loopSnap = await this.session.getSnapshot();
+      if (
+        this.runGeneration !== gen ||
+        loopSnap.accountId !== accountId ||
+        (loopSnap.status !== "Ready" && loopSnap.status !== "SignedInNoPlan")
+      ) {
+        return processed;
+      }
+
+      const allowUploads = await this.canProcessUploadsNow(loopSnap);
+      if (this.runGeneration !== gen) {
+        return processed;
+      }
+
       const due = await CloudSyncStore.listDueOutbox(
         accountId,
         this.clockMs(),
         this.config.batchSize,
+        { includeUploads: allowUploads },
       );
       if (due.length === 0) {
         break;
@@ -336,23 +391,33 @@ export class CloudOutbox {
 
       let madeProgress = false;
       for (const candidate of due) {
+        if (this.runGeneration !== gen) {
+          return processed;
+        }
         const latestSnap = await this.session.getSnapshot();
         if (
+          this.runGeneration !== gen ||
           latestSnap.accountId !== accountId ||
           (latestSnap.status !== "Ready" &&
             latestSnap.status !== "SignedInNoPlan")
         ) {
           return processed;
         }
-        const stillEntitled =
-          latestSnap.status === "Ready" &&
-          hasCloudEntitlement(latestSnap.entitlement.plan);
 
         // Explicit DELETEs may still propagate when signed in; UPLOADs require active entitlement,
         // cloud sync enabled, and no desktop conflict pause.
         if (candidate.op === "UPLOAD") {
-          if (!stillEntitled || !syncEnabled || this.isUploadPaused()) {
+          if (!(await this.canProcessUploadsNow(latestSnap))) {
+            if (allowUploads) {
+              // Upload eligibility flipped mid-batch; re-query with includeUploads=false so
+              // queued DELETEs behind paused UPLOADs are not starved.
+              madeProgress = true;
+              break;
+            }
             continue;
+          }
+          if (this.runGeneration !== gen) {
+            return processed;
           }
         }
 
@@ -365,10 +430,29 @@ export class CloudOutbox {
 
         madeProgress = true;
         processed += 1;
-        const stopBatch =
-          claimed.op === "DELETE"
-            ? await this.processDelete(claimed)
-            : await this.processUpload(claimed);
+        let stopBatch = false;
+        try {
+          stopBatch =
+            claimed.op === "DELETE"
+              ? await this.processDelete(claimed)
+              : await this.processUpload(claimed, gen);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.error(
+            `[CloudOutbox] Unexpected error processing ${claimed.op} (${claimed.pasteUuid}):`,
+            message,
+          );
+          await CloudSyncStore.markOutboxFailed(
+            claimed.accountId,
+            claimed.pasteUuid,
+            claimed.version,
+            {
+              lastError: message,
+              lastErrorCode: "unexpected_error",
+              nowMs: this.clockMs(),
+            },
+          ).catch(() => {});
+        }
         if (stopBatch) {
           return processed;
         }
@@ -379,7 +463,22 @@ export class CloudOutbox {
       }
     }
 
-    await this.scheduleNextRetryTimer(accountId);
+    if (this.runGeneration !== gen) {
+      return processed;
+    }
+    const finalSnap = await this.session.getSnapshot();
+    if (
+      this.runGeneration !== gen ||
+      finalSnap.accountId !== accountId ||
+      (finalSnap.status !== "Ready" && finalSnap.status !== "SignedInNoPlan")
+    ) {
+      return processed;
+    }
+    const includeUploadsForTimer = await this.canProcessUploadsNow(finalSnap);
+    if (this.runGeneration !== gen) {
+      return processed;
+    }
+    await this.scheduleNextRetryTimer(accountId, includeUploadsForTimer);
     return processed;
   }
 
@@ -407,7 +506,10 @@ export class CloudOutbox {
     return capped;
   }
 
-  private async scheduleNextRetryTimer(accountId: string): Promise<void> {
+  private async scheduleNextRetryTimer(
+    accountId: string,
+    includeUploads: boolean,
+  ): Promise<void> {
     if (this.retryTimer !== null) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -415,7 +517,7 @@ export class CloudOutbox {
     const rows = await CloudSyncStore.listOutboxByAccount(accountId);
     let earliest: number | null = null;
     for (const row of rows) {
-      if (row.status === "pending") {
+      if (row.status === "pending" && (includeUploads || row.op !== "UPLOAD")) {
         if (earliest === null || row.nextRetryAt < earliest) {
           earliest = row.nextRetryAt;
         }
@@ -506,7 +608,10 @@ export class CloudOutbox {
 
   // ─── UPLOAD Processing ────────────────────────────────────────────────
 
-  private async processUpload(entry: CloudOutboxEntry): Promise<boolean> {
+  private async processUpload(
+    entry: CloudOutboxEntry,
+    expectedGeneration: number,
+  ): Promise<boolean> {
     if (await CloudSyncStore.hasTombstone(entry.accountId, entry.pasteUuid)) {
       await CloudSyncStore.completeInFlight(
         entry.accountId,
@@ -586,7 +691,35 @@ export class CloudOutbox {
       }
     }
 
-    return this.executePreparedUpload(entry, paste, snapshot, contentKey);
+    // Re-check stop()/sync toggle/account switch right before sending PUT/R2 traffic.
+    const latestSnap = await this.session.getSnapshot();
+    if (
+      this.runGeneration !== expectedGeneration ||
+      latestSnap.accountId !== entry.accountId ||
+      !(await this.canProcessUploadsNow(latestSnap))
+    ) {
+      await CloudSyncStore.markOutboxRetry(
+        entry.accountId,
+        entry.pasteUuid,
+        entry.version,
+        {
+          nextRetryAt: this.clockMs(),
+          lastError: null,
+          lastErrorCode: null,
+          incrementAttempt: false,
+          nowMs: this.clockMs(),
+        },
+      );
+      return true;
+    }
+
+    return this.executePreparedUpload(
+      entry,
+      paste,
+      snapshot,
+      contentKey,
+      expectedGeneration,
+    );
   }
 
   private async loadLocalPasteForUpload(
@@ -1173,13 +1306,32 @@ export class CloudOutbox {
         true,
       );
     } catch {
-      encryptedManifest = await encryptPayloadV1(
-        contentKey.keyBytes,
-        entry.accountId,
-        { ...manifest, appearItem: undefined },
-        entry.pasteUuid,
-        true,
-      );
+      try {
+        encryptedManifest = await encryptPayloadV1(
+          contentKey.keyBytes,
+          entry.accountId,
+          { ...manifest, appearItem: undefined },
+          entry.pasteUuid,
+          true,
+        );
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Encrypted file manifest exceeds 64 KiB limit";
+        return {
+          kind: "terminal_error",
+          errorCode: "file_manifest_too_large",
+          errorMessage: message,
+          notice: {
+            kind: "item_too_large",
+            pasteUuid: entry.pasteUuid,
+            actualBytes: totalPlainBytes,
+            maxBytes: effectiveHardLimit,
+            message,
+          },
+        };
+      }
     }
 
     return {
@@ -1199,7 +1351,32 @@ export class CloudOutbox {
     paste: PasteData,
     snapshot: PersistedUploadSnapshot,
     contentKey: CloudContentKey,
+    expectedGeneration: number,
   ): Promise<boolean> {
+    const isStillAllowedToUpload = async (): Promise<boolean> => {
+      if (this.runGeneration !== expectedGeneration) return false;
+      const snap = await this.session.getSnapshot();
+      if (this.runGeneration !== expectedGeneration) return false;
+      if (snap.accountId !== entry.accountId) return false;
+      return this.canProcessUploadsNow(snap);
+    };
+
+    const requeueCancelled = async (): Promise<boolean> => {
+      await CloudSyncStore.markOutboxRetry(
+        entry.accountId,
+        entry.pasteUuid,
+        entry.version,
+        {
+          nextRetryAt: this.clockMs(),
+          lastError: null,
+          lastErrorCode: null,
+          incrementAttempt: false,
+          nowMs: this.clockMs(),
+        },
+      );
+      return true;
+    };
+
     const putRequest = {
       kind: snapshot.kind,
       keyId: snapshot.keyId,
@@ -1234,9 +1411,15 @@ export class CloudOutbox {
       round <= Math.max(1, this.config.maxBlobRetryAttempts);
       round++
     ) {
+      if (!(await isStillAllowedToUpload())) {
+        return requeueCancelled();
+      }
       let needPresignRefresh = false;
 
       for (const target of currentTargets) {
+        if (!(await isStillAllowedToUpload())) {
+          return requeueCancelled();
+        }
         const blobRef = blobRefByIdx.get(target.idx);
         if (!blobRef) continue;
         const plainBytes = await this.loadBlobSourceBytes(blobRef);
@@ -1280,6 +1463,9 @@ export class CloudOutbox {
       }
 
       if (needPresignRefresh) {
+        if (!(await isStillAllowedToUpload())) {
+          return requeueCancelled();
+        }
         const refreshed = await this.syncClient.putItem(entry.pasteUuid, putRequest);
         if (!refreshed.ok) {
           return this.handleUploadApiError(entry, paste, refreshed);
@@ -1292,6 +1478,9 @@ export class CloudOutbox {
         continue;
       }
 
+      if (!(await isStillAllowedToUpload())) {
+        return requeueCancelled();
+      }
       const completeRes = await this.syncClient.completeItem(entry.pasteUuid);
       if (completeRes.ok) {
         await this.finalizeUploadSuccess(entry, paste, snapshot.keyId, completeRes.value.seq);

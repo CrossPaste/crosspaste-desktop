@@ -8,29 +8,28 @@
  */
 
 import type { OffscreenClipboardWritePayload } from "@/shared/cloud/clipboard-echo-guard";
-import { MAX_ITEM_SIZE, MAX_OFFSCREEN_FILE_SIZE } from "@/shared/paste/limits";
+import {
+  stageLargeClipboardFile,
+  stageLargeClipboardImage,
+} from "@/shared/paste/clipboard-staging";
+import {
+  CLOUD_MAX_FILE_BYTES,
+  CLOUD_MAX_IMAGE_BYTES,
+  MAX_OFFSCREEN_FILE_SIZE,
+} from "@/shared/paste/limits";
+import type {
+  ClipboardFileInfo,
+  ClipboardResult,
+} from "@/shared/paste/paste-collector";
 import { BlobStore } from "@/shared/storage/blob-store";
 import { getHtmlBackgroundColor } from "@/shared/utils/html-color";
 
 const div = document.getElementById("clipboard-area") as HTMLDivElement;
 
-interface ClipboardFileInfo {
-  name: string;
-  size: number;
-  mimeType: string;
-  dataUrl: string | null; // base64 content, null if file exceeds size limit
-}
+const SMALL_CLIPBOARD_TIMEOUT_MS = 1_000;
+const STAGED_CLIPBOARD_TIMEOUT_MS = 15_000;
 
-interface ClipboardResult {
-  text: string | null;
-  html: string | null;
-  htmlBackgroundColor: number | null;
-  rtf: string | null;
-  imageDataUrl: string | null;
-  files: ClipboardFileInfo[] | null;
-}
-
-function readClipboard(): Promise<ClipboardResult> {
+function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardResult> {
   return new Promise((resolve) => {
     const result: ClipboardResult = {
       text: null,
@@ -38,13 +37,20 @@ function readClipboard(): Promise<ClipboardResult> {
       htmlBackgroundColor: null,
       rtf: null,
       imageDataUrl: null,
+      stagedImage: null,
       files: null,
     };
     let settled = false;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const forceStage = options?.forceStage === true;
 
     const settle = () => {
       if (settled) return;
       settled = true;
+      if (timeoutHandle !== null) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
       div.removeEventListener("paste", handlePaste);
       div.innerHTML = "";
       resolve(result);
@@ -60,9 +66,16 @@ function readClipboard(): Promise<ClipboardResult> {
       }
 
       let pending = 0;
+      let hasStagedMedia = false;
       const done = () => {
         if (--pending === 0) settle();
       };
+
+      // Pre-extract all File/Blob handles synchronously before the paste event exits,
+      // and enforce cumulative file byte caps before reading any large file into memory.
+      let totalFileBytes = 0;
+      const extractedFiles: File[] = [];
+      let extractedImage: File | null = null;
 
       for (const item of items) {
         if (item.type === "text/plain") {
@@ -86,51 +99,109 @@ function readClipboard(): Promise<ClipboardResult> {
           });
         } else if (item.type.startsWith("image/")) {
           const blob = item.getAsFile();
-          // Skip reading oversized images upfront to avoid unbounded memory / IPC allocation.
-          if (blob && blob.size <= MAX_ITEM_SIZE) {
+          if (blob && !extractedImage) {
+            extractedImage = blob;
+          }
+        } else if (item.kind === "file") {
+          const file = item.getAsFile();
+          if (file) {
+            extractedFiles.push(file);
+            totalFileBytes += file.size;
+          }
+        }
+      }
+
+      if (extractedImage) {
+        const blob = extractedImage;
+        if (blob.size <= MAX_OFFSCREEN_FILE_SIZE) {
+          pending++;
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            result.imageDataUrl = reader.result as string;
+            done();
+          };
+          reader.readAsDataURL(blob);
+        } else if (blob.size <= CLOUD_MAX_IMAGE_BYTES) {
+          hasStagedMedia = true;
+          pending++;
+          void stageLargeClipboardImage(blob, "clipboard-image.png", {
+            forceStage,
+            isCancelled: () => settled,
+          })
+            .then((staged) => {
+              if (!settled && staged) {
+                result.stagedImage = {
+                  name: "clipboard-image.png",
+                  size: blob.size,
+                  mimeType: blob.type || "image/png",
+                  contentHash: staged.contentHash,
+                  ...(staged.stagedBlobId
+                    ? { stagedBlobId: staged.stagedBlobId }
+                    : {}),
+                  ...(staged.reusedCachedHash ? { reusedCachedHash: true } : {}),
+                };
+              }
+            })
+            .catch(() => {})
+            .finally(done);
+        }
+      }
+
+      if (extractedFiles.length > 0) {
+        result.files = [];
+        const withinCloudFileCap = totalFileBytes <= CLOUD_MAX_FILE_BYTES;
+        for (const file of extractedFiles) {
+          const fileInfo: ClipboardFileInfo = {
+            name: file.name,
+            size: file.size,
+            mimeType: file.type || "application/octet-stream",
+            dataUrl: null,
+          };
+          result.files.push(fileInfo);
+          if (file.size <= MAX_OFFSCREEN_FILE_SIZE) {
             pending++;
             const reader = new FileReader();
             reader.onloadend = () => {
-              result.imageDataUrl = reader.result as string;
+              fileInfo.dataUrl = reader.result as string;
               done();
             };
-            reader.readAsDataURL(blob);
-          }
-        } else if (item.kind === "file") {
-          // Non-image file (e.g. copied from Finder)
-          const file = item.getAsFile();
-          if (file) {
-            if (!result.files) result.files = [];
-            const fileInfo: ClipboardFileInfo = {
-              name: file.name,
-              size: file.size,
-              mimeType: file.type || "application/octet-stream",
-              dataUrl: null,
-            };
-            result.files.push(fileInfo);
-            // Read content for files under the per-file offscreen limit
-            if (file.size <= MAX_OFFSCREEN_FILE_SIZE) {
-              pending++;
-              const reader = new FileReader();
-              reader.onloadend = () => {
-                fileInfo.dataUrl = reader.result as string;
-                done();
-              };
-              reader.readAsDataURL(file);
-            }
+            reader.readAsDataURL(file);
+          } else if (withinCloudFileCap && file.size <= CLOUD_MAX_FILE_BYTES) {
+            hasStagedMedia = true;
+            pending++;
+            void stageLargeClipboardFile(file, {
+              forceStage,
+              isCancelled: () => settled,
+            })
+              .then((staged) => {
+                if (!settled && staged) {
+                  fileInfo.contentHash = staged.contentHash;
+                  if (staged.stagedBlobId) {
+                    fileInfo.stagedBlobId = staged.stagedBlobId;
+                  }
+                  if (staged.reusedCachedHash) {
+                    fileInfo.reusedCachedHash = true;
+                  }
+                }
+              })
+              .catch(() => {})
+              .finally(done);
           }
         }
+      }
+
+      if (hasStagedMedia && timeoutHandle !== null) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = setTimeout(settle, STAGED_CLIPBOARD_TIMEOUT_MS);
       }
 
       if (pending === 0) settle();
     };
 
     div.addEventListener("paste", handlePaste);
+    timeoutHandle = setTimeout(settle, SMALL_CLIPBOARD_TIMEOUT_MS);
     div.focus();
     document.execCommand("paste");
-
-    // Timeout fallback
-    setTimeout(settle, 1000);
   });
 }
 
@@ -201,7 +272,9 @@ async function writeClipboard(
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "READ_CLIPBOARD") {
     void (async () => {
-      sendResponse(await readClipboard());
+      sendResponse(
+        await readClipboard({ forceStage: message.forceStage === true }),
+      );
     })();
     return true;
   }

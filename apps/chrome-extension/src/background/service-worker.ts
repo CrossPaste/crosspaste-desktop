@@ -1,12 +1,19 @@
 import { PasteStore } from "@/shared/storage/paste-store";
 import { BlobStore } from "@/shared/storage/blob-store";
 import { CrossPasteHash } from "@/shared/core";
-import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
+import {
+  MAX_ITEM_SIZE,
+  getMaxStoredPasteSize,
+} from "@/shared/paste/limits";
 import {
   computeClipboardSignature,
   extractComparablePlainText,
 } from "@/shared/paste/clipboard-signature";
-import { collectPasteItems } from "@/shared/paste/paste-collector";
+import {
+  collectPasteItems,
+  type ClipboardResult,
+  type CollectedFileBlob,
+} from "@/shared/paste/paste-collector";
 import { ingestPaste } from "@/shared/paste/paste-ingestion";
 import type { PasteData } from "@/shared/models/paste-data";
 import { PasteTypeInt } from "@/shared/models/paste-item";
@@ -221,13 +228,41 @@ async function triggerBlobDownload(params: {
   }
 }
 
-/** Store file blobs grouped by their hash, replacing stale filenames under the same hash. */
-async function storeFileBlobs(collected: {
-  hash: string;
-  fileBlobs: Array<{ name: string; dataUrl: string; hash?: string }>;
-}): Promise<void> {
+function collectStagedIdsFromResponse(response: ClipboardResult | null | undefined): string[] {
+  const ids: string[] = [];
+  if (!response) return ids;
+  if (response.stagedImage?.stagedBlobId) {
+    ids.push(response.stagedImage.stagedBlobId);
+  }
+  if (Array.isArray(response.files)) {
+    for (const f of response.files) {
+      if (f.stagedBlobId) ids.push(f.stagedBlobId);
+    }
+  }
+  return ids;
+}
+
+function responseNeedsMaterialization(response: ClipboardResult | null | undefined): boolean {
+  if (!response) return false;
+  if (response.stagedImage?.reusedCachedHash && !response.stagedImage.stagedBlobId) {
+    return true;
+  }
+  if (Array.isArray(response.files)) {
+    return response.files.some((f) => f.reusedCachedHash && !f.stagedBlobId);
+  }
+  return false;
+}
+
+/** Store file/image blobs grouped by their hash, committing any IndexedDB-staged blobs atomically. */
+async function storeFileBlobs(
+  collected: {
+    hash: string;
+    fileBlobs: CollectedFileBlob[];
+  },
+  stagedIdsToClean?: Set<string>,
+): Promise<void> {
   if (collected.fileBlobs.length === 0) return;
-  const byHash = new Map<string, Array<{ name: string; data: ArrayBuffer }>>();
+  const byHash = new Map<string, CollectedFileBlob[]>();
   for (const f of collected.fileBlobs) {
     const h = f.hash ?? collected.hash;
     let group = byHash.get(h);
@@ -235,22 +270,65 @@ async function storeFileBlobs(collected: {
       group = [];
       byHash.set(h, group);
     }
-    group.push({ name: f.name, data: dataUrlToArrayBuffer(f.dataUrl) });
+    group.push(f);
   }
-  for (const [h, files] of byHash) {
-    await BlobStore.replaceAll(h, files);
+  for (const [h, entries] of byHash) {
+    const hasStaged = entries.some((e) => Boolean(e.stagedBlobId));
+    if (hasStaged) {
+      await BlobStore.commitStaged(
+        h,
+        entries.map((e) => ({
+          name: e.name,
+          ...(e.stagedBlobId
+            ? { stageId: e.stagedBlobId }
+            : e.dataUrl
+              ? { data: dataUrlToArrayBuffer(e.dataUrl) }
+              : {}),
+        })),
+      );
+      if (stagedIdsToClean) {
+        for (const e of entries) {
+          if (e.stagedBlobId) stagedIdsToClean.delete(e.stagedBlobId);
+        }
+      }
+    } else {
+      await BlobStore.replaceAll(
+        h,
+        entries
+          .filter((e): e is CollectedFileBlob & { dataUrl: string } => Boolean(e.dataUrl))
+          .map((e) => ({ name: e.name, data: dataUrlToArrayBuffer(e.dataUrl) })),
+      );
+    }
   }
 }
 
-async function readCollectedClipboard() {
+async function readClipboardSnapshot(options?: { forceStage?: boolean }): Promise<{
+  response: ClipboardResult | null;
+  collected: ReturnType<typeof collectPasteItems>;
+}> {
   await ensureOffscreen();
-  const response = await chrome.runtime.sendMessage({ type: "READ_CLIPBOARD" });
-  return collectPasteItems(
-    response,
-    CrossPasteHash.hashText,
-    CrossPasteHash.hashBytes,
-    CrossPasteHash.hashFileBytes,
-  );
+  const response = (await chrome.runtime.sendMessage({
+    type: "READ_CLIPBOARD",
+    ...(options?.forceStage ? { forceStage: true } : {}),
+  })) as ClipboardResult | null;
+  const collected = response
+    ? collectPasteItems(
+        response,
+        CrossPasteHash.hashText,
+        CrossPasteHash.hashBytes,
+        CrossPasteHash.hashFileBytes,
+      )
+    : null;
+  return { response, collected };
+}
+
+async function readCollectedClipboard() {
+  const { response, collected } = await readClipboardSnapshot();
+  const stagedIds = collectStagedIdsFromResponse(response);
+  if (stagedIds.length > 0 && typeof BlobStore.deleteStaged === "function") {
+    await BlobStore.deleteStaged(stagedIds).catch(() => {});
+  }
+  return collected;
 }
 
 function matchesSanitizedLocalCopy(
@@ -325,11 +403,15 @@ export async function writeRemotePasteToClipboard(
 
 export async function pollClipboard(): Promise<void> {
   await withClipboardLock(async () => {
+    const stagedIdsToClean = new Set<string>();
     try {
-      const collected = await readCollectedClipboard();
+      let { response, collected } = await readClipboardSnapshot();
+      for (const id of collectStagedIdsFromResponse(response)) {
+        stagedIdsToClean.add(id);
+      }
       if (!collected) return;
 
-      const signature = computeClipboardSignature(collected);
+      let signature = computeClipboardSignature(collected);
       const [lastSignature, suppression, remoteSuppression] = await Promise.all([
         getLastSignature(),
         getLocalCopySuppression(),
@@ -372,10 +454,32 @@ export async function pollClipboard(): Promise<void> {
         }
       }
 
+      // If offscreen skipped staging because the fingerprint matched its in-memory cache
+      // (e.g. session storage was reset while offscreen stayed alive), force-stage once now.
+      if (responseNeedsMaterialization(response)) {
+        const materialized = await readClipboardSnapshot({ forceStage: true });
+        for (const id of collectStagedIdsFromResponse(materialized.response)) {
+          stagedIdsToClean.add(id);
+        }
+        if (!materialized.collected) return;
+        response = materialized.response;
+        collected = materialized.collected;
+        signature = computeClipboardSignature(collected);
+      }
+
       await setLastSignature(signature);
 
-      // Reject oversized items before writing any blobs to IndexedDB.
-      if (collected.size > MAX_ITEM_SIZE) {
+      // Keep inline IPC base64 images bounded to MAX_ITEM_SIZE (5 MiB), while IndexedDB-staged
+      // images (<= 25 MiB) and files (<= 100 MiB) use the cloud media ceiling.
+      const inlineImageOversized =
+        typeof response?.imageDataUrl === "string" &&
+        collected.pasteType === PasteTypeInt.IMAGE &&
+        collected.size > MAX_ITEM_SIZE;
+      const maxAllowedSize = getMaxStoredPasteSize({
+        remote: false,
+        pasteType: collected.pasteType,
+      });
+      if (inlineImageOversized || collected.size > maxAllowedSize) {
         return;
       }
 
@@ -399,7 +503,7 @@ export async function pollClipboard(): Promise<void> {
       };
 
       const storedId = await ingestPaste(pasteData, broadcastToSidePanel, () =>
-        storeFileBlobs(collected),
+        storeFileBlobs(collected, stagedIdsToClean),
       );
       if (storedId !== null) {
         void getCloudSyncEngine()
@@ -411,6 +515,13 @@ export async function pollClipboard(): Promise<void> {
     } catch (e) {
       console.error("[pollClipboard] error:", e);
       offscreenReady = false;
+    } finally {
+      if (
+        stagedIdsToClean.size > 0 &&
+        typeof BlobStore.deleteStaged === "function"
+      ) {
+        await BlobStore.deleteStaged([...stagedIdsToClean]).catch(() => {});
+      }
     }
   });
 }
@@ -448,6 +559,9 @@ function resumeFromDesktop(): void {
   console.log("[NativeMessaging] Desktop app disconnected, resuming extension");
   startClipboardPolling();
   broadcastToSidePanel({ type: "DESKTOP_STATUS_CHANGED", connected: false });
+  if (cloudSyncEngineInstance) {
+    void cloudSyncEngineInstance.outbox.triggerDrain().catch(() => {});
+  }
 }
 
 // ─── Cloud Session & Pure-Cloud Sync Engine ─────────────────────────────
@@ -503,6 +617,8 @@ export function getCloudSyncEngine(): CloudSyncEngine {
 // ─── Startup & MV3 Alarms Watchdog ──────────────────────────────────────
 
 let migrationPromise: Promise<void> | null = null;
+let runtimeReady = false;
+let runtimeReadyPromise: Promise<void> | null = null;
 let initialized = false;
 let initPromise: Promise<void> | null = null;
 
@@ -519,20 +635,19 @@ function ensureMigrated(): Promise<void> {
   return migrationPromise;
 }
 
-async function initialize(): Promise<void> {
-  if (initialized) return;
-  if (!initPromise) {
-    initPromise = (async () => {
+/**
+ * Restores local runtime essentials on cold Service Worker startup or alarm wakeup:
+ * storage migration, offscreen document, native host desktop-conflict detection, and
+ * clipboard polling (when Desktop is not connected).
+ */
+async function ensureRuntimeReady(): Promise<void> {
+  if (runtimeReady) return;
+  if (!runtimeReadyPromise) {
+    runtimeReadyPromise = (async () => {
       await ensureMigrated();
-      const snapshot = await getCloudSession()
-        .restoreOnWakeup()
-        .catch(() => null);
-      if (snapshot) {
-        await getCloudSyncEngine()
-          .syncLifecycleFromSession(snapshot)
-          .catch(() => {});
-      }
-      await ensureOffscreen();
+      await ensureOffscreen().catch((err) => {
+        console.warn("[initialize] ensureOffscreen failed:", err);
+      });
 
       const desktopRunning = await initNativeHost({
         onDesktopConnected: () => pauseForDesktop(),
@@ -541,6 +656,28 @@ async function initialize(): Promise<void> {
 
       if (!desktopRunning) {
         startClipboardPolling();
+      }
+      runtimeReady = true;
+    })().catch((e) => {
+      runtimeReadyPromise = null;
+      throw e;
+    });
+  }
+  await runtimeReadyPromise;
+}
+
+async function initialize(): Promise<void> {
+  if (initialized) return;
+  if (!initPromise) {
+    initPromise = (async () => {
+      await ensureRuntimeReady();
+      const snapshot = await getCloudSession()
+        .restoreOnWakeup()
+        .catch(() => null);
+      if (snapshot) {
+        await getCloudSyncEngine()
+          .syncLifecycleFromSession(snapshot)
+          .catch(() => {});
       }
       initialized = true;
     })().catch((e) => {
@@ -561,7 +698,8 @@ chrome.runtime.onStartup?.addListener(() => {
 chrome.alarms?.onAlarm.addListener((alarm) => {
   if (alarm.name === CLOUD_SYNC_WATCHDOG_ALARM) {
     void (async () => {
-      await ensureMigrated().catch(() => {});
+      // Restore native host desktop-conflict state and clipboard polling BEFORE draining outbox.
+      await ensureRuntimeReady().catch(() => {});
       await getCloudSyncEngine().onWatchdogAlarm();
     })();
   }
@@ -670,31 +808,15 @@ async function handleLocalCopyCancelled(): Promise<unknown> {
 }
 
 async function handleDeletePaste(pasteId: number): Promise<unknown> {
-  const removed =
-    typeof PasteStore.deleteByIdReturningEntry === "function"
-      ? await PasteStore.deleteByIdReturningEntry(pasteId)
-      : await (async () => {
-          const hashes = await PasteStore.deleteById(pasteId);
-          return hashes !== null
-            ? { entry: null as PasteData | null, candidateBlobHashes: hashes }
-            : null;
-        })();
-
-  if (removed !== null) {
-    const unreferenced = await PasteStore.filterUnreferencedBlobHashes(
-      removed.candidateBlobHashes,
-    );
-    for (const h of unreferenced) {
-      await BlobStore.deleteForPaste(h);
-    }
-    if (removed.entry) {
-      await getCloudSyncEngine()
-        .onUserDeletePaste(removed.entry)
-        .catch(() => {});
-    }
-    broadcastToSidePanel({ type: "PASTE_DELETED", pasteId });
+  try {
+    const deleted = await getCloudSyncEngine().deleteLocalPaste(pasteId);
+    return { success: deleted };
+  } catch (e) {
+    return {
+      success: false,
+      error: e instanceof Error ? e.message : String(e),
+    };
   }
-  return { success: removed !== null };
 }
 
 async function handleDownloadFile(

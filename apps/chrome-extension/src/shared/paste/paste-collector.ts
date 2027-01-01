@@ -2,6 +2,7 @@ import { CrossPasteHash } from "@/shared/core";
 import { PasteTypeInt } from "@/shared/models/paste-item";
 import type { PasteItem } from "@/shared/models/paste-item";
 import type { PasteCollection } from "@/shared/models/paste-data";
+import { CLOUD_MAX_FILE_BYTES, CLOUD_MAX_IMAGE_BYTES } from "./limits";
 import { detectPasteType } from "./paste-type-detector";
 import type { PasteProcessPlugin, TypedItem } from "./plugin/paste-process-plugin";
 import { RemoveHtmlImagePlugin } from "./plugin/remove-html-image-plugin";
@@ -13,6 +14,23 @@ export interface ClipboardFileInfo {
   size: number;
   mimeType: string;
   dataUrl: string | null;
+  /** Optional IndexedDB staging key for large files (> 1 MiB, <= 100 MiB). */
+  stagedBlobId?: string;
+  /** Pre-computed CrossPasteHash.hashFileBytes(bytes) for staged large files. */
+  contentHash?: string;
+  /** True when offscreen skipped re-staging because the large file matched its cached fingerprint. */
+  reusedCachedHash?: boolean;
+}
+
+export interface StagedClipboardImageInfo {
+  name: string;
+  size: number;
+  mimeType: string;
+  stagedBlobId?: string;
+  /** Pre-computed CrossPasteHash.hashBytes(bytes) matching `collectImageItem`. */
+  contentHash: string;
+  /** True when offscreen skipped re-staging because the large image matched its cached fingerprint. */
+  reusedCachedHash?: boolean;
 }
 
 export interface ClipboardResult {
@@ -21,7 +39,15 @@ export interface ClipboardResult {
   htmlBackgroundColor: number | null;
   rtf: string | null;
   imageDataUrl: string | null;
+  stagedImage?: StagedClipboardImageInfo | null;
   files: ClipboardFileInfo[] | null;
+}
+
+export interface CollectedFileBlob {
+  name: string;
+  dataUrl?: string;
+  stagedBlobId?: string;
+  hash?: string;
 }
 
 export interface CollectedPaste {
@@ -30,8 +56,8 @@ export interface CollectedPaste {
   pasteType: number;
   size: number;
   hash: string;
-  /** Files that need blob storage (name → dataUrl, optional per-item hash) */
-  fileBlobs: Array<{ name: string; dataUrl: string; hash?: string }>;
+  /** Files/images that need blob storage (inline dataUrl or IndexedDB stagedBlobId). */
+  fileBlobs: CollectedFileBlob[];
 }
 
 type HashFn = (s: string) => string;
@@ -58,18 +84,16 @@ function cmpUtf16(a: string, b: string): number {
   return 0;
 }
 
-const MAX_FILE_SIZE = 32 * 1024 * 1024; // 32MB
-
 function collectFileItems(
   files: ClipboardFileInfo[],
   hashText: HashFn,
   hashFileBytes: HashBytesFn,
-): { items: TypedItem[]; fileBlobs: Array<{ name: string; dataUrl: string; hash?: string }> } {
-  const fileBlobs: Array<{ name: string; dataUrl: string; hash?: string }> = [];
+): { items: TypedItem[]; fileBlobs: CollectedFileBlob[] } {
+  const fileBlobs: CollectedFileBlob[] = [];
   if (files.length === 0) return { items: [], fileBlobs };
 
   const totalSize = files.reduce((sum, f) => sum + f.size, 0);
-  if (totalSize > MAX_FILE_SIZE) return { items: [], fileBlobs };
+  if (totalSize > CLOUD_MAX_FILE_BYTES) return { items: [], fileBlobs };
 
   // Build fileInfoTreeMap matching CrossPaste's SingleFileInfoTree wire format:
   // { type: "file", size, hash }. Hash raw file bytes (including 0-byte files via
@@ -77,9 +101,11 @@ function collectFileItems(
   const fileInfoTreeMap: Record<string, { type: "file"; size: number; hash: string }> = {};
   for (const f of files) {
     const fileHash =
-      f.dataUrl !== null
-        ? hashFileBytes(dataUrlToBytes(f.dataUrl))
-        : hashText(`${f.name}:${f.size}`);
+      f.contentHash !== undefined && f.contentHash.length > 0
+        ? f.contentHash
+        : f.dataUrl !== null
+          ? hashFileBytes(dataUrlToBytes(f.dataUrl))
+          : hashText(`${f.name}:${f.size}`);
     fileInfoTreeMap[f.name] = {
       type: "file",
       size: f.size,
@@ -99,7 +125,9 @@ function collectFileItems(
         : hashText(sortedChildHashes.join(""));
 
   for (const f of files) {
-    if (f.dataUrl !== null) {
+    if (f.stagedBlobId) {
+      fileBlobs.push({ name: f.name, stagedBlobId: f.stagedBlobId, hash: filesHash });
+    } else if (f.dataUrl !== null) {
       fileBlobs.push({ name: f.name, dataUrl: f.dataUrl, hash: filesHash });
     }
   }
@@ -118,6 +146,28 @@ function collectFileItems(
       },
     }],
     fileBlobs,
+  };
+}
+
+function collectStagedImageItem(
+  staged: StagedClipboardImageInfo,
+): TypedItem | null {
+  if (staged.size <= 0 || staged.size > CLOUD_MAX_IMAGE_BYTES) return null;
+  const fileName = staged.name || "clipboard-image.png";
+  const mime = staged.mimeType || "image/png";
+  return {
+    pasteType: PasteTypeInt.IMAGE,
+    item: {
+      type: "images",
+      identifiers: [mime],
+      hash: staged.contentHash,
+      size: staged.size,
+      count: 1,
+      relativePathList: [fileName],
+      fileInfoTreeMap: {
+        [fileName]: { type: "file", size: staged.size, hash: staged.contentHash },
+      },
+    },
   };
 }
 
@@ -215,7 +265,7 @@ export function collectPasteItems(
   hashFileBytes: HashBytesFn = CrossPasteHash.hashFileBytes,
 ): CollectedPaste | null {
   const items: TypedItem[] = [];
-  let fileBlobs: Array<{ name: string; dataUrl: string; hash?: string }> = [];
+  let fileBlobs: CollectedFileBlob[] = [];
 
   if (result.files && result.files.length > 0) {
     const collected = collectFileItems(result.files, hashText, hashFileBytes);
@@ -228,6 +278,18 @@ export function collectPasteItems(
     // Store image data in BlobStore keyed by the image item's own hash
     // so local previews, downloads, and cloud uploads share the same lookup key.
     fileBlobs.push({ name: "clipboard-image.png", dataUrl: result.imageDataUrl, hash: imageItem.item.hash });
+  } else if (result.stagedImage) {
+    const stagedImageItem = collectStagedImageItem(result.stagedImage);
+    if (stagedImageItem) {
+      items.push(stagedImageItem);
+      if (result.stagedImage.stagedBlobId) {
+        fileBlobs.push({
+          name: result.stagedImage.name || "clipboard-image.png",
+          stagedBlobId: result.stagedImage.stagedBlobId,
+          hash: stagedImageItem.item.hash,
+        });
+      }
+    }
   }
   if (result.html) items.push(collectHtmlItem(result.html, result.htmlBackgroundColor, hashText));
   if (result.rtf) items.push(collectRtfItem(result.rtf, hashText));

@@ -13,6 +13,11 @@ import {
 import { CrossPasteHash } from "@/shared/core";
 import { BlobStore } from "@/shared/storage/blob-store";
 import { CloudSyncStore } from "@/shared/storage/cloud-sync-store";
+import {
+  clearLargeMediaFingerprintCache,
+  stageLargeClipboardFile,
+} from "@/shared/paste/clipboard-staging";
+import { collectPasteItems } from "@/shared/paste/paste-collector";
 import { CROSSPASTE_DB_NAME, closeCrossPasteDb } from "@/shared/storage/db";
 import { PasteStore } from "@/shared/storage/paste-store";
 import {
@@ -162,6 +167,9 @@ class MockCrossPasteCloudServer {
   tamperNextR2Get = false;
   plan: "none" | "cloud_monthly" = "cloud_monthly";
   presignCounter = 0;
+  putItemIds: string[] = [];
+  deleteItemIds: string[] = [];
+  onBeforePut?: (itemId: string) => Promise<void> | void;
 
   async publishRemoteItem(params: {
     itemId: string;
@@ -316,6 +324,10 @@ class MockCrossPasteCloudServer {
       if (itemMatch) {
         const itemId = decodeURIComponent(itemMatch[1]);
         if (method === "PUT") {
+          this.putItemIds.push(itemId);
+          if (this.onBeforePut) {
+            await this.onBeforePut(itemId);
+          }
           if (this.nextPutOverride) {
             const resp = this.nextPutOverride;
             this.nextPutOverride = null;
@@ -408,6 +420,7 @@ class MockCrossPasteCloudServer {
         }
 
         if (method === "DELETE") {
+          this.deleteItemIds.push(itemId);
           this.publishRemoteTombstone(itemId);
           return new Response(null, { status: 204 });
         }
@@ -493,6 +506,7 @@ function jsonRes(status: number, body: unknown, headers?: Record<string, string>
 async function createHarness(options?: {
   thumbnailEncoder?: CloudThumbnailEncoder;
   writeRemoteToClipboard?: (paste: PasteData) => Promise<void>;
+  isUploadPaused?: () => boolean;
 }) {
   const chromeEnv = installChromeMock();
   const server = new MockCrossPasteCloudServer();
@@ -626,6 +640,7 @@ async function createHarness(options?: {
     r2Client,
     thumbnailEncoder: options?.thumbnailEncoder ?? defaultThumbEncoder,
     getAppInstanceId: async () => SELF_APP_ID,
+    isUploadPaused: options?.isUploadPaused,
     outboxConfig: { initialBackoffMs: 10, maxBackoffMs: 100 },
     webSocketFactory: () => {
       const ws: CloudWebSocketLike = {
@@ -937,7 +952,7 @@ describe("Pure-cloud bidirectional clipboard sync engine integration", () => {
   });
 
   it("uploads image with inline thumbnail, previews remote thumbnail immediately, and verifies SHA-256 on on-demand R2 original download", async () => {
-    const { engine, server, chromeEnv } = await createHarness();
+    const { engine, server, chromeEnv, broadcasts } = await createHarness();
 
     // 1. Outbound image upload: thumbnailBase64 inline + original PNG in R2.
     const originalPng = new Uint8Array(64 * 1024).map((_, i) => (i * 31) & 0xff);
@@ -1055,6 +1070,7 @@ describe("Pure-cloud bidirectional clipboard sync engine integration", () => {
     expect((await PasteStore.getByUuid(inUuid))?.cloudBlobs?.[0].status).toBe("downloaded");
     expect(chromeEnv.downloads).toHaveLength(1);
     expect(chromeEnv.downloads[0].filename).toBe("shot.png");
+    expect(broadcasts).toContainEqual({ type: "BLOBS_READY", hash: remoteImgHash });
 
     // 5. Pixel-bomb PNG header (> MAX_IMAGE_PIXELS) is detected before full pixel decode.
     const bombPng = new Uint8Array(24);
@@ -1507,6 +1523,229 @@ describe("Pure-cloud bidirectional clipboard sync engine integration", () => {
     await new Promise((r) => setTimeout(r, 25));
     await engine.outbox.drainDueOnce(ACCOUNT_ID);
     expect(server.items.get(retryUuid)?.seq).toBeGreaterThan(0);
+
+    engine.stop();
+  });
+
+  it("hardens account isolation, sync-off stop mid-batch, paused-upload DELETE progress, oversized file manifest recovery, staged 2 MiB capture, and atomic delete", async () => {
+    clearLargeMediaFingerprintCache();
+    let uploadsPaused = false;
+    const { engine, server } = await createHarness({
+      isUploadPaused: () => uploadsPaused,
+    });
+
+    const createLocalText = async (text: string) => {
+      const uuid = generateUuidV7();
+      const hash = CrossPasteHash.hashText(text);
+      const id = await PasteStore.createPasteData({
+        id: Date.now(),
+        appInstanceId: SELF_APP_ID,
+        pasteUuid: uuid,
+        remote: false,
+        favorite: false,
+        pasteAppearItem: {
+          type: PasteType.TEXT,
+          identifiers: ["text/plain"],
+          hash,
+          size: text.length,
+          text,
+        },
+        pasteCollection: { pasteItems: [] },
+        pasteType: PasteTypeInt.TEXT,
+        source: "Chrome",
+        size: text.length,
+        hash,
+        pasteState: PasteState.LOADED,
+        receivedAt: Date.now(),
+      });
+      return { id: id!, uuid };
+    };
+
+    // 1. Account mismatch in listener catchUpOnce never touches another account's cursor or tombstones.
+    const foreignTombUuid = generateUuidV7();
+    server.publishRemoteTombstone(foreignTombUuid);
+    const foreignRes = await engine.listener.catchUpOnce(false, "acct-other-999");
+    expect(foreignRes.status).toBe("stopped");
+    expect(await CloudSyncStore.getSyncState("acct-other-999")).toBeNull();
+    expect(await CloudSyncStore.hasTombstone("acct-other-999", foreignTombUuid)).toBe(false);
+
+    // 2. Disabling cloud sync + calling outbox.stop() during PUT #1 prevents PUT #2 from being sent.
+    const itemA = await createLocalText("first-before-toggle-off");
+    const itemB = await createLocalText("second-must-not-upload");
+    await CloudSyncStore.enqueueUpload({ accountId: ACCOUNT_ID, pasteUuid: itemA.uuid, localPasteId: itemA.id });
+    await CloudSyncStore.enqueueUpload({ accountId: ACCOUNT_ID, pasteUuid: itemB.uuid, localPasteId: itemB.id });
+
+    server.onBeforePut = async (id) => {
+      if (id === itemA.uuid) {
+        await engine.updateSettings({ enableCloudSync: false });
+        engine.outbox.stop();
+      }
+    };
+    await engine.outbox.drainDueOnce(ACCOUNT_ID);
+    server.onBeforePut = undefined;
+    expect(server.putItemIds).toEqual([itemA.uuid]);
+    expect(server.putItemIds).not.toContain(itemB.uuid);
+
+    // Re-enable sync and flush itemB.
+    await engine.updateSettings({ enableCloudSync: true });
+    await engine.outbox.triggerDrain(ACCOUNT_ID);
+    expect(server.putItemIds).toContain(itemB.uuid);
+
+    // 3. Atomic local delete deletes paste row, records tombstone, and enqueues DELETE in one transaction.
+    const toDelete = await createLocalText("delete-atomically");
+    const deleted = await engine.deleteLocalPaste(toDelete.id);
+    expect(deleted).toBe(true);
+    expect(await PasteStore.getById(toDelete.id)).toBeUndefined();
+    expect(await CloudSyncStore.hasTombstone(ACCOUNT_ID, toDelete.uuid)).toBe(true);
+
+    // 4. Paused uploads (> batchSize=20) NEVER starve queued DELETEs or spin retry timers.
+    uploadsPaused = true;
+    const pausedUuids: string[] = [];
+    for (let i = 0; i < 25; i++) {
+      const local = await createLocalText(`paused-item-${i}`);
+      pausedUuids.push(local.uuid);
+      await CloudSyncStore.enqueueUpload({
+        accountId: ACCOUNT_ID,
+        pasteUuid: local.uuid,
+        localPasteId: local.id,
+        nowMs: 1000 + i,
+      });
+    }
+    const delBehindPaused = generateUuidV7();
+    await CloudSyncStore.recordLocalDeleteAndEnqueue(ACCOUNT_ID, delBehindPaused, 5000);
+    server.putItemIds = [];
+    server.deleteItemIds = [];
+
+    const processedWhilePaused = await engine.outbox.drainDueOnce(ACCOUNT_ID);
+    expect(processedWhilePaused).toBeGreaterThanOrEqual(1);
+    expect(server.deleteItemIds).toContain(delBehindPaused);
+    expect(server.putItemIds).toHaveLength(0);
+
+    // Clear the 25 paused items before testing subsequent scenarios.
+    for (const u of pausedUuids) {
+      await CloudSyncStore.recordLocalDeleteAndEnqueue(ACCOUNT_ID, u);
+    }
+    await engine.outbox.drainDueOnce(ACCOUNT_ID);
+    uploadsPaused = false;
+
+    // 5. Real 2 MiB File -> stageLargeClipboardFile -> fingerprint cache hit -> BlobStore.commitStaged -> R2 upload.
+    const twoMbBytes = new Uint8Array(2 * 1024 * 1024);
+    for (let i = 0; i < twoMbBytes.length; i += 4096) {
+      twoMbBytes[i] = (i >>> 12) & 0xff;
+    }
+    const realFile = new File([twoMbBytes], "bundle-2mb.bin", {
+      type: "application/octet-stream",
+      lastModified: 1_700_000_000_000,
+    });
+    const stagedFirst = await stageLargeClipboardFile(realFile);
+    expect(stagedFirst?.stagedBlobId).toBeTruthy();
+    const stagedSecond = await stageLargeClipboardFile(realFile);
+    expect(stagedSecond?.reusedCachedHash).toBe(true);
+    expect(stagedSecond?.stagedBlobId).toBeUndefined();
+    expect(stagedSecond?.contentHash).toBe(stagedFirst!.contentHash);
+
+    const collected2Mb = collectPasteItems({
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: [
+        {
+          name: realFile.name,
+          size: realFile.size,
+          mimeType: realFile.type,
+          dataUrl: null,
+          stagedBlobId: stagedFirst!.stagedBlobId,
+          contentHash: stagedFirst!.contentHash,
+        },
+      ],
+    });
+    expect(collected2Mb).not.toBeNull();
+    const stagedUuid = generateUuidV7();
+    const stagedPasteId = await PasteStore.createPasteData({
+      id: Date.now(),
+      appInstanceId: SELF_APP_ID,
+      pasteUuid: stagedUuid,
+      remote: false,
+      favorite: false,
+      pasteAppearItem: collected2Mb!.pasteAppearItem,
+      pasteCollection: collected2Mb!.pasteCollection,
+      pasteType: collected2Mb!.pasteType,
+      source: "Chrome",
+      size: collected2Mb!.size,
+      hash: collected2Mb!.hash,
+      pasteState: PasteState.LOADED,
+      receivedAt: Date.now(),
+    });
+    expect(stagedPasteId).not.toBeNull();
+    await BlobStore.commitStaged(collected2Mb!.hash, [
+      { name: "bundle-2mb.bin", stageId: stagedFirst!.stagedBlobId },
+    ]);
+    await CloudSyncStore.enqueueUpload({
+      accountId: ACCOUNT_ID,
+      pasteUuid: stagedUuid,
+      localPasteId: stagedPasteId!,
+    });
+    await engine.outbox.drainDueOnce(ACCOUNT_ID);
+    expect(server.items.get(stagedUuid)?.seq).toBeGreaterThan(0);
+
+    // 6. Oversized multi-file manifest (> 64 KiB even after stripping appearItem) transitions
+    //    cleanly to `failed` (never stuck in `in_flight`) and does NOT block the next item!
+    const manyFileNames: string[] = [];
+    const manyHash = "many-long-files-hash";
+    const fileTree: Record<string, { type: "file"; size: number; hash: string }> = {};
+    const tinyBuf = new Uint8Array([1]).buffer;
+    for (let i = 0; i < 220; i++) {
+      const name = `very-long-directory-segment-name-for-manifest-overflow-test-${String(i).padStart(4, "0")}-${"x".repeat(120)}.txt`;
+      manyFileNames.push(name);
+      fileTree[name] = { type: "file", size: 1, hash: `fh-${i}` };
+      await BlobStore.put(manyHash, name, tinyBuf);
+    }
+    const hugeManifestUuid = generateUuidV7();
+    const hugeManifestId = await PasteStore.createPasteData({
+      id: Date.now(),
+      appInstanceId: SELF_APP_ID,
+      pasteUuid: hugeManifestUuid,
+      remote: false,
+      favorite: false,
+      pasteAppearItem: {
+        type: PasteType.FILE,
+        identifiers: manyFileNames.map(() => "text/plain"),
+        hash: manyHash,
+        size: manyFileNames.length,
+        count: manyFileNames.length,
+        relativePathList: manyFileNames,
+        fileInfoTreeMap: fileTree,
+      },
+      pasteCollection: { pasteItems: [] },
+      pasteType: PasteTypeInt.FILE,
+      source: "Chrome",
+      size: manyFileNames.length,
+      hash: manyHash,
+      pasteState: PasteState.LOADED,
+      receivedAt: Date.now(),
+    });
+    const siblingAfterHuge = await createLocalText("sibling-still-uploads");
+    await CloudSyncStore.enqueueUpload({
+      accountId: ACCOUNT_ID,
+      pasteUuid: hugeManifestUuid,
+      localPasteId: hugeManifestId!,
+      nowMs: Date.now() - 10,
+    });
+    await CloudSyncStore.enqueueUpload({
+      accountId: ACCOUNT_ID,
+      pasteUuid: siblingAfterHuge.uuid,
+      localPasteId: siblingAfterHuge.id,
+      nowMs: Date.now(),
+    });
+
+    await engine.outbox.drainDueOnce(ACCOUNT_ID);
+    const outboxAfterHuge = await CloudSyncStore.listOutboxByAccount(ACCOUNT_ID);
+    const hugeEntry = outboxAfterHuge.find((r) => r.pasteUuid === hugeManifestUuid);
+    expect(hugeEntry?.status).toBe("failed");
+    expect(hugeEntry?.lastErrorCode).toBe("file_manifest_too_large");
+    expect(server.items.get(siblingAfterHuge.uuid)?.seq).toBeGreaterThan(0);
 
     engine.stop();
   });

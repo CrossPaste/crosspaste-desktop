@@ -1,6 +1,7 @@
 const NATIVE_HOST_NAME = "com.crosspaste.desktop";
 const RECONNECT_BASE_MS = 10_000;
 const RECONNECT_MAX_MS = 60_000;
+const INITIAL_PROBE_TIMEOUT_MS = 1_500;
 
 type NativeHostCallbacks = {
   onDesktopConnected: () => void;
@@ -9,6 +10,7 @@ type NativeHostCallbacks = {
 
 let port: chrome.runtime.Port | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let initialProbeTimer: ReturnType<typeof setTimeout> | null = null;
 let callbacks: NativeHostCallbacks | null = null;
 let desktopConnected = false;
 let initialResolve: ((connected: boolean) => void) | null = null;
@@ -18,10 +20,25 @@ export function isDesktopConnected(): boolean {
   return desktopConnected;
 }
 
+function settleInitialProbe(connected: boolean): void {
+  if (initialProbeTimer !== null) {
+    clearTimeout(initialProbeTimer);
+    initialProbeTimer = null;
+  }
+  if (initialResolve) {
+    const resolve = initialResolve;
+    initialResolve = null;
+    resolve(connected);
+  }
+}
+
 export function initNativeHost(cbs: NativeHostCallbacks): Promise<boolean> {
   callbacks = cbs;
   return new Promise((resolve) => {
     initialResolve = resolve;
+    initialProbeTimer = setTimeout(() => {
+      settleInitialProbe(desktopConnected);
+    }, INITIAL_PROBE_TIMEOUT_MS);
     attemptConnect();
   });
 }
@@ -34,10 +51,7 @@ function attemptConnect(): void {
       if (!desktopConnected) {
         desktopConnected = true;
         reconnectDelay = RECONNECT_BASE_MS;
-        if (initialResolve) {
-          initialResolve(true);
-          initialResolve = null;
-        }
+        settleInitialProbe(true);
         callbacks?.onDesktopConnected();
       }
     });
@@ -50,8 +64,7 @@ function attemptConnect(): void {
       console.log(`[NativeMessaging] disconnected: ${reason}`);
       port = null;
       if (initialResolve) {
-        initialResolve(false);
-        initialResolve = null;
+        settleInitialProbe(false);
       } else if (desktopConnected) {
         desktopConnected = false;
         callbacks?.onDesktopDisconnected();
@@ -60,10 +73,7 @@ function attemptConnect(): void {
     });
   } catch (e) {
     console.log("[NativeMessaging] connectNative failed:", e);
-    if (initialResolve) {
-      initialResolve(false);
-      initialResolve = null;
-    }
+    settleInitialProbe(false);
     scheduleReconnect();
   }
 }

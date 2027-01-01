@@ -25,10 +25,10 @@ export async function downloadPasteFiles(
     (data.cloudBlobs?.some((b) => b.kind !== "payload") ?? false);
 
   let targetNames: string[];
-  if (availableFileNames !== undefined && availableFileNames.length > 0) {
-    targetNames = [...availableFileNames];
-  } else if (hasCloudBlobs) {
+  if (hasCloudBlobs) {
     targetNames = [...allNames];
+  } else if (availableFileNames !== undefined && availableFileNames.length > 0) {
+    targetNames = [...availableFileNames];
   } else if (availableFileNames !== undefined) {
     targetNames = [];
   } else if (chrome?.runtime?.id === "marketing-mode") {

@@ -14,6 +14,7 @@
 import type { PasteData } from "@/shared/models/paste-data";
 import type { CloudBlobKind } from "@/shared/cloud/payload";
 import type { CloudDevice, CloudItemKind } from "@/shared/cloud/types";
+import { isValidCloudItemId } from "@/shared/cloud/uuidv7";
 import {
   openCrossPasteDb,
   STORE_CLOUD_DEVICES,
@@ -104,6 +105,13 @@ export interface RemoteTombstoneApplyResult {
   deletedLocalPasteId: number | null;
   candidateBlobHashes: string[];
   lastSeq: number;
+}
+
+export interface AtomicLocalDeleteResult {
+  entry: PasteData;
+  candidateBlobHashes: string[];
+  cloudDeleteAccountId: string | null;
+  cloudOutboxEntry: CloudOutboxEntry | null;
 }
 
 export function compositeCloudKey(accountId: string, id: string): string {
@@ -391,6 +399,93 @@ export const CloudSyncStore = {
   },
 
   /**
+   * Atomically deletes a local `pastes` row AND, when the row is associated with a signed-in
+   * cloud account, records the local tombstone and enqueues a `DELETE` outbox entry within ONE
+   * IndexedDB readwrite transaction. If the transaction fails, the local paste row remains intact
+   * and no partial delete occurs.
+   */
+  async deleteLocalPasteAtomically(params: {
+    pasteId: number;
+    activeAccountId?: string | null;
+    nowMs?: number;
+  }): Promise<AtomicLocalDeleteResult | null> {
+    const now = params.nowMs ?? Date.now();
+    const activeAcc = (params.activeAccountId ?? "").trim();
+
+    const db = await openCrossPasteDb();
+    const tx = db.transaction(
+      [STORE_PASTES, STORE_CLOUD_TOMBSTONES, STORE_CLOUD_OUTBOX],
+      "readwrite",
+    );
+    const pasteStore = tx.objectStore(STORE_PASTES);
+    const tombStore = tx.objectStore(STORE_CLOUD_TOMBSTONES);
+    const outboxStore = tx.objectStore(STORE_CLOUD_OUTBOX);
+
+    const entry = (await pasteStore.get(params.pasteId)) as PasteData | undefined;
+    if (!entry) {
+      await tx.done;
+      return null;
+    }
+
+    const candidateBlobHashes = collectPasteBlobHashes(entry);
+    await pasteStore.delete(params.pasteId);
+
+    let cloudDeleteAccountId: string | null = null;
+    let cloudOutboxEntry: CloudOutboxEntry | null = null;
+    const pasteUuid = entry.pasteUuid?.trim() ?? "";
+    const entryAccountId = entry.cloudAccountId?.trim() ?? "";
+    // Only propagate DELETE when signed in AND the item belongs to the active account
+    // (either unattributed local paste captured under the active account, or bound to it).
+    const targetAccountId =
+      activeAcc.length > 0 &&
+      (entryAccountId.length === 0 || entryAccountId === activeAcc)
+        ? activeAcc
+        : "";
+
+    if (targetAccountId && isValidCloudItemId(pasteUuid)) {
+      const key = compositeCloudKey(targetAccountId, pasteUuid);
+      const prevTomb = (await tombStore.get(key)) as
+        | CloudTombstoneRecord
+        | undefined;
+      await tombStore.put({
+        key,
+        accountId: targetAccountId,
+        pasteUuid,
+        deletedAt: Math.max(prevTomb?.deletedAt ?? 0, now),
+      } satisfies CloudTombstoneRecord);
+
+      const existing = (await outboxStore.get(key)) as
+        | CloudOutboxEntry
+        | undefined;
+      cloudOutboxEntry = {
+        key,
+        accountId: targetAccountId,
+        pasteUuid,
+        itemId: pasteUuid,
+        op: "DELETE",
+        status: "pending",
+        version: (existing?.version ?? 0) + 1,
+        attempts: 0,
+        nextRetryAt: now,
+        lastError: null,
+        lastErrorCode: null,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      await outboxStore.put(cloudOutboxEntry);
+      cloudDeleteAccountId = targetAccountId;
+    }
+
+    await tx.done;
+    return {
+      entry,
+      candidateBlobHashes,
+      cloudDeleteAccountId,
+      cloudOutboxEntry,
+    };
+  },
+
+  /**
    * Resets any `in_flight` rows interrupted by Service Worker suspension/crash back to `pending`.
    */
   async resetInFlightToPending(
@@ -433,9 +528,11 @@ export const CloudSyncStore = {
     accountId: string,
     nowMs: number = Date.now(),
     limit = 20,
+    options?: { includeUploads?: boolean },
   ): Promise<CloudOutboxEntry[]> {
     const acc = accountId.trim();
     if (!acc) return [];
+    const includeUploads = options?.includeUploads ?? true;
     const db = await openCrossPasteDb();
     const tx = db.transaction(STORE_CLOUD_OUTBOX, "readonly");
     const index = tx.store.index("by_account_nextRetry");
@@ -444,7 +541,10 @@ export const CloudSyncStore = {
     let cursor = await index.openCursor(range);
     while (cursor && due.length < limit) {
       const entry = cursor.value as CloudOutboxEntry;
-      if (entry.status === "pending") {
+      if (
+        entry.status === "pending" &&
+        (includeUploads || entry.op !== "UPLOAD")
+      ) {
         due.push(entry);
       }
       cursor = await cursor.continue();

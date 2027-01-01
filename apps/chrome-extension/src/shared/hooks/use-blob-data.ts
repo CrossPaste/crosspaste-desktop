@@ -3,8 +3,11 @@ import { BlobStore } from "@/shared/storage/blob-store";
 
 let bridgeInitialized = false;
 
-function initChromeMessageBridge() {
+export function ensureBlobReadyBridge() {
   if (bridgeInitialized) return;
+  if (typeof chrome === "undefined" || !chrome.runtime?.onMessage?.addListener) {
+    return;
+  }
   bridgeInitialized = true;
   chrome.runtime.onMessage.addListener((message: Record<string, unknown>) => {
     if (message.type === "BLOBS_READY" && typeof message.hash === "string") {
@@ -20,7 +23,7 @@ export function useBlobData(
   const [data, setData] = useState<ArrayBuffer | undefined>(undefined);
 
   useEffect(() => {
-    initChromeMessageBridge();
+    ensureBlobReadyBridge();
   }, []);
 
   useEffect(() => {

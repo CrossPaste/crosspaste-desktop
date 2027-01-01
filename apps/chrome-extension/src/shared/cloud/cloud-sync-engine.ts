@@ -11,10 +11,12 @@
  */
 
 import type { PasteData } from "@/shared/models/paste-data";
+import { BlobStore } from "@/shared/storage/blob-store";
 import {
   CloudSyncStore,
   type CloudDeviceRecord,
 } from "@/shared/storage/cloud-sync-store";
+import { PasteStore } from "@/shared/storage/paste-store";
 import { CLOUD_API_BASE_URL } from "./auth-client";
 import {
   CloudBlobDownloader,
@@ -148,6 +150,7 @@ export class CloudSyncEngine {
 
   private readonly onBroadcast?: (message: unknown) => void;
   private readonly clockMs: () => number;
+  private activeAccountId: string | null = null;
 
   constructor(options: CloudSyncEngineOptions) {
     this.session = options.session;
@@ -170,6 +173,7 @@ export class CloudSyncEngine {
       r2Client: this.r2Client,
       clockMs: this.clockMs,
       triggerBrowserDownload: options.triggerBrowserDownload,
+      onBlobsReady: (hash) => broadcast({ type: "BLOBS_READY", hash }),
       onPasteUpdated: () => broadcast({ type: "PASTE_UPDATED" }),
       onPasteDeleted: (pasteId) =>
         broadcast({ type: "PASTE_DELETED", pasteId }),
@@ -244,11 +248,21 @@ export class CloudSyncEngine {
       snapshot.accountId !== null;
 
     if (!isSignedIn || !snapshot.accountId) {
+      this.activeAccountId = null;
       this.link.stop();
       this.outbox.stop();
+      this.listener.stop();
       await this.clearWatchdogAlarm();
       return;
     }
+
+    // Cancel any previous account's in-flight listener/outbox work before binding the new account.
+    if (this.activeAccountId && this.activeAccountId !== snapshot.accountId) {
+      this.link.stop();
+      this.outbox.stop();
+      this.listener.stop();
+    }
+    this.activeAccountId = snapshot.accountId;
 
     const isEntitled =
       snapshot.status === "Ready" &&
@@ -270,6 +284,7 @@ export class CloudSyncEngine {
     } else {
       this.link.stop();
       this.outbox.stop();
+      this.listener.stop();
       await this.clearWatchdogAlarm();
     }
   }
@@ -288,11 +303,20 @@ export class CloudSyncEngine {
       !snapshot.accountId ||
       (snapshot.status !== "Ready" && snapshot.status !== "SignedInNoPlan")
     ) {
+      this.activeAccountId = null;
       this.link.stop();
       this.outbox.stop();
+      this.listener.stop();
       await this.clearWatchdogAlarm();
       return;
     }
+
+    if (this.activeAccountId && this.activeAccountId !== snapshot.accountId) {
+      this.link.stop();
+      this.outbox.stop();
+      this.listener.stop();
+    }
+    this.activeAccountId = snapshot.accountId;
 
     this.link.ensureConnected(snapshot.accountId);
 
@@ -302,12 +326,50 @@ export class CloudSyncEngine {
     ) {
       await this.listener.catchUpOnce(false, snapshot.accountId);
     }
-    await this.outbox.drainDueOnce(snapshot.accountId);
+    await this.outbox.triggerDrain(snapshot.accountId);
   }
 
   /** Enqueues a newly captured local paste (`remote !== true`) for cloud upload. */
   async onLocalPasteCaptured(paste: PasteData): Promise<void> {
     await this.outbox.enqueueLocalPaste(paste);
+  }
+
+  /**
+   * Atomically deletes a local paste row along with its cloud tombstone + DELETE outbox
+   * entry in a single IndexedDB transaction, cleans up unreferenced blobs only after commit,
+   * and triggers background DELETE draining. Throws if the atomic IDB transaction fails.
+   */
+  async deleteLocalPaste(pasteId: number): Promise<boolean> {
+    const snapshot = await this.session.getSnapshot();
+    const activeAccountId =
+      snapshot.accountId &&
+      (snapshot.status === "Ready" || snapshot.status === "SignedInNoPlan")
+        ? snapshot.accountId
+        : null;
+
+    const removed = await CloudSyncStore.deleteLocalPasteAtomically({
+      pasteId,
+      activeAccountId,
+      nowMs: this.clockMs(),
+    });
+    if (!removed) {
+      return false;
+    }
+
+    if (removed.candidateBlobHashes.length > 0) {
+      const unreferenced = await PasteStore.filterUnreferencedBlobHashes(
+        removed.candidateBlobHashes,
+      );
+      for (const h of unreferenced) {
+        await BlobStore.deleteForPaste(h);
+      }
+    }
+
+    if (removed.cloudDeleteAccountId && removed.cloudOutboxEntry) {
+      void this.outbox.triggerDrain(removed.cloudDeleteAccountId);
+    }
+    this.onBroadcast?.({ type: "PASTE_DELETED", pasteId });
+    return true;
   }
 
   /** Propagates an explicit user delete via local tombstone + `DELETE /v1/items/{pasteUuid}`. */
@@ -344,7 +406,7 @@ export class CloudSyncEngine {
     ) {
       catchUp = await this.listener.catchUpOnce(false, snapshot.accountId);
     }
-    const outboxProcessed = await this.outbox.drainDueOnce(snapshot.accountId);
+    const outboxProcessed = await this.outbox.triggerDrain(snapshot.accountId);
     void this.refreshAndStoreDevices(snapshot.accountId);
     return { catchUp, outboxProcessed };
   }
@@ -414,8 +476,10 @@ export class CloudSyncEngine {
   }
 
   stop(): void {
+    this.activeAccountId = null;
     this.link.stop();
     this.outbox.stop();
+    this.listener.stop();
   }
 
   private async onLinkConnected(accountId: string): Promise<void> {

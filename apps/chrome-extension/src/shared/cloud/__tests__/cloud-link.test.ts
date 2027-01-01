@@ -9,6 +9,7 @@ import {
   InMemoryDeviceKeyStore,
   PING_FRAME,
   PONG_FRAME,
+  WS_CLOSE_CLIENT_HEARTBEAT_TIMEOUT,
   WS_CLOSE_DEVICE_REVOKED,
   WS_READY_CONNECTING,
   WS_READY_OPEN,
@@ -40,6 +41,13 @@ class FakeWebSocket implements CloudWebSocketLike {
   }
 
   close(code?: number, reason?: string): void {
+    // Enforce WHATWG WebSocket client close code validation (matching real Chromium).
+    if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999)) {
+      throw new DOMException(
+        `Invalid WebSocket client close code: ${code}`,
+        "InvalidAccessError",
+      );
+    }
     this.closedWith = { code, reason };
     this.readyState = 3;
     this.onclose?.({ code: code ?? 1000, reason: reason ?? "", wasClean: true });
@@ -259,9 +267,10 @@ describe("CloudLink MV3 WebSocket lifecycle, heartbeats, 401 refresh, and revoca
     await vi.advanceTimersByTimeAsync(5_000);
     expect(link.getState()).toBe("connected");
 
-    // Next 25s ping receives NO pong -> tears down after 5s and reconnects after 1s backoff.
+    // Next 25s ping receives NO pong -> tears down with browser-legal close code 4000 and reconnects after 1s backoff.
     await vi.advanceTimersByTimeAsync(20_000);
     await vi.advanceTimersByTimeAsync(5_000);
+    expect(sockets[0].closedWith?.code).toBe(WS_CLOSE_CLIENT_HEARTBEAT_TIMEOUT);
     expect(sockets[0].closedWith?.reason).toBe("heartbeat_timeout");
     expect(link.getState()).toBe("disconnected");
 
@@ -319,5 +328,64 @@ describe("CloudLink MV3 WebSocket lifecycle, heartbeats, 401 refresh, and revoca
     // Advancing timers must NOT open any further sockets.
     await vi.advanceTimersByTimeAsync(120_000);
     expect(sockets).toHaveLength(2);
+  });
+
+  it("limits handshake token refresh to one immediate retry per disconnect cycle and backs off on consecutive failures", async () => {
+    const { session, authClient } = await createReadySession();
+    const sockets: FakeWebSocket[] = [];
+
+    const link = new CloudLink({
+      session,
+      config: { initialBackoffMs: 1_000, maxBackoffMs: 10_000 },
+      jitterFn: () => 0,
+      webSocketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    link.start("acc-1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(1);
+
+    // 1st handshake failure -> triggers exactly one forced device-token refresh + immediate retry.
+    sockets[0].simulateClose(1006, "", false);
+    await flushAsyncWork();
+    await vi.waitFor(() => {
+      expect(authClient.deviceToken).toHaveBeenCalledTimes(1);
+      expect(sockets).toHaveLength(2);
+    });
+
+    // 2nd consecutive handshake failure (never opened) -> MUST NOT refresh again or reconnect immediately.
+    sockets[1].simulateClose(1006, "", false);
+    await flushAsyncWork();
+    expect(authClient.deviceToken).toHaveBeenCalledTimes(1);
+    expect(sockets).toHaveLength(2);
+
+    // Still waiting during initial 1000ms backoff window.
+    await vi.advanceTimersByTimeAsync(900);
+    expect(sockets).toHaveLength(2);
+    expect(authClient.deviceToken).toHaveBeenCalledTimes(1);
+
+    // After 1000ms backoff expires -> 3rd socket opens using cached fresh token; if it also fails,
+    // next delay doubles to 2000ms with zero additional token refresh loop.
+    await vi.advanceTimersByTimeAsync(150);
+    await vi.waitFor(() => {
+      expect(sockets).toHaveLength(3);
+    });
+    expect(authClient.deviceToken).toHaveBeenCalledTimes(1);
+
+    sockets[2].simulateClose(1006, "", false);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(sockets).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(600);
+    await vi.waitFor(() => {
+      expect(sockets).toHaveLength(4);
+    });
+    expect(authClient.deviceToken).toHaveBeenCalledTimes(1);
+
+    link.stop();
   });
 });

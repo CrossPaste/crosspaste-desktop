@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PasteState, type PasteData } from "@/shared/models/paste-data";
 import { PasteType, PasteTypeInt } from "@/shared/models/paste-item";
-import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
+import { CLOUD_MAX_FILE_BYTES } from "@/shared/paste/limits";
 
 interface StoredRow extends PasteData {
   _id: number;
@@ -182,7 +182,7 @@ describe("ingestPaste deduplication, eviction, and blob safety", () => {
     const storeBlobs = vi.fn(async () => {});
 
     const id = await ingestPaste(
-      makeFilePaste("h-big", "huge.png", 1000, MAX_ITEM_SIZE + 1),
+      makeFilePaste("h-big", "huge.png", 1000, CLOUD_MAX_FILE_BYTES + 1),
       broadcast,
       storeBlobs,
     );
