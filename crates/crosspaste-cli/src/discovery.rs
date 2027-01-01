@@ -567,7 +567,11 @@ pub fn launch_app(gui_environment: bool) -> bool {
 fn normalize_windows_spawn_path(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        if rest.len() > 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest.len() > 4
+            && rest
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
             format!(r"\\{}", &rest[4..])
         } else if rest.len() >= 3
             && rest.as_bytes()[0].is_ascii_alphabetic()
@@ -793,9 +797,23 @@ mod tests {
             normalize_windows_spawn_path(Path::new(r"\\?\C:\Program Files\测试\CrossPaste.exe")),
             PathBuf::from(r"C:\Program Files\测试\CrossPaste.exe")
         );
+        // Non-ASCII first directory component right after `<drive>:\` (byte index 3..4 sits
+        // inside a multi-byte UTF-8 character and must never panic).
+        assert_eq!(
+            normalize_windows_spawn_path(Path::new(r"\\?\D:\应用\CrossPaste.exe")),
+            PathBuf::from(r"D:\应用\CrossPaste.exe")
+        );
+        assert_eq!(
+            normalize_windows_spawn_path(Path::new(r"\\?\C:\équipe\CrossPaste.exe")),
+            PathBuf::from(r"C:\équipe\CrossPaste.exe")
+        );
         assert_eq!(
             normalize_windows_spawn_path(Path::new(r"\\?\UNC\server\share\CrossPaste.exe")),
             PathBuf::from(r"\\server\share\CrossPaste.exe")
+        );
+        assert_eq!(
+            normalize_windows_spawn_path(Path::new(r"\\?\Unc\服务器\共享\CrossPaste.exe")),
+            PathBuf::from(r"\\服务器\共享\CrossPaste.exe")
         );
         let volume = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\CrossPaste.exe");
         assert_eq!(normalize_windows_spawn_path(volume), volume);

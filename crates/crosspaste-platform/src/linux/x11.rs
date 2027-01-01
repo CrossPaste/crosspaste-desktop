@@ -56,41 +56,102 @@ const SERVER_TIMESTAMP_TIMEOUT: Duration = Duration::from_millis(150);
 /// Maximum number of in-flight `ClearSelection` XFixes echo timestamps retained in FIFO order.
 const MAX_PENDING_X11_CLEAR_ECHOES: usize = 32;
 
-/// Tracks X server timestamps of our own `SetSelectionOwner(NONE, CLIPBOARD, ts)` calls so
-/// asynchronous `XFixesSelectionNotify(owner == NONE)` echoes are suppressed even when a
-/// subsequent `WriteSelection` runs before the clear echo arrives on the X11 socket.
+/// Tracks X server timestamps of our own `SetSelectionOwner(NONE, CLIPBOARD, ts)` calls so both
+/// asynchronous `XFixesSelectionNotify(owner == NONE)` and core `SelectionClear` echoes (sent by
+/// the X server when we previously owned `CLIPBOARD`) are suppressed even when a subsequent
+/// `WriteSelection` runs before those echoes arrive on the X11 socket.
 #[derive(Debug, Default)]
 struct X11ClearEchoTracker {
-    pending_timestamps: VecDeque<u32>,
+    pending_xfixes_timestamps: VecDeque<u32>,
+    pending_selection_clear_timestamps: VecDeque<u32>,
 }
 
 impl X11ClearEchoTracker {
-    fn record_own_clear(&mut self, server_timestamp: u32) {
+    fn record_own_clear(
+        &mut self,
+        server_timestamp: u32,
+        expect_xfixes: bool,
+        expect_selection_clear: bool,
+    ) {
         if server_timestamp == x11rb::CURRENT_TIME {
             return;
         }
-        if self.pending_timestamps.len() >= MAX_PENDING_X11_CLEAR_ECHOES {
-            self.pending_timestamps.pop_front();
+        if expect_xfixes {
+            if self.pending_xfixes_timestamps.len() >= MAX_PENDING_X11_CLEAR_ECHOES {
+                self.pending_xfixes_timestamps.pop_front();
+            }
+            self.pending_xfixes_timestamps.push_back(server_timestamp);
         }
-        self.pending_timestamps.push_back(server_timestamp);
+        if expect_selection_clear {
+            if self.pending_selection_clear_timestamps.len() >= MAX_PENDING_X11_CLEAR_ECHOES {
+                self.pending_selection_clear_timestamps.pop_front();
+            }
+            self.pending_selection_clear_timestamps
+                .push_back(server_timestamp);
+        }
     }
 
-    fn is_pending_own_clear(&self, owner: Window, selection_timestamp: u32) -> bool {
-        owner == x11rb::NONE && self.pending_timestamps.contains(&selection_timestamp)
+    fn is_pending_xfixes_clear(&self, owner: Window, selection_timestamp: u32) -> bool {
+        owner == x11rb::NONE
+            && self
+                .pending_xfixes_timestamps
+                .contains(&selection_timestamp)
     }
 
-    fn consume_clear_echo(&mut self, owner: Window, selection_timestamp: u32) -> bool {
+    fn is_pending_selection_clear(&self, clear_time: u32) -> bool {
+        clear_time != x11rb::CURRENT_TIME
+            && self
+                .pending_selection_clear_timestamps
+                .contains(&clear_time)
+    }
+
+    fn consume_xfixes_clear_echo(&mut self, owner: Window, selection_timestamp: u32) -> bool {
         if owner != x11rb::NONE {
             return false;
         }
         let Some(idx) = self
-            .pending_timestamps
+            .pending_xfixes_timestamps
             .iter()
             .position(|&ts| ts == selection_timestamp)
         else {
             return false;
         };
-        self.pending_timestamps.drain(..=idx);
+        self.pending_xfixes_timestamps.drain(..=idx);
+        true
+    }
+
+    fn consume_selection_clear_echo(&mut self, clear_time: u32) -> bool {
+        if clear_time == x11rb::CURRENT_TIME {
+            return false;
+        }
+        let Some(idx) = self
+            .pending_selection_clear_timestamps
+            .iter()
+            .position(|&ts| ts == clear_time)
+        else {
+            return false;
+        };
+        self.pending_selection_clear_timestamps.drain(..=idx);
+        true
+    }
+
+    /// Evaluates an incoming core `SelectionClear` event against our own pending clear echoes and
+    /// current `ownership_timestamp`. Returns `true` only when the event actually revokes our
+    /// current ownership (and should clear `owned_by_atom`/`owned_order` and `own_written`).
+    fn should_apply_selection_clear(
+        &mut self,
+        clear_time: u32,
+        current_ownership_timestamp: u32,
+    ) -> bool {
+        if self.consume_selection_clear_echo(clear_time) {
+            return false;
+        }
+        if clear_time != x11rb::CURRENT_TIME
+            && current_ownership_timestamp != x11rb::CURRENT_TIME
+            && (clear_time.wrapping_sub(current_ownership_timestamp) as i32) < 0
+        {
+            return false;
+        }
         true
     }
 }
@@ -615,6 +676,26 @@ fn run_x11_loop(
                     local_only,
                     reply,
                 } => {
+                    // Drain any already-buffered/deferred X11 events (such as a SelectionClear
+                    // from a preceding ClearSelection) before installing the new selection.
+                    if !drain_x11_events(
+                        &conn,
+                        owner_window,
+                        &atoms,
+                        &meta,
+                        &subscribers,
+                        &active_app_resolver,
+                        &mut owned_by_atom,
+                        &mut owned_order,
+                        ownership_timestamp,
+                        &mut outgoing_incrs,
+                        max_direct_bytes,
+                        &mut clear_echo_tracker,
+                        &mut deferred_events,
+                    ) {
+                        let _ = reply.send(None);
+                        break 'outer;
+                    }
                     let result = handle_write_selection(
                         &conn,
                         owner_window,
@@ -671,6 +752,7 @@ fn run_x11_loop(
                         expected_change_count,
                         &mut owned_by_atom,
                         &mut owned_order,
+                        &mut ownership_timestamp,
                         &mut clear_echo_tracker,
                         &mut deferred_events,
                     );
@@ -1136,6 +1218,7 @@ fn handle_clear_selection(
     expected_change_count: i64,
     owned_by_atom: &mut HashMap<Atom, Arc<Vec<u8>>>,
     owned_order: &mut Vec<(String, Atom, Arc<Vec<u8>>)>,
+    ownership_timestamp: &mut u32,
     clear_echo_tracker: &mut X11ClearEchoTracker,
     deferred_events: &mut VecDeque<Event>,
 ) -> ClearClipboardOutcome {
@@ -1169,8 +1252,13 @@ fn handle_clear_selection(
                 Event::XfixesSelectionNotify(n)
                     if n.selection == atoms.clipboard
                         && n.owner != owner_window
-                        && !clear_echo_tracker.is_pending_own_clear(n.owner, n.selection_timestamp)
-            ) || matches!(ev, Event::SelectionClear(c) if c.selection == atoms.clipboard)
+                        && !clear_echo_tracker.is_pending_xfixes_clear(n.owner, n.selection_timestamp)
+            ) || matches!(
+                ev,
+                Event::SelectionClear(c)
+                    if c.selection == atoms.clipboard
+                        && !clear_echo_tracker.is_pending_selection_clear(c.time)
+            )
         });
         if saw_external_change {
             return ClearClipboardOutcome::Changed;
@@ -1242,11 +1330,11 @@ fn handle_clear_selection(
         };
     }
 
+    let was_owner = !owned_order.is_empty();
     owned_by_atom.clear();
     owned_order.clear();
-    if xfixes_active {
-        clear_echo_tracker.record_own_clear(ts);
-    }
+    *ownership_timestamp = x11rb::CURRENT_TIME;
+    clear_echo_tracker.record_own_clear(ts, xfixes_active, was_owner);
 
     let mut guard = meta.lock().unwrap_or_else(|e| e.into_inner());
     if guard.change_count != expected_change_count {
@@ -1281,7 +1369,7 @@ fn handle_x11_event(
                 debug!("XFixesSelectionNotify echoed our own CLIPBOARD ownership");
                 return;
             }
-            if clear_echo_tracker.consume_clear_echo(ev.owner, ev.selection_timestamp) {
+            if clear_echo_tracker.consume_xfixes_clear_echo(ev.owner, ev.selection_timestamp) {
                 debug!(
                     selection_timestamp = ev.selection_timestamp,
                     "XFixesSelectionNotify echoed our own CLIPBOARD clear"
@@ -1291,6 +1379,14 @@ fn handle_x11_event(
             record_external_clipboard_change(ev.owner, meta, subscribers, active_app_resolver);
         }
         Event::SelectionClear(ev) if ev.selection == atoms.clipboard => {
+            if !clear_echo_tracker.should_apply_selection_clear(ev.time, ownership_timestamp) {
+                debug!(
+                    clear_time = ev.time,
+                    ownership_timestamp,
+                    "Ignored stale/own SelectionClear event after newer CLIPBOARD write"
+                );
+                return;
+            }
             owned_by_atom.clear();
             owned_order.clear();
             // Per ICCCM, keep already-initiated `outgoing_incrs` alive so in-flight incremental
@@ -2522,25 +2618,42 @@ mod tests {
     }
 
     #[test]
-    fn x11_clear_echo_tracker_suppresses_matching_clear_even_across_subsequent_writes() {
+    fn x11_clear_echo_tracker_suppresses_xfixes_and_delayed_selection_clear_across_writes() {
         let mut tracker = X11ClearEchoTracker::default();
-        tracker.record_own_clear(1000);
-        tracker.record_own_clear(2000);
+        // ClearSelection(1000) while we owned CLIPBOARD expects both XFixes and SelectionClear.
+        tracker.record_own_clear(1000, true, true);
+        // ClearSelection(2000) while an external app owned CLIPBOARD expects XFixes only.
+        tracker.record_own_clear(2000, true, false);
 
         // Non-NONE owner or mismatched timestamp is never suppressed.
-        assert!(!tracker.is_pending_own_clear(42, 1000));
-        assert!(!tracker.consume_clear_echo(42, 1000));
-        assert!(!tracker.is_pending_own_clear(x11rb::NONE, 1500));
-        assert!(!tracker.consume_clear_echo(x11rb::NONE, 1500));
+        assert!(!tracker.is_pending_xfixes_clear(42, 1000));
+        assert!(!tracker.consume_xfixes_clear_echo(42, 1000));
+        assert!(!tracker.is_pending_xfixes_clear(x11rb::NONE, 1500));
+        assert!(!tracker.consume_xfixes_clear_echo(x11rb::NONE, 1500));
 
-        // Exact matching clear timestamp is recognized and consumed (along with older coalesced ones).
-        assert!(tracker.is_pending_own_clear(x11rb::NONE, 2000));
-        assert!(tracker.consume_clear_echo(x11rb::NONE, 2000));
-        assert!(!tracker.consume_clear_echo(x11rb::NONE, 1000));
-        assert!(!tracker.consume_clear_echo(x11rb::NONE, 2000));
+        // Delayed core SelectionClear(1000) arriving after a newer WriteSelection(1005) — or
+        // even in the exact same millisecond (1000) — must NOT wipe the newly written payload,
+        // and must NOT prematurely consume XFixes echo tracking.
+        assert!(tracker.is_pending_selection_clear(1000));
+        assert!(!tracker.should_apply_selection_clear(1000, 1000));
+        assert!(!tracker.is_pending_selection_clear(1000));
+        assert!(tracker.is_pending_xfixes_clear(x11rb::NONE, 1000));
+
+        // Exact matching XFixes clear timestamp is recognized and consumed (along with older ones).
+        assert!(tracker.is_pending_xfixes_clear(x11rb::NONE, 2000));
+        assert!(tracker.consume_xfixes_clear_echo(x11rb::NONE, 2000));
+        assert!(!tracker.consume_xfixes_clear_echo(x11rb::NONE, 1000));
+        assert!(!tracker.consume_xfixes_clear_echo(x11rb::NONE, 2000));
+
+        // A stale external SelectionClear strictly earlier than current ownership_timestamp (2500)
+        // is ignored, whereas a newer external SelectionClear (2600 >= 2500) revokes ownership.
+        assert!(!tracker.should_apply_selection_clear(2400, 2500));
+        assert!(tracker.should_apply_selection_clear(2500, 2500));
+        assert!(tracker.should_apply_selection_clear(2600, 2500));
 
         // CURRENT_TIME (0) is never recorded as a matchable timestamp.
-        tracker.record_own_clear(x11rb::CURRENT_TIME);
-        assert!(!tracker.consume_clear_echo(x11rb::NONE, x11rb::CURRENT_TIME));
+        tracker.record_own_clear(x11rb::CURRENT_TIME, true, true);
+        assert!(!tracker.consume_xfixes_clear_echo(x11rb::NONE, x11rb::CURRENT_TIME));
+        assert!(!tracker.is_pending_selection_clear(x11rb::CURRENT_TIME));
     }
 }
