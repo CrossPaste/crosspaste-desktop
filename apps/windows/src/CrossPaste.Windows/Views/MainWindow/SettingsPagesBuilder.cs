@@ -119,7 +119,8 @@ internal static partial class SettingsPagesBuilder
                 icon: CrossPasteIcon.RocketLaunch,
                 iconColor: ctx.Palette.IconColors.Rose,
                 isSmall: false,
-                isOn: s.EnableAutoStartUp,
+                getValue: () => ctx.SettingsStore.EffectiveAutoStartUp,
+                isUpdating: () => ctx.SettingsStore.IsUpdatingAutoStartUp,
                 onChangeAsync: (enabled, completion) =>
                     ctx.SettingsStore.UpdateAsync(new SettingsPatch(EnableAutoStartUp: enabled), completion)),
         };
@@ -823,8 +824,9 @@ internal static partial class SettingsPagesBuilder
 
     /// <summary>
     /// Creates a switch row whose state update runs asynchronously off the WinUI STA thread
-    /// (for example MSIX <c>StartupTask</c> broker RPCs) while keeping the toggle disabled until
-    /// completion and reverting on failure.
+    /// (for example MSIX <c>StartupTask</c> broker RPCs). Pending value and busy state are sourced
+    /// from <see cref="SettingsStore"/> so rebuilding or re-entering the Settings page preserves
+    /// the pending toggle value and disabled state until completion.
     /// </summary>
     private static UIElement CreateAsyncSwitchRow(
         SettingsPageContext ctx,
@@ -833,18 +835,18 @@ internal static partial class SettingsPagesBuilder
         CrossPasteIcon? icon,
         IconColorPair? iconColor,
         bool isSmall,
-        bool isOn,
+        Func<bool> getValue,
+        Func<bool> isUpdating,
         Func<bool, Action<bool>, Task<bool>> onChangeAsync)
     {
         var suppress = false;
-        var isUpdating = false;
         var disposed = false;
-        ctx.RegisterCleanup(() => disposed = true);
 
         var toggle = new ToggleSwitch
         {
             Tag = $"switch:{title}",
-            IsOn = isOn,
+            IsOn = getValue(),
+            IsEnabled = !isUpdating(),
             OnContent = string.Empty,
             OffContent = string.Empty,
             MinWidth = 0,
@@ -853,31 +855,39 @@ internal static partial class SettingsPagesBuilder
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        void CommitToggle(bool next)
+        void SyncFromStore()
         {
-            if (isUpdating || disposed)
+            if (disposed)
             {
                 return;
             }
 
-            isUpdating = true;
-            toggle.IsEnabled = false;
-            _ = onChangeAsync(next, ok =>
+            toggle.IsEnabled = !isUpdating();
+            var targetValue = getValue();
+            if (toggle.IsOn != targetValue)
             {
-                if (disposed)
-                {
-                    return;
-                }
+                suppress = true;
+                toggle.IsOn = targetValue;
+                suppress = false;
+            }
+        }
 
-                isUpdating = false;
-                toggle.IsEnabled = true;
-                if (!ok)
-                {
-                    suppress = true;
-                    toggle.IsOn = !next;
-                    suppress = false;
-                }
-            });
+        ctx.SettingsStore.PendingUpdatesChanged += SyncFromStore;
+        ctx.RegisterCleanup(() =>
+        {
+            disposed = true;
+            ctx.SettingsStore.PendingUpdatesChanged -= SyncFromStore;
+        });
+
+        void CommitToggle(bool next)
+        {
+            if (isUpdating() || disposed)
+            {
+                SyncFromStore();
+                return;
+            }
+
+            _ = onChangeAsync(next, _ => SyncFromStore());
         }
 
         toggle.Toggled += (_, _) =>
@@ -901,7 +911,7 @@ internal static partial class SettingsPagesBuilder
             host.Background = new SolidColorBrush(Colors.Transparent);
         host.Tapped += (_, e) =>
         {
-            if (isUpdating || disposed)
+            if (isUpdating() || disposed)
             {
                 return;
             }

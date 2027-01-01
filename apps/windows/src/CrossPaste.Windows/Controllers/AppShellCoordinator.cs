@@ -1175,8 +1175,13 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
         return quitTask;
     }
 
+    private static readonly TimeSpan PendingSettingsDrainTimeout = TimeSpan.FromSeconds(3);
+
     private async Task CompleteQuitAfterHostShutdownAsync(bool relaunchAfterShutdown)
     {
+        // Drain any in-flight async settings updates (e.g. MSIX StartupTask or MCP toggle) with
+        // a bounded budget before shutting down the Rust host so recent changes are persisted.
+        await _settingsStore.DrainPendingUpdatesAsync(PendingSettingsDrainTimeout).ConfigureAwait(false);
         await _lifecycle.ShutdownAsync().ConfigureAwait(false);
 
         if (relaunchAfterShutdown)

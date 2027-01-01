@@ -1621,6 +1621,128 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    public async Task SettingsStore_UpdateAsync_AutoStartUp_TracksPendingStateAndRejectsDuplicateInFlight()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var callCount = 0;
+        var shouldFail = true;
+        var host = new FakeHost();
+        host.OnUpdateSettings = patch =>
+        {
+            Interlocked.Increment(ref callCount);
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+            if (shouldFail)
+            {
+                throw new CrossPasteException.InvalidInput("startup_task_busy");
+            }
+            var current = host.CurrentSettings();
+            return current with
+            {
+                Revision = current.Revision + 1,
+                EnableAutoStartUp = patch.EnableAutoStartUp ?? current.EnableAutoStartUp,
+            };
+        };
+
+        using var store = new SettingsStore(ImmediateUiDispatcher.Instance);
+        var pendingEvents = 0;
+        store.PendingUpdatesChanged += () => Interlocked.Increment(ref pendingEvents);
+        store.Attach(host);
+
+        try
+        {
+            var initial = store.Snapshot.EnableAutoStartUp;
+            var toggled = !initial;
+            Assert.False(store.IsUpdatingAutoStartUp);
+            Assert.Equal(initial, store.EffectiveAutoStartUp);
+
+            var firstUpdate = store.UpdateAsync(new SettingsPatch(EnableAutoStartUp: toggled));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(store.IsUpdatingAutoStartUp);
+            Assert.Equal(toggled, store.EffectiveAutoStartUp);
+            Assert.Equal(1, Volatile.Read(ref pendingEvents));
+
+            // A duplicate in-flight toggle must be rejected without invoking the host a second time.
+            var duplicateOk = await store.UpdateAsync(new SettingsPatch(EnableAutoStartUp: initial));
+            Assert.False(duplicateOk);
+            Assert.Equal(1, Volatile.Read(ref callCount));
+
+            // Failure clears pending state and reverts EffectiveAutoStartUp to committed snapshot.
+            release.Set();
+            var firstOk = await firstUpdate.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(firstOk);
+            Assert.False(store.IsUpdatingAutoStartUp);
+            Assert.Equal(initial, store.EffectiveAutoStartUp);
+            Assert.Equal(initial, store.Snapshot.EnableAutoStartUp);
+            Assert.Equal(2, Volatile.Read(ref pendingEvents));
+
+            // Subsequent update succeeds and commits new value.
+            shouldFail = false;
+            var secondOk = await store.UpdateAsync(new SettingsPatch(EnableAutoStartUp: toggled))
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(secondOk);
+            Assert.False(store.IsUpdatingAutoStartUp);
+            Assert.Equal(toggled, store.EffectiveAutoStartUp);
+            Assert.Equal(toggled, store.Snapshot.EnableAutoStartUp);
+            Assert.Equal(2, Volatile.Read(ref callCount));
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task SettingsStore_DrainPendingUpdatesAsync_WaitsAfterDisposeAndRespectsTimeout()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var host = new FakeHost();
+        host.OnUpdateSettings = patch =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+            var current = host.CurrentSettings();
+            return current with
+            {
+                Revision = current.Revision + 1,
+                EnableAutoStartUp = patch.EnableAutoStartUp ?? current.EnableAutoStartUp,
+            };
+        };
+
+        var store = new SettingsStore(ImmediateUiDispatcher.Instance);
+        store.Attach(host);
+
+        try
+        {
+            var updateTask = store.UpdateAsync(new SettingsPatch(EnableAutoStartUp: false));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+
+            // TeardownShellResourcesForShutdown disposes SettingsStore before CompleteQuitAfterHostShutdownAsync
+            // drains pending host updates; DrainPendingUpdatesAsync must still wait for the in-flight call.
+            store.Dispose();
+
+            var drainShort = await Record.ExceptionAsync(() =>
+                store.DrainPendingUpdatesAsync(TimeSpan.FromMilliseconds(50)));
+            Assert.Null(drainShort);
+
+            var drainWait = store.DrainPendingUpdatesAsync(TimeSpan.FromSeconds(5));
+            var finishedEarly = await Task.WhenAny(drainWait, Task.Delay(TimeSpan.FromMilliseconds(100))) == drainWait;
+            Assert.False(finishedEarly);
+
+            release.Set();
+            await drainWait.WaitAsync(TimeSpan.FromSeconds(5));
+            await updateTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            release.Set();
+            store.Dispose();
+        }
+    }
+
+    [Fact]
     public async Task HistoryStore_GetPasteDetailAsync_ReturnsNullOnNonCrossPasteException()
     {
         var dispatcher = new ManualUiDispatcher();
