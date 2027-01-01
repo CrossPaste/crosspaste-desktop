@@ -687,6 +687,170 @@ describe("DesktopConflictManager Level-1, Level-2, Override, and SW Restart", ()
     });
     expect(chromeMocks.notifCreate).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps the 5s heuristic window accurate and never blocks local captures during a slow >5s device refresh", async () => {
+    const localStore: Record<string, unknown> = {};
+    const sessionStore: Record<string, unknown> = {};
+    makeMockChrome(localStore, sessionStore);
+
+    let now = 1_700_000_000_000;
+    const session = makeSession();
+    let resolveDevices!: (devices: readonly CloudDevice[]) => void;
+    const refreshDevicesMock = vi.fn(
+      () =>
+        new Promise<readonly CloudDevice[]>((resolve) => {
+          resolveDevices = resolve;
+        }),
+    );
+
+    const manager = new DesktopConflictManager({
+      getCloudState: async () => ({
+        session,
+        settings: { ...DEFAULT_CLOUD_SYNC_SETTINGS },
+      }),
+      listAccountDevices: async () => [],
+      refreshAccountDevices: refreshDevicesMock,
+      detectHostOs: async () => "macos",
+      clockMs: () => now,
+    });
+    await manager.hydrate();
+
+    // t = 0: Remote item arrives from unknown device -> slow /v1/devices refresh starts OUTSIDE queue.
+    const remotePromise = manager.onRemoteItemExamined({
+      accountId: session.accountId!,
+      selfDeviceId: session.deviceId!,
+      item: makeRemoteItem({ originDeviceId: "dev_mac_slow_1" }),
+      payload: makeRemotePayload({
+        pasteUuid: "01950000-0000-7000-8000-000000000701",
+        hash: "hash-slow-refresh",
+        originCreateTime: now,
+      }),
+    });
+
+    // t = +600ms: Local capture MUST complete immediately without blocking on the slow network fetch.
+    now += 600;
+    const localState = await manager.onLocalPasteCaptured({
+      accountId: session.accountId!,
+      hash: "hash-slow-refresh",
+      pasteType: PasteTypeInt.TEXT,
+      pasteUuid: "01950000-0000-7000-8000-000000000702",
+      capturedAt: now,
+    });
+    expect(localState.kind).toBe("none");
+    expect(refreshDevicesMock).toHaveBeenCalledTimes(1);
+
+    // t = +5600ms (total 5.6s later): Device list resolves -> original event timestamps (600ms apart)
+    // still match the 5s window and immediately trigger heuristic_duplicate_detected!
+    now += 5_000;
+    resolveDevices([
+      {
+        deviceId: "dev_mac_slow_1",
+        appInstanceId: "inst_mac_slow_1",
+        name: "Mac Studio",
+        platform: "macos",
+        createdAt: 1,
+        lastSeenAt: 100,
+        online: true,
+        isCurrent: false,
+        isOwner: true,
+        canRemove: true,
+      },
+    ]);
+
+    const finalState = await remotePromise;
+    expect(finalState.kind).toBe("heuristic_duplicate_detected");
+    expect(finalState.capturePaused).toBe(true);
+    expect(finalState.uploadPaused).toBe(true);
+    expect(finalState.heuristicMatch?.originDeviceId).toBe("dev_mac_slow_1");
+  });
+
+  it("uses accurate non-paused notification copy when manual override is enabled and clears stale notifications on toggle", async () => {
+    const localStore: Record<string, unknown> = { ui_language: "en" };
+    const sessionStore: Record<string, unknown> = {};
+    const chromeMocks = makeMockChrome(localStore, sessionStore);
+
+    let now = 1_700_000_000_000;
+    const session = makeSession();
+    const fp = computeAccountFingerprint(session.accountId)!;
+
+    const manager = new DesktopConflictManager({
+      getCloudState: async () => ({
+        session,
+        settings: { ...DEFAULT_CLOUD_SYNC_SETTINGS },
+      }),
+      listAccountDevices: async () => [
+        {
+          deviceId: "dev_mac_override_1",
+          appInstanceId: "inst_mac_1",
+          name: "MacBook Pro",
+          platform: "macos",
+          createdAt: 1,
+          lastSeenAt: 100,
+          online: true,
+          isCurrent: false,
+          isOwner: true,
+          canRemove: true,
+        },
+      ],
+      detectHostOs: async () => "macos",
+      clockMs: () => now,
+    });
+    await manager.hydrate();
+    await manager.setAllowSyncDespiteConflict(true);
+    expect(chromeMocks.notifClear).toHaveBeenCalledWith(
+      DESKTOP_CONFLICT_NOTIFICATION_ID,
+    );
+
+    // 1. Local desktop heartbeat while override is ON -> notification must NOT claim paused.
+    await manager.onNativeHostHeartbeat({
+      status: "running",
+      cloudSignedIn: false,
+      cloudSyncEnabled: false,
+      accountFingerprint: null,
+      receivedAt: now,
+    });
+    const localNotif = chromeMocks.notifCreate.mock.calls.at(-1)?.[1];
+    expect(localNotif?.title).toContain("Still Syncing");
+    expect(localNotif?.message?.toLowerCase()).not.toContain("paused");
+
+    // 2. Escalate to cloud duplicate risk while override is ON -> title must NOT say "Prevented".
+    now += 1_000;
+    await manager.onNativeHostHeartbeat({
+      status: "running",
+      cloudSignedIn: true,
+      cloudSyncEnabled: true,
+      accountFingerprint: fp,
+      receivedAt: now,
+    });
+    const cloudNotif = chromeMocks.notifCreate.mock.calls.at(-1)?.[1];
+    expect(cloudNotif?.title).not.toContain("Prevented");
+    expect(cloudNotif?.message).toContain("override is enabled");
+
+    // 3. Disconnect native host and trigger heuristic duplicate while override is ON -> must NOT claim paused.
+    await manager.onNativeHostDisconnected();
+    now += 40_000;
+    await manager.onLocalPasteCaptured({
+      accountId: session.accountId!,
+      hash: "hash-heur-override",
+      pasteType: PasteTypeInt.TEXT,
+      pasteUuid: "01950000-0000-7000-8000-000000000801",
+      capturedAt: now,
+    });
+    now += 500;
+    await manager.onRemoteItemExamined({
+      accountId: session.accountId!,
+      selfDeviceId: session.deviceId!,
+      item: makeRemoteItem({ originDeviceId: "dev_mac_override_1" }),
+      payload: makeRemotePayload({
+        pasteUuid: "01950000-0000-7000-8000-000000000802",
+        hash: "hash-heur-override",
+        originCreateTime: now,
+      }),
+    });
+    const heurNotif = chromeMocks.notifCreate.mock.calls.at(-1)?.[1];
+    expect(heurNotif?.title).toContain("Still Syncing");
+    expect(heurNotif?.message?.toLowerCase()).not.toContain("paused");
+  });
 });
 
 describe("NativeHostClient alarm reconnect and bidirectional extension_status", () => {

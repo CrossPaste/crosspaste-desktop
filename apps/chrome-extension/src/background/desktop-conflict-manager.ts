@@ -344,6 +344,13 @@ function conflictStatesEqual(
   );
 }
 
+interface CommitOutcome {
+  readonly state: DesktopConflictState;
+  readonly prevState: DesktopConflictState;
+  readonly stateChanged: boolean;
+  readonly protectionChanged: boolean;
+}
+
 export class DesktopConflictManager {
   private readonly getCloudState: DesktopConflictManagerOptions["getCloudState"];
   private readonly listAccountDevices: DesktopConflictManagerOptions["listAccountDevices"];
@@ -357,10 +364,12 @@ export class DesktopConflictManager {
   private readonly notificationThrottleMs: number;
 
   private queue: Promise<void> = Promise.resolve();
+  private sideEffectQueue: Promise<void> = Promise.resolve();
   private hydrated = false;
   private currentState: DesktopConflictState = INITIAL_DESKTOP_CONFLICT_STATE;
   private cachedHostOs: DesktopOsPlatform | null | undefined = undefined;
-  private lastDeviceRefreshAt = 0;
+  private lastDeviceRefreshAt: number | null = null;
+  private inFlightDeviceRefreshes = new Map<string, Promise<readonly CloudDevice[]>>();
 
   constructor(options: DesktopConflictManagerOptions) {
     this.getCloudState = options.getCloudState;
@@ -384,6 +393,54 @@ export class DesktopConflictManager {
       () => undefined,
     );
     return next;
+  }
+
+  /**
+   * Executes post-commit protection callbacks and UI broadcasts OUTSIDE `this.queue`
+   * so callbacks (e.g. priming OS clipboard signature under `withClipboardLock`) can
+   * never invert lock order or deadlock `DesktopConflictManager` state transitions.
+   */
+  private runPostCommitSideEffects(outcome: CommitOutcome | null): Promise<void> {
+    if (!outcome || (!outcome.protectionChanged && !outcome.stateChanged)) {
+      return Promise.resolve();
+    }
+    const next = this.sideEffectQueue.then(
+      () => this.executePostCommitSideEffects(outcome),
+      () => this.executePostCommitSideEffects(outcome),
+    );
+    this.sideEffectQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async executePostCommitSideEffects(
+    outcome: CommitOutcome,
+  ): Promise<void> {
+    if (this.onProtectionChanged && outcome.protectionChanged) {
+      await Promise.resolve(
+        this.onProtectionChanged({
+          prev: outcome.prevState,
+          next: outcome.state,
+        }),
+      ).catch((err) => {
+        console.warn("[DesktopConflict] onProtectionChanged error:", err);
+      });
+    }
+
+    if (outcome.stateChanged) {
+      this.onBroadcast?.({
+        type: "DESKTOP_CONFLICT_CHANGED",
+        conflictState: outcome.state,
+      });
+      if (outcome.prevState.desktopConnected !== outcome.state.desktopConnected) {
+        this.onBroadcast?.({
+          type: "DESKTOP_STATUS_CHANGED",
+          connected: outcome.state.desktopConnected,
+        });
+      }
+    }
   }
 
   /**
@@ -465,7 +522,7 @@ export class DesktopConflictManager {
   async onNativeHostHeartbeat(
     heartbeat: NativeHostHeartbeat,
   ): Promise<DesktopConflictState> {
-    return this.runSerialized(async () => {
+    const outcome = await this.runSerialized(async () => {
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),
@@ -483,11 +540,13 @@ export class DesktopConflictManager {
         allowNotification: true,
       });
     });
+    await this.runPostCommitSideEffects(outcome);
+    return outcome.state;
   }
 
   /** Level 1: Native Messaging bridge disconnected (desktop exited or host unavailable). */
   async onNativeHostDisconnected(): Promise<DesktopConflictState> {
-    return this.runSerialized(async () => {
+    const outcome = await this.runSerialized(async () => {
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),
@@ -508,6 +567,8 @@ export class DesktopConflictManager {
         allowNotification: false,
       });
     });
+    await this.runPostCommitSideEffects(outcome);
+    return outcome.state;
   }
 
   /**
@@ -518,7 +579,7 @@ export class DesktopConflictManager {
     session: CloudSessionSnapshot;
     settings: CloudSyncSettings;
   }): Promise<DesktopConflictState> {
-    return this.runSerialized(async () => {
+    const outcome = await this.runSerialized(async () => {
       const [sessionRec, prefs, resolvedCloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),
@@ -558,35 +619,37 @@ export class DesktopConflictManager {
         updatedAt: this.clockMs(),
       };
 
-      const state = await this.commitTransition(
+      return this.commitTransition(
         sessionRec,
         nextSession,
         prefs,
         resolvedCloud,
         { allowNotification: true },
       );
-
-      if (state.desktopConnected && this.onExtensionStatusChanged) {
-        const frame = await this.buildExtensionStatusFrame();
-        await Promise.resolve(this.onExtensionStatusChanged(frame)).catch(() => {});
-      }
-      return state;
     });
+
+    await this.runPostCommitSideEffects(outcome);
+    if (outcome.state.desktopConnected && this.onExtensionStatusChanged) {
+      const frame = await this.buildExtensionStatusFrame();
+      await Promise.resolve(this.onExtensionStatusChanged(frame)).catch(() => {});
+    }
+    return outcome.state;
   }
 
   /**
    * Level 2 (Order B + recording for Order A): called when `pollClipboard()` captures
-   * a local paste. Records the capture in `chrome.storage.session` and immediately checks
-   * if a same-OS desktop device already uploaded the same `(hash, pasteType)` within the
-   * short detection window.
+   * a local paste. Records the capture timestamp BEFORE entering the serialized queue
+   * so slow remote device lookups never skew the 5-second detection window.
    */
   async onLocalPasteCaptured(params: {
     accountId: string;
     hash: string;
     pasteType: number;
     pasteUuid: string;
+    capturedAt?: number;
   }): Promise<DesktopConflictState> {
-    return this.runSerialized(async () => {
+    const capturedAt = params.capturedAt ?? this.clockMs();
+    const outcome = await this.runSerialized(async (): Promise<CommitOutcome | null> => {
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),
@@ -602,7 +665,7 @@ export class DesktopConflictManager {
         !isCloudSyncEffectivelyEnabled(cloud.session, cloud.settings) ||
         cloud.session.accountId !== accountId
       ) {
-        return this.currentState;
+        return null;
       }
 
       const locals = await this.loadRecentLocalCaptures(now);
@@ -613,18 +676,18 @@ export class DesktopConflictManager {
           hash,
           pasteType: params.pasteType,
           pasteUuid: params.pasteUuid,
-          capturedAt: now,
+          capturedAt,
         },
       ].slice(-MAX_RECENT_CAPTURES);
       await this.saveRecentLocalCaptures(nextLocals);
 
       if (sessionRec.desktopConnected) {
-        return this.currentState;
+        return null;
       }
 
       const hostOs = await this.getHostOsPlatform();
       if (!hostOs) {
-        return this.currentState;
+        return null;
       }
 
       const ignoredSet = new Set(
@@ -641,14 +704,14 @@ export class DesktopConflictManager {
             r.hash === hash &&
             r.pasteType === params.pasteType &&
             r.pasteUuid !== params.pasteUuid &&
-            Math.abs(now - r.examinedAt) <= this.heuristicWindowMs &&
+            Math.abs(capturedAt - r.examinedAt) <= this.heuristicWindowMs &&
             (r.originCreateTime <= 0 ||
-              Math.abs(r.originCreateTime - now) <=
+              Math.abs(r.originCreateTime - capturedAt) <=
                 HEURISTIC_ORIGIN_TIME_TOLERANCE_MS),
         );
 
       if (!matchedRemote) {
-        return this.currentState;
+        return null;
       }
 
       const nextSession: PersistedDesktopConflictSession = {
@@ -668,20 +731,96 @@ export class DesktopConflictManager {
         allowNotification: true,
       });
     });
+
+    await this.runPostCommitSideEffects(outcome);
+    return outcome ? outcome.state : this.currentState;
   }
 
   /**
    * Level 2 (Order A + recording for Order B): invoked by `CloudListener.onRemoteItemExamined`
-   * after decrypting a remote cloud item. Detects same-account, same-OS desktop duplicate
-   * uploads matching a recent local capture within the short detection window.
+   * after decrypting a remote cloud item. Captures `examinedAt` upfront and resolves unknown
+   * devices OUTSIDE `this.queue` so slow network requests neither block clipboard polling
+   * nor skew the 5-second duplicate-detection window.
    */
   async onRemoteItemExamined(params: {
     accountId: string;
     selfDeviceId: string;
     item: CloudItem;
     payload: CloudItemPayloadV1;
+    examinedAt?: number;
   }): Promise<DesktopConflictState> {
-    return this.runSerialized(async () => {
+    const examinedAt = params.examinedAt ?? this.clockMs();
+    const accountId = params.accountId.trim();
+    const originDeviceId = params.item.originDeviceId.trim();
+    const hash = params.payload.hash.trim();
+
+    if (
+      !accountId ||
+      !originDeviceId ||
+      !hash ||
+      originDeviceId === params.selfDeviceId
+    ) {
+      return this.currentState;
+    }
+
+    const hostOs = await this.getHostOsPlatform();
+    if (!hostOs) {
+      return this.currentState;
+    }
+
+    // Fast pre-flight check outside the serialized queue: avoid network traffic when
+    // desktop is connected, cloud sync is off, or this origin device is already ignored.
+    const [preSession, prePrefs, preCloud] = await Promise.all([
+      this.loadSessionRecord(),
+      this.loadPrefsRecord(),
+      this.safeGetCloudState(),
+    ]);
+    if (
+      preSession.desktopConnected ||
+      !isCloudSyncEffectivelyEnabled(preCloud.session, preCloud.settings) ||
+      preCloud.session.accountId !== accountId
+    ) {
+      return this.currentState;
+    }
+    if (
+      (prePrefs.ignoredHeuristicDevices[accountId] ?? []).some(
+        (d) => d.deviceId === originDeviceId,
+      )
+    ) {
+      return this.currentState;
+    }
+
+    // Resolve origin device metadata OUTSIDE `this.queue` so slow /v1/devices refreshes
+    // never block `onLocalPasteCaptured` or `getState`.
+    let device = await this.findDeviceById(accountId, originDeviceId);
+    if (!device && this.refreshAccountDevices) {
+      const preLocals = await this.loadRecentLocalCaptures(this.clockMs());
+      const hasCandidateLocal = preLocals.some(
+        (c) =>
+          c.accountId === accountId &&
+          c.hash === hash &&
+          c.pasteType === params.payload.pasteType &&
+          c.pasteUuid !== params.payload.pasteUuid &&
+          Math.abs(examinedAt - c.capturedAt) <= this.heuristicWindowMs,
+      );
+      if (
+        hasCandidateLocal ||
+        this.lastDeviceRefreshAt === null ||
+        this.clockMs() - this.lastDeviceRefreshAt >= 30_000
+      ) {
+        const refreshed = await this.refreshDevicesCoalesced(accountId);
+        device = refreshed.find((d) => d.deviceId === originDeviceId) ?? null;
+      }
+    }
+
+    const devicePlatform = toDesktopOsPlatform(device?.platform);
+    if (!device || devicePlatform !== hostOs) {
+      return this.currentState;
+    }
+
+    const resolvedDeviceName = device.name || null;
+    const outcome = await this.runSerialized(async (): Promise<CommitOutcome | null> => {
+      // Re-validate live session/account/preferences/connection inside the critical section.
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),
@@ -689,37 +828,38 @@ export class DesktopConflictManager {
       ]);
 
       const now = this.clockMs();
-      const accountId = params.accountId.trim();
-      const originDeviceId = params.item.originDeviceId.trim();
-      const hash = params.payload.hash.trim();
-
       if (
-        !accountId ||
-        !originDeviceId ||
-        !hash ||
-        originDeviceId === params.selfDeviceId ||
+        sessionRec.desktopConnected ||
         !isCloudSyncEffectivelyEnabled(cloud.session, cloud.settings) ||
         cloud.session.accountId !== accountId
       ) {
-        return this.currentState;
-      }
-
-      // If Level 1 Native Messaging is already connected, no need for heuristic detection.
-      if (sessionRec.desktopConnected) {
-        return this.currentState;
-      }
-
-      const hostOs = await this.getHostOsPlatform();
-      if (!hostOs) {
-        return this.currentState;
+        return null;
       }
 
       const ignoredSet = new Set(
         (prefs.ignoredHeuristicDevices[accountId] ?? []).map((d) => d.deviceId),
       );
       if (ignoredSet.has(originDeviceId)) {
-        return this.currentState;
+        return null;
       }
+
+      // Record for Order B using original `examinedAt` (in case local poll arrives slightly later).
+      const remotes = await this.loadRecentRemoteCaptures(now);
+      const nextRemotes = [
+        ...remotes.filter((r) => r.pasteUuid !== params.payload.pasteUuid),
+        {
+          accountId,
+          originDeviceId,
+          originDeviceName: resolvedDeviceName,
+          platform: devicePlatform,
+          hash,
+          pasteType: params.payload.pasteType,
+          pasteUuid: params.payload.pasteUuid,
+          originCreateTime: params.payload.originCreateTime,
+          examinedAt,
+        },
+      ].slice(-MAX_RECENT_CAPTURES);
+      await this.saveRecentRemoteCaptures(nextRemotes);
 
       const locals = await this.loadRecentLocalCaptures(now);
       const matchedLocal = [...locals]
@@ -730,50 +870,14 @@ export class DesktopConflictManager {
             c.hash === hash &&
             c.pasteType === params.payload.pasteType &&
             c.pasteUuid !== params.payload.pasteUuid &&
-            Math.abs(now - c.capturedAt) <= this.heuristicWindowMs &&
+            Math.abs(examinedAt - c.capturedAt) <= this.heuristicWindowMs &&
             (params.payload.originCreateTime <= 0 ||
               Math.abs(params.payload.originCreateTime - c.capturedAt) <=
                 HEURISTIC_ORIGIN_TIME_TOLERANCE_MS),
         );
 
-      let device = await this.findDeviceById(accountId, originDeviceId);
-      if (
-        !device &&
-        this.refreshAccountDevices &&
-        (matchedLocal || now - this.lastDeviceRefreshAt >= 30_000)
-      ) {
-        this.lastDeviceRefreshAt = now;
-        const refreshed = await this.refreshAccountDevices(accountId).catch(
-          () => [] as readonly CloudDevice[],
-        );
-        device = refreshed.find((d) => d.deviceId === originDeviceId) ?? null;
-      }
-
-      const devicePlatform = toDesktopOsPlatform(device?.platform);
-      if (!device || devicePlatform !== hostOs) {
-        return this.currentState;
-      }
-
-      // Record for Order B (in case Desktop uploaded slightly before Chrome's next 1s poll tick).
-      const remotes = await this.loadRecentRemoteCaptures(now);
-      const nextRemotes = [
-        ...remotes.filter((r) => r.pasteUuid !== params.payload.pasteUuid),
-        {
-          accountId,
-          originDeviceId,
-          originDeviceName: device.name || null,
-          platform: devicePlatform,
-          hash,
-          pasteType: params.payload.pasteType,
-          pasteUuid: params.payload.pasteUuid,
-          originCreateTime: params.payload.originCreateTime,
-          examinedAt: now,
-        },
-      ].slice(-MAX_RECENT_CAPTURES);
-      await this.saveRecentRemoteCaptures(nextRemotes);
-
       if (!matchedLocal) {
-        return this.currentState;
+        return null;
       }
 
       const nextSession: PersistedDesktopConflictSession = {
@@ -781,7 +885,7 @@ export class DesktopConflictManager {
         heuristicMatch: {
           accountId,
           originDeviceId,
-          originDeviceName: device.name || null,
+          originDeviceName: resolvedDeviceName,
           platform: devicePlatform,
           hash,
           pasteType: params.payload.pasteType,
@@ -793,13 +897,16 @@ export class DesktopConflictManager {
         allowNotification: true,
       });
     });
+
+    await this.runPostCommitSideEffects(outcome);
+    return outcome ? outcome.state : this.currentState;
   }
 
   /** Updates the explicit user override ("still continue syncing in extension"). */
   async setAllowSyncDespiteConflict(
     allow: boolean,
   ): Promise<DesktopConflictState> {
-    return this.runSerialized(async () => {
+    const outcome = await this.runSerialized(async () => {
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),
@@ -812,6 +919,8 @@ export class DesktopConflictManager {
         allowSyncConfirmedAt: allow ? now : null,
       };
       await this.savePrefsRecord(nextPrefs);
+      // Clear any stale OS notification whose copy reflected the previous pause state.
+      await this.clearNotification();
       const nextSession: PersistedDesktopConflictSession = {
         ...sessionRec,
         updatedAt: now,
@@ -820,6 +929,8 @@ export class DesktopConflictManager {
         allowNotification: false,
       });
     });
+    await this.runPostCommitSideEffects(outcome);
+    return outcome.state;
   }
 
   /**
@@ -830,7 +941,7 @@ export class DesktopConflictManager {
     deviceId: string,
     metadata?: { deviceName?: string | null; platform?: DesktopOsPlatform },
   ): Promise<DesktopConflictState> {
-    return this.runSerialized(async () => {
+    const outcome = await this.runSerialized(async (): Promise<CommitOutcome | null> => {
       const trimmedId = deviceId.trim();
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
@@ -840,7 +951,7 @@ export class DesktopConflictManager {
       const accountId =
         sessionRec.heuristicMatch?.accountId ?? cloud.session.accountId;
       if (!trimmedId || !accountId) {
-        return this.currentState;
+        return null;
       }
 
       const now = this.clockMs();
@@ -890,11 +1001,13 @@ export class DesktopConflictManager {
         allowNotification: false,
       });
     });
+    await this.runPostCommitSideEffects(outcome);
+    return outcome ? outcome.state : this.currentState;
   }
 
   /** Removes a previously ignored device from the active account's whitelist. */
   async unignoreHeuristicDevice(deviceId: string): Promise<DesktopConflictState> {
-    return this.runSerialized(async () => {
+    const outcome = await this.runSerialized(async (): Promise<CommitOutcome | null> => {
       const trimmedId = deviceId.trim();
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
@@ -903,7 +1016,7 @@ export class DesktopConflictManager {
       ]);
       const accountId = cloud.session.accountId;
       if (!trimmedId || !accountId) {
-        return this.currentState;
+        return null;
       }
       const existing = prefs.ignoredHeuristicDevices[accountId] ?? [];
       const filtered = existing.filter((d) => d.deviceId !== trimmedId);
@@ -926,6 +1039,8 @@ export class DesktopConflictManager {
         allowNotification: false,
       });
     });
+    await this.runPostCommitSideEffects(outcome);
+    return outcome ? outcome.state : this.currentState;
   }
 
   /**
@@ -934,7 +1049,7 @@ export class DesktopConflictManager {
    * duplicate occurs.
    */
   async dismissHeuristicConflict(): Promise<DesktopConflictState> {
-    return this.runSerialized(async () => {
+    const outcome = await this.runSerialized(async () => {
       const [sessionRec, prefs, cloud] = await Promise.all([
         this.loadSessionRecord(),
         this.loadPrefsRecord(),
@@ -952,6 +1067,8 @@ export class DesktopConflictManager {
         allowNotification: false,
       });
     });
+    await this.runPostCommitSideEffects(outcome);
+    return outcome.state;
   }
 
   /** Refreshes localized action badge & tooltip (e.g. after UI language changes). */
@@ -1005,7 +1122,7 @@ export class DesktopConflictManager {
     prefs: PersistedDesktopConflictPrefs,
     cloud: { session: CloudSessionSnapshot; settings: CloudSyncSettings },
     options: { allowNotification: boolean },
-  ): Promise<DesktopConflictState> {
+  ): Promise<CommitOutcome> {
     const prevState = this.hydrated
       ? this.currentState
       : this.computeDerived(prevSessionRec, prefs, cloud);
@@ -1046,33 +1163,17 @@ export class DesktopConflictManager {
     await this.applyBadgeAndTitle(nextState);
 
     const stateChanged = !conflictStatesEqual(prevState, nextState);
-    if (
-      this.onProtectionChanged &&
-      (prevState.capturePaused !== nextState.capturePaused ||
-        prevState.uploadPaused !== nextState.uploadPaused ||
-        prevState.desktopConnected !== nextState.desktopConnected)
-    ) {
-      await Promise.resolve(
-        this.onProtectionChanged({ prev: prevState, next: nextState }),
-      ).catch((err) => {
-        console.warn("[DesktopConflict] onProtectionChanged error:", err);
-      });
-    }
+    const protectionChanged =
+      prevState.capturePaused !== nextState.capturePaused ||
+      prevState.uploadPaused !== nextState.uploadPaused ||
+      prevState.desktopConnected !== nextState.desktopConnected;
 
-    if (stateChanged) {
-      this.onBroadcast?.({
-        type: "DESKTOP_CONFLICT_CHANGED",
-        conflictState: nextState,
-      });
-      if (prevState.desktopConnected !== nextState.desktopConnected) {
-        this.onBroadcast?.({
-          type: "DESKTOP_STATUS_CHANGED",
-          connected: nextState.desktopConnected,
-        });
-      }
-    }
-
-    return nextState;
+    return {
+      state: nextState,
+      prevState,
+      stateChanged,
+      protectionChanged,
+    };
   }
 
   private async applyBadgeAndTitle(state: DesktopConflictState): Promise<void> {
@@ -1131,20 +1232,30 @@ export class DesktopConflictManager {
 
     let title: string;
     let message: string;
+    const isPaused = state.capturePaused && state.uploadPaused;
     if (state.kind === "desktop_cloud_duplicate_risk") {
-      title = t("desktop_conflict_notif_cloud_title");
-      message = state.allowSyncDespiteConflict
-        ? t("desktop_conflict_notif_override_body")
-        : t("desktop_conflict_notif_cloud_body");
+      title = isPaused
+        ? t("desktop_conflict_notif_cloud_title")
+        : t("desktop_conflict_notif_override_title");
+      message = isPaused
+        ? t("desktop_conflict_notif_cloud_body")
+        : t("desktop_conflict_notif_override_body");
     } else if (state.kind === "heuristic_duplicate_detected") {
-      title = t("desktop_conflict_notif_heuristic_title");
-      message = t(
-        "desktop_conflict_notif_heuristic_body",
-        state.heuristicMatch?.originDeviceName || "CrossPaste Desktop",
-      );
+      const deviceName =
+        state.heuristicMatch?.originDeviceName || "CrossPaste Desktop";
+      title = isPaused
+        ? t("desktop_conflict_notif_heuristic_title")
+        : t("desktop_conflict_notif_heuristic_override_title");
+      message = isPaused
+        ? t("desktop_conflict_notif_heuristic_body", deviceName)
+        : t("desktop_conflict_notif_heuristic_override_body", deviceName);
     } else {
-      title = t("desktop_conflict_notif_local_title");
-      message = t("desktop_conflict_notif_local_body");
+      title = isPaused
+        ? t("desktop_conflict_notif_local_title")
+        : t("desktop_conflict_notif_local_override_title");
+      message = isPaused
+        ? t("desktop_conflict_notif_local_body")
+        : t("desktop_conflict_notif_local_override_body");
     }
 
     try {
@@ -1224,6 +1335,24 @@ export class DesktopConflictManager {
       () => [] as readonly CloudDevice[],
     );
     return devices.find((d) => d.deviceId === deviceId) ?? null;
+  }
+
+  private async refreshDevicesCoalesced(
+    accountId: string,
+  ): Promise<readonly CloudDevice[]> {
+    if (!this.refreshAccountDevices) return [];
+    const existing = this.inFlightDeviceRefreshes.get(accountId);
+    if (existing) {
+      return existing;
+    }
+    this.lastDeviceRefreshAt = this.clockMs();
+    const promise = this.refreshAccountDevices(accountId)
+      .catch(() => [] as readonly CloudDevice[])
+      .finally(() => {
+        this.inFlightDeviceRefreshes.delete(accountId);
+      });
+    this.inFlightDeviceRefreshes.set(accountId, promise);
+    return promise;
   }
 
   private async loadSessionRecord(): Promise<PersistedDesktopConflictSession> {

@@ -219,10 +219,17 @@ export class CloudOutbox {
 
   /**
    * Enqueues a newly captured local paste for cloud upload.
-   * Rejects remote items, desktop-paused captures, disabled cloud sync, or unentitled accounts.
+   * Rejects remote items, desktop-paused captures, disabled cloud sync, account
+   * switches since capture (`expectedAccountId`), or unentitled accounts.
    */
-  async enqueueLocalPaste(paste: PasteData): Promise<CloudOutboxEntry | null> {
+  async enqueueLocalPaste(
+    paste: PasteData,
+    options?: { readonly expectedAccountId?: string | null },
+  ): Promise<CloudOutboxEntry | null> {
     if (paste.remote === true) {
+      return null;
+    }
+    if (options?.expectedAccountId === null) {
       return null;
     }
     if (await this.isUploadPaused()) {
@@ -237,6 +244,12 @@ export class CloudOutbox {
       snapshot.status !== "Ready" ||
       !snapshot.accountId ||
       !hasCloudEntitlement(snapshot.entitlement.plan)
+    ) {
+      return null;
+    }
+    if (
+      options?.expectedAccountId !== undefined &&
+      snapshot.accountId !== options.expectedAccountId
     ) {
       return null;
     }

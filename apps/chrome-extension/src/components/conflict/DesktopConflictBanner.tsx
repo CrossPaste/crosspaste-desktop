@@ -49,12 +49,17 @@ export function DesktopConflictBanner({
     );
   } else {
     title = t("desktop_conflict_banner_local_title");
-    description = t("desktop_conflict_banner_local_desc");
+    description = state.allowSyncDespiteConflict
+      ? t("desktop_conflict_banner_local_desc_override")
+      : t("desktop_conflict_banner_local_desc");
   }
 
+  const isHeuristic = state.kind === "heuristic_duplicate_detected";
   const statusLine = state.allowSyncDespiteConflict
     ? t("desktop_conflict_status_override_active")
-    : t("desktop_conflict_status_paused_readonly");
+    : isHeuristic
+      ? t("desktop_conflict_status_heuristic_paused_readonly")
+      : t("desktop_conflict_status_paused_readonly");
 
   return (
     <>
@@ -143,6 +148,7 @@ export function DesktopConflictBanner({
 
       <ConfirmOverrideDialog
         open={confirmOpen}
+        isHeuristic={isHeuristic}
         onCancel={() => setConfirmOpen(false)}
         onConfirm={() => {
           setConfirmOpen(false);

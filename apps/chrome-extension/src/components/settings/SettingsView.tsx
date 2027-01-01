@@ -313,7 +313,11 @@ export function SettingsView({
                 {conflictStatusText}
               </span>
               <span className="text-xs text-m3-on-surface-variant leading-relaxed">
-                {t("desktop_conflict_auto_resume_hint")}
+                {t(
+                  conflictState.kind === "heuristic_duplicate_detected"
+                    ? "desktop_conflict_heuristic_resume_hint"
+                    : "desktop_conflict_auto_resume_hint",
+                )}
               </span>
             </div>
           </div>
@@ -389,6 +393,7 @@ export function SettingsView({
 
       <ConfirmOverrideDialog
         open={confirmOverrideOpen}
+        isHeuristic={conflictState.kind === "heuristic_duplicate_detected"}
         onCancel={() => setConfirmOverrideOpen(false)}
         onConfirm={() => {
           setConfirmOverrideOpen(false);

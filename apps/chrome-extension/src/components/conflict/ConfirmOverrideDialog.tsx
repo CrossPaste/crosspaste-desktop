@@ -4,6 +4,7 @@ import { useI18n } from "@/shared/i18n/use-i18n";
 
 interface Props {
   open: boolean;
+  isHeuristic?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -12,7 +13,12 @@ interface Props {
  * Accessible native `<dialog>` secondary confirmation before allowing the Chrome
  * extension to keep syncing alongside a detected same-machine native Desktop app.
  */
-export function ConfirmOverrideDialog({ open, onConfirm, onCancel }: Props) {
+export function ConfirmOverrideDialog({
+  open,
+  isHeuristic = false,
+  onConfirm,
+  onCancel,
+}: Props) {
   const t = useI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
@@ -71,7 +77,11 @@ export function ConfirmOverrideDialog({ open, onConfirm, onCancel }: Props) {
         </div>
 
         <p className="text-[11px] text-m3-on-surface-variant bg-m3-surface-container rounded-lg px-3 py-2 leading-relaxed">
-          {t("desktop_conflict_auto_resume_hint")}
+          {t(
+            isHeuristic
+              ? "desktop_conflict_heuristic_resume_hint"
+              : "desktop_conflict_auto_resume_hint",
+          )}
         </p>
 
         <form method="dialog" className="flex items-center justify-end gap-2 pt-1">

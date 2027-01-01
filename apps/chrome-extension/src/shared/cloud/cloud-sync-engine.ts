@@ -335,8 +335,11 @@ export class CloudSyncEngine {
   }
 
   /** Enqueues a newly captured local paste (`remote !== true`) for cloud upload. */
-  async onLocalPasteCaptured(paste: PasteData): Promise<void> {
-    await this.outbox.enqueueLocalPaste(paste);
+  async onLocalPasteCaptured(
+    paste: PasteData,
+    options?: { readonly expectedAccountId?: string | null },
+  ): Promise<void> {
+    await this.outbox.enqueueLocalPaste(paste, options);
   }
 
   /**

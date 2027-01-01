@@ -777,4 +777,229 @@ describe("service-worker message handling and clipboard polling", () => {
       "fresh-copy-after-desktop-exit",
     );
   });
+
+  it("prevents AB-BA deadlock when desktop connects and disconnects during an in-flight clipboard read", async () => {
+    const sessionStore: Record<string, unknown> = {};
+    let resolvePendingRead: ((v: unknown) => void) | null = null;
+    let firstReadBlocked = true;
+
+    setupChromeStub(
+      { local_app_instance_id: "inst-deadlock-guard" },
+      sessionStore,
+      async (msg) => {
+        if (msg.type === "READ_CLIPBOARD") {
+          if (firstReadBlocked) {
+            firstReadBlocked = false;
+            return new Promise((resolve) => {
+              resolvePendingRead = resolve;
+            });
+          }
+          return {
+            text: "primed-clipboard-text",
+            html: null,
+            htmlBackgroundColor: null,
+            rtf: null,
+            imageDataUrl: null,
+            files: null,
+          };
+        }
+        return {};
+      },
+      { nativeHostMode: "disconnect" },
+    );
+
+    const mod = await loadServiceWorker();
+    const conflictManager = mod.getDesktopConflictManager();
+    await conflictManager.hydrate();
+
+    // Start pollClipboard() holding withClipboardLock on a slow READ_CLIPBOARD.
+    const pollPromise = mod.pollClipboard();
+    await vi.waitFor(() => {
+      expect(resolvePendingRead).not.toBeNull();
+    });
+
+    // While READ_CLIPBOARD holds withClipboardLock, desktop connects then disconnects
+    // (which triggers primeClipboardSignatureOnResume needing withClipboardLock).
+    await conflictManager.onNativeHostHeartbeat({
+      status: "running",
+      cloudSignedIn: true,
+      cloudSyncEnabled: true,
+      accountFingerprint: "0123456789abcdef",
+      receivedAt: Date.now(),
+    });
+    const disconnectPromise = conflictManager.onNativeHostDisconnected();
+
+    // Conflict manager state reads MUST stay responsive (not deadlocked behind clipboard lock).
+    const stateDuringPendingRead = await conflictManager.getState();
+    expect(stateDuringPendingRead.desktopConnected).toBe(false);
+
+    // Finish the in-flight clipboard read -> both pollClipboard and disconnectPromise resolve cleanly!
+    resolvePendingRead!({
+      text: "in-flight-local-copy",
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+    });
+    await Promise.all([pollPromise, disconnectPromise]);
+    expect((await conflictManager.getState()).capturePaused).toBe(false);
+  });
+
+  it("aborts a queued writeRemotePasteToClipboard if desktop protection activates while waiting on clipboard lock", async () => {
+    const { CrossPasteHash } = await import("@/shared/core");
+    const sessionStore: Record<string, unknown> = {};
+    let resolvePendingRead: ((v: unknown) => void) | null = null;
+    const writeClipboardSpy = vi.fn(async () => ({ success: true }));
+
+    setupChromeStub(
+      { local_app_instance_id: "inst-write-guard" },
+      sessionStore,
+      async (msg) => {
+        if (msg.type === "READ_CLIPBOARD") {
+          return new Promise((resolve) => {
+            resolvePendingRead = resolve;
+          });
+        }
+        if (msg.type === "WRITE_CLIPBOARD") {
+          return writeClipboardSpy();
+        }
+        return {};
+      },
+      { nativeHostMode: "disconnect" },
+    );
+
+    const mod = await loadServiceWorker();
+    const conflictManager = mod.getDesktopConflictManager();
+    await conflictManager.hydrate();
+
+    // Hold withClipboardLock via pollClipboard().
+    const pollPromise = mod.pollClipboard();
+    await vi.waitFor(() => {
+      expect(resolvePendingRead).not.toBeNull();
+    });
+
+    // Queue writeRemotePasteToClipboard behind pollClipboard() BEFORE protection activates.
+    const remoteText = "from-phone";
+    const remoteHash = CrossPasteHash.hashText(remoteText);
+    const writePromise = mod.writeRemotePasteToClipboard({
+      id: 3000,
+      appInstanceId: "inst-ios-1",
+      originDeviceId: "dev-ios-1",
+      pasteUuid: "01950000-0000-7000-8000-000000000303",
+      remote: true,
+      favorite: false,
+      pasteAppearItem: {
+        type: PasteType.TEXT,
+        identifiers: ["text/plain"],
+        hash: remoteHash,
+        size: remoteText.length,
+        text: remoteText,
+      },
+      pasteCollection: { pasteItems: [] },
+      pasteType: PasteTypeInt.TEXT,
+      source: "iPhone",
+      size: remoteText.length,
+      hash: remoteHash,
+      pasteState: PasteState.LOADED,
+      receivedAt: 3000,
+    });
+
+    // Desktop connects and activates protection BEFORE pollClipboard finishes.
+    await conflictManager.onNativeHostHeartbeat({
+      status: "running",
+      cloudSignedIn: true,
+      cloudSyncEnabled: true,
+      accountFingerprint: "0123456789abcdef",
+      receivedAt: Date.now(),
+    });
+    expect(await conflictManager.isCapturePaused()).toBe(true);
+
+    resolvePendingRead!({
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+    });
+    await pollPromise;
+    const wrote = await writePromise;
+    expect(wrote).toBe(false);
+    expect(writeClipboardSpy).not.toHaveBeenCalled();
+  });
+
+  it("skips cloud outbox enqueue if the signed-in account changes between clipboard capture and upload enqueue", async () => {
+    const sessionStore: Record<string, unknown> = {};
+    setupChromeStub(
+      { local_app_instance_id: "inst-account-pin" },
+      sessionStore,
+      async (msg) => {
+        if (msg.type === "READ_CLIPBOARD") {
+          return {
+            text: "account-a-secret",
+            html: null,
+            htmlBackgroundColor: null,
+            rtf: null,
+            imageDataUrl: null,
+            files: null,
+          };
+        }
+        return {};
+      },
+      { nativeHostMode: "disconnect" },
+    );
+
+    const mod = await loadServiceWorker();
+    const session = mod.getCloudSession();
+    const engine = mod.getCloudSyncEngine();
+    const conflictManager = mod.getDesktopConflictManager();
+    const enqueueSpy = vi.spyOn(
+      (await import("@/shared/storage/cloud-sync-store")).CloudSyncStore,
+      "enqueueUpload",
+    );
+
+    let activeAccountId = "acc-A";
+    vi.spyOn(session, "getSnapshot").mockImplementation(async () => ({
+      status: "Ready",
+      accountId: activeAccountId,
+      deviceId: `dev-${activeAccountId}`,
+      email: `${activeAccountId}@example.com`,
+      entitlement: {
+        plan: "cloud_monthly",
+        entitlementEndsAt: null,
+        entitlementResolved: true,
+        quota: {
+          storageBytes: 1024 * 1024 * 1024,
+          maxItemBytes: 100 * 1024 * 1024,
+          retentionDays: 30,
+        },
+        usedBytes: 0,
+      },
+      canDeleteAccount: true,
+      lastCheckedAt: 1000,
+      revokedReason: null,
+      revokedAt: null,
+      resendCooldownUntil: null,
+      resendCooldownEmail: null,
+    }));
+
+    // Simulate user switching from Account A -> Account B while heuristic detection runs.
+    vi.spyOn(conflictManager, "onLocalPasteCaptured").mockImplementationOnce(
+      async () => {
+        activeAccountId = "acc-B";
+        return conflictManager.getState();
+      },
+    );
+
+    const outboxSpy = vi.spyOn(engine.outbox, "enqueueLocalPaste");
+    await mod.pollClipboard();
+
+    expect(outboxSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ remote: false }),
+      { expectedAccountId: "acc-A" },
+    );
+    // Account B MUST NEVER receive an outbox upload entry for Account A's paste!
+    expect(enqueueSpy).not.toHaveBeenCalled();
+  });
 });

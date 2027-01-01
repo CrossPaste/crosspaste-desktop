@@ -370,6 +370,12 @@ export async function writeRemotePasteToClipboard(
   if (!payload) return false;
 
   return withClipboardLock(async () => {
+    // Re-check desktop conflict pause AFTER acquiring the clipboard lock so a remote
+    // write queued while a poll was running cannot overwrite the clipboard once desktop
+    // protection has activated.
+    if (await getDesktopConflictManager().isCapturePaused()) {
+      return false;
+    }
     const now = Date.now();
     const suppression = buildRemoteSuppressionRecord(paste, now);
     await setLastSignature(suppression.signature);
@@ -414,6 +420,13 @@ export async function writeRemotePasteToClipboard(
 }
 
 export async function pollClipboard(): Promise<void> {
+  let capturedForCloud: {
+    paste: PasteData;
+    pasteUuid: string;
+    capturedAt: number;
+    expectedAccountId: string | null;
+  } | null = null;
+
   await withClipboardLock(async () => {
     if (await getDesktopConflictManager().isCapturePaused()) {
       return;
@@ -524,21 +537,16 @@ export async function pollClipboard(): Promise<void> {
         const sessionSnap = await getCloudSession()
           .getSnapshot()
           .catch(() => null);
-        if (sessionSnap?.accountId && sessionSnap.status === "Ready") {
-          await getDesktopConflictManager()
-            .onLocalPasteCaptured({
-              accountId: sessionSnap.accountId,
-              hash: pasteData.hash,
-              pasteType: pasteData.pasteType,
-              pasteUuid,
-            })
-            .catch(() => {});
-        }
-        void getCloudSyncEngine()
-          .onLocalPasteCaptured({ ...pasteData, _id: storedId })
-          .catch((err) => {
-            console.error("[CloudOutbox] enqueueLocalPaste error:", err);
-          });
+        const expectedAccountId =
+          sessionSnap?.status === "Ready" && sessionSnap.accountId
+            ? sessionSnap.accountId
+            : null;
+        capturedForCloud = {
+          paste: { ...pasteData, _id: storedId },
+          pasteUuid,
+          capturedAt: now,
+          expectedAccountId,
+        };
       }
     } catch (e) {
       console.error("[pollClipboard] error:", e);
@@ -552,6 +560,36 @@ export async function pollClipboard(): Promise<void> {
       }
     }
   });
+
+  // Run heuristic conflict detection and cloud outbox enqueue AFTER releasing
+  // `withClipboardLock` to avoid AB-BA lock inversion with resume signature priming,
+  // while preserving strict detection-before-upload order and capture-time account pinning.
+  if (capturedForCloud) {
+    const captured = capturedForCloud as {
+      paste: PasteData;
+      pasteUuid: string;
+      capturedAt: number;
+      expectedAccountId: string | null;
+    };
+    if (captured.expectedAccountId) {
+      await getDesktopConflictManager()
+        .onLocalPasteCaptured({
+          accountId: captured.expectedAccountId,
+          hash: captured.paste.hash,
+          pasteType: captured.paste.pasteType,
+          pasteUuid: captured.pasteUuid,
+          capturedAt: captured.capturedAt,
+        })
+        .catch(() => {});
+    }
+    await getCloudSyncEngine()
+      .onLocalPasteCaptured(captured.paste, {
+        expectedAccountId: captured.expectedAccountId,
+      })
+      .catch((err) => {
+        console.error("[CloudOutbox] enqueueLocalPaste error:", err);
+      });
+  }
 }
 
 let clipboardPollTimer: ReturnType<typeof setTimeout> | null = null;
