@@ -1,0 +1,55 @@
+name: Chrome Extension CI
+
+on:
+  push:
+    branches: [main, feat/cloud-clipboard, "release/*"]
+    paths:
+      - "apps/chrome-extension/**"
+      - "Cargo.toml"
+      - "crates/crosspaste-ui-core/i18n/**"
+      - "crates/crosspaste-core/tests/fixtures/kotlin_golden.json"
+      - "crates/crosspaste-core/tests/fixtures/kotlin_file_hash_golden.json"
+      - ".github/workflows/chrome-extension-ci.yml"
+  pull_request:
+    paths:
+      - "apps/chrome-extension/**"
+      - "Cargo.toml"
+      - "crates/crosspaste-ui-core/i18n/**"
+      - "crates/crosspaste-core/tests/fixtures/kotlin_golden.json"
+      - "crates/crosspaste-core/tests/fixtures/kotlin_file_hash_golden.json"
+      - ".github/workflows/chrome-extension-ci.yml"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/chrome-extension
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/chrome-extension/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: apps/chrome-extension/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run generate:check
+      - run: pnpm run typecheck
+      - run: pnpm run test
+      - run: pnpm run build
+      - name: Verify built MV3 manifest and icon assets
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const m = JSON.parse(fs.readFileSync("dist/manifest.json", "utf8"));
+            if (m.manifest_version !== 3) throw new Error("Expected MV3");
+            for (const [size, rel] of Object.entries(m.icons ?? {})) {
+              const p = path.join("dist", rel);
+              if (!fs.existsSync(p)) throw new Error(`Missing built icon ${size}: ${p}`);
+            }
+            console.log("Verified dist/manifest.json and all icons.");
+          '
