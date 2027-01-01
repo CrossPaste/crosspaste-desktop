@@ -89,7 +89,8 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
     private bool _platformHooksInstalled;
     private bool _isQuitting;
     private bool _isExitingForUpdate;
-    private int _hostShutdownCompleted;
+    private int _shellTeardownCompleted;
+    private Task? _quitTask;
 
     public AppShellCoordinator(LaunchOptions launchOptions)
     {
@@ -255,7 +256,13 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
 
     public void ShutdownHostSynchronously()
     {
-        if (Interlocked.Exchange(ref _hostShutdownCompleted, 1) != 0)
+        TeardownShellResourcesForShutdown();
+        _lifecycle.ShutdownSynchronously();
+    }
+
+    private void TeardownShellResourcesForShutdown()
+    {
+        if (Interlocked.Exchange(ref _shellTeardownCompleted, 1) != 0)
         {
             return;
         }
@@ -310,7 +317,6 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
         _settingsStore.Dispose();
         _localeStore.Dispose();
         _historyStore.Dispose();
-        _lifecycle.ShutdownSynchronously();
     }
 
     public bool HandleShellWindowMessage(uint msg, nuint wParam, nint lParam)
@@ -347,10 +353,16 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
                     _trayController?.HandleDisplayOrWorkAreaChanged();
                 });
             }
-            var area = lParam != 0
-                ? Marshal.PtrToStringUni(lParam)
-                : null;
-            if (area is null || string.Equals(area, "ImmersiveColorSet", StringComparison.OrdinalIgnoreCase))
+            // Per Win32 WM_SETTINGCHANGE documentation, lParam is only a string pointer when
+            // wParam == 0 (policy/area broadcast); guard against small integer/ATOM values
+            // (<= 0xFFFF) before marshalling as UTF-16.
+            string? area = null;
+            if (wParam == 0 && unchecked((nuint)lParam) > 0xFFFF)
+            {
+                area = Marshal.PtrToStringUni(lParam);
+            }
+            if ((wParam == 0 && area is null)
+                || string.Equals(area, "ImmersiveColorSet", StringComparison.OrdinalIgnoreCase))
             {
                 _dispatcher.TryEnqueue(_systemThemeMonitor.Refresh);
             }
@@ -884,18 +896,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
 
     private void RelaunchApplicationAfterMigration()
     {
-        if (_isQuitting)
-        {
-            return;
-        }
-        _isQuitting = true;
-
-        _pasteController.CancelPendingSequence();
-        _searchWindow.CancelActiveTagDragForShutdown();
-        CleanupPlatformHooks();
-        ShutdownHostSynchronously();
-        _ = Win32Interop.RelaunchCurrentProcess();
-        _searchWindow.Close();
+        _ = BeginQuitAsync(relaunchAfterShutdown: true);
     }
 
     private void ApplySyncStatus(SyncStatus status)
@@ -1123,36 +1124,91 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
     private Task RequestExitForUpdateAsync()
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_dispatcher.TryEnqueue(() =>
-        {
-            try
-            {
-                QuitApplication();
-            }
-            finally
-            {
-                tcs.TrySetResult();
-            }
-        }))
+        if (!_dispatcher.TryEnqueue(() => _ = CompleteExitForUpdateAsync(tcs)))
         {
             tcs.TrySetResult();
         }
         return tcs.Task;
     }
 
+    private async Task CompleteExitForUpdateAsync(TaskCompletionSource tcs)
+    {
+        try
+        {
+            await BeginQuitAsync(relaunchAfterShutdown: false).ConfigureAwait(false);
+        }
+        finally
+        {
+            tcs.TrySetResult();
+        }
+    }
+
     private void QuitApplication()
     {
-        if (_isQuitting || (!_isExitingForUpdate && _storageStore.IsMigrating))
+        _ = BeginQuitAsync(relaunchAfterShutdown: false);
+    }
+
+    private Task BeginQuitAsync(bool relaunchAfterShutdown)
+    {
+        if (_isQuitting)
         {
-            return;
+            return _quitTask ?? Task.CompletedTask;
         }
+        if (!relaunchAfterShutdown && !_isExitingForUpdate && _storageStore.IsMigrating)
+        {
+            return Task.CompletedTask;
+        }
+
         _isQuitting = true;
 
-        _updateStore.Dispose();
+        // Hide the search window and detach UI/hooks/stores immediately on the UI thread, then
+        // drain Rust ServiceHost::shutdown off the UI thread so the WinUI message pump stays
+        // responsive throughout the graceful shutdown window (preventing Ghost Window / MoAppHang).
         _pasteController.CancelPendingSequence();
         _searchWindow.CancelActiveTagDragForShutdown();
         CleanupPlatformHooks();
-        ShutdownHostSynchronously();
-        _searchWindow.Close();
+        Win32Interop.ShowWindow(_searchWindow.Hwnd, Win32Interop.SwHide);
+        TeardownShellResourcesForShutdown();
+
+        var quitTask = CompleteQuitAfterHostShutdownAsync(relaunchAfterShutdown);
+        _quitTask = quitTask;
+        return quitTask;
+    }
+
+    private static readonly TimeSpan PendingSettingsDrainTimeout = TimeSpan.FromSeconds(3);
+
+    private async Task CompleteQuitAfterHostShutdownAsync(bool relaunchAfterShutdown)
+    {
+        // Drain any in-flight async settings updates (e.g. MSIX StartupTask or MCP toggle) with
+        // a bounded budget before shutting down the Rust host so recent changes are persisted.
+        await _settingsStore.DrainPendingUpdatesAsync(PendingSettingsDrainTimeout).ConfigureAwait(false);
+        await _lifecycle.ShutdownAsync().ConfigureAwait(false);
+
+        if (relaunchAfterShutdown)
+        {
+            _ = Win32Interop.RelaunchCurrentProcess();
+        }
+
+        var closedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_dispatcher.TryEnqueue(() =>
+        {
+            try
+            {
+                _searchWindow.Close();
+            }
+            catch (Exception ex)
+            {
+                ShellLogger.Warn("AppShellCoordinator", $"Closing search window on shutdown failed: {ex.Message}");
+            }
+            finally
+            {
+                closedTcs.TrySetResult();
+            }
+        }))
+        {
+            closedTcs.TrySetResult();
+        }
+
+        await closedTcs.Task.ConfigureAwait(false);
     }
 }

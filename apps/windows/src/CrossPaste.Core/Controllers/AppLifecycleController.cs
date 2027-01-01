@@ -19,11 +19,14 @@ public abstract record HostLifecycleState
 /// </summary>
 public sealed class AppLifecycleController : IDisposable
 {
+    private static readonly TimeSpan DefaultShutdownTimeout = TimeSpan.FromSeconds(10);
+
     private readonly Func<ICrossPasteHost> _hostFactory;
     private readonly IUiDispatcher _dispatcher;
     private readonly object _gate = new();
 
     private ICrossPasteHost? _host;
+    private Task? _shutdownTask;
     private bool _didShutdown;
     private bool _isStarting;
 
@@ -156,6 +159,7 @@ public sealed class AppLifecycleController : IDisposable
             }
             staleHost = _host;
             _host = null;
+            _shutdownTask = null;
             _didShutdown = false;
         }
 
@@ -189,50 +193,48 @@ public sealed class AppLifecycleController : IDisposable
     }
 
     /// <summary>
-    /// Synchronously shuts down the active host so <c>app.lock</c> is released before process exit.
-    /// Safe to call multiple times.
+    /// Shuts down the active host off the caller thread (sharing any in-flight shutdown task with
+    /// <see cref="ShutdownSynchronously"/>) so the WinUI message pump stays responsive while
+    /// <c>ServiceHost::shutdown</c> drains peers and releases <c>app.lock</c>.
+    /// Safe to call multiple times or concurrently with <see cref="ShutdownSynchronously"/>.
     /// </summary>
-    public void ShutdownSynchronously(TimeSpan? timeout = null)
+    public async Task ShutdownAsync(TimeSpan? timeout = null)
     {
-        ICrossPasteHost? hostToStop;
-        lock (_gate)
-        {
-            _didShutdown = true;
-            hostToStop = _host;
-            _host = null;
-        }
-
-        if (hostToStop is null)
+        var shutdownTask = BeginShutdownCore();
+        if (shutdownTask.IsCompleted)
         {
             return;
         }
 
-        var shutdownTask = Task.Run(() =>
+        try
         {
-            try
-            {
-                hostToStop.Shutdown();
-            }
-            catch (Exception ex)
-            {
-                ShellLogger.Warn("AppLifecycleController", $"Host shutdown failed: {ex.Message}");
-            }
-            finally
-            {
-                try
-                {
-                    hostToStop.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    ShellLogger.Warn("AppLifecycleController", $"Host dispose failed: {ex.Message}");
-                }
-            }
-        });
+            await shutdownTask.WaitAsync(timeout ?? DefaultShutdownTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            ShellLogger.Warn("AppLifecycleController", "Host shutdown timed out.");
+        }
+        catch (Exception ex)
+        {
+            ShellLogger.Warn("AppLifecycleController", $"Waiting for host shutdown failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Synchronously shuts down (or joins an in-flight <see cref="ShutdownAsync"/> of) the active
+    /// host so <c>app.lock</c> is released before process exit. Safe to call multiple times.
+    /// </summary>
+    public void ShutdownSynchronously(TimeSpan? timeout = null)
+    {
+        var shutdownTask = BeginShutdownCore();
+        if (shutdownTask.IsCompleted)
+        {
+            return;
+        }
 
         try
         {
-            if (!shutdownTask.Wait(timeout ?? TimeSpan.FromSeconds(10)))
+            if (!shutdownTask.Wait(timeout ?? DefaultShutdownTimeout))
             {
                 ShellLogger.Warn("AppLifecycleController", "Host shutdown timed out.");
             }
@@ -240,6 +242,49 @@ public sealed class AppLifecycleController : IDisposable
         catch (Exception ex)
         {
             ShellLogger.Warn("AppLifecycleController", $"Waiting for host shutdown failed: {ex.Message}");
+        }
+    }
+
+    private Task BeginShutdownCore()
+    {
+        lock (_gate)
+        {
+            _didShutdown = true;
+            if (_shutdownTask is not null)
+            {
+                return _shutdownTask;
+            }
+
+            var hostToStop = _host;
+            _host = null;
+            if (hostToStop is null)
+            {
+                return Task.CompletedTask;
+            }
+
+            _shutdownTask = Task.Run(() =>
+            {
+                try
+                {
+                    hostToStop.Shutdown();
+                }
+                catch (Exception ex)
+                {
+                    ShellLogger.Warn("AppLifecycleController", $"Host shutdown failed: {ex.Message}");
+                }
+                finally
+                {
+                    try
+                    {
+                        hostToStop.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        ShellLogger.Warn("AppLifecycleController", $"Host dispose failed: {ex.Message}");
+                    }
+                }
+            });
+            return _shutdownTask;
         }
     }
 
