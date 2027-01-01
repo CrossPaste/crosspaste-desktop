@@ -371,14 +371,6 @@ public sealed partial class CrossPasteMainWindow
         var fontSize = compact ? 13.0 : 14.0;
         var fgArgb = tintArgb ?? (selected ? _palette.Scheme.OnPrimaryContainer : _palette.Scheme.OnSurfaceVariant);
 
-        var rowGrid = new Grid
-        {
-            ColumnSpacing = 6,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
         var row = new Grid
         {
             ColumnSpacing = 10,
@@ -392,10 +384,36 @@ public sealed partial class CrossPasteMainWindow
             Icon = icon,
             IconSize = iconSize,
             Foreground = ThemeBrushHelper.BrushFromArgb(fgArgb),
+            HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        Grid.SetColumn(iconView, 0);
-        row.Children.Add(iconView);
+
+        FrameworkElement leadingIcon = iconView;
+        if (showBadge)
+        {
+            var iconHost = new Grid
+            {
+                Width = iconSize,
+                Height = iconSize,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            iconHost.Children.Add(iconView);
+
+            var badgeDot = new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, -2, -2, 0),
+                IsHitTestVisible = false,
+            };
+            iconHost.Children.Add(badgeDot);
+            leadingIcon = iconHost;
+        }
+        Grid.SetColumn(leadingIcon, 0);
+        row.Children.Add(leadingIcon);
 
         var titleText = new TextBlock
         {
@@ -410,21 +428,6 @@ public sealed partial class CrossPasteMainWindow
         };
         Grid.SetColumn(titleText, 1);
         row.Children.Add(titleText);
-        Grid.SetColumn(row, 0);
-        rowGrid.Children.Add(row);
-
-        if (showBadge)
-        {
-            var badgeDot = new Ellipse
-            {
-                Width = 6,
-                Height = 6,
-                Fill = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            Grid.SetColumn(badgeDot, 1);
-            rowGrid.Children.Add(badgeDot);
-        }
 
         var baseBg = selected
             ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.PrimaryContainer)
@@ -444,7 +447,7 @@ public sealed partial class CrossPasteMainWindow
             CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(0),
             Background = baseBg,
-            Content = rowGrid,
+            Content = row,
         };
         btn.Resources["ButtonBackgroundPointerOver"] = hoverBg;
         btn.Resources["ButtonBackgroundPressed"] = hoverBg;

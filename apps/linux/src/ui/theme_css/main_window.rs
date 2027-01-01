@@ -270,6 +270,14 @@ button.cp-sidebar-item.cp-warning {{
     background-color: {error};
 }}
 
+.cp-sidebar-badge-dot {{
+    transform: translate(2px, -2px);
+}}
+
+.cp-sidebar-badge-dot:dir(rtl) {{
+    transform: translate(-2px, -2px);
+}}
+
 .cp-section-header {{
     color: {section_title};
     font-size: 14px;
