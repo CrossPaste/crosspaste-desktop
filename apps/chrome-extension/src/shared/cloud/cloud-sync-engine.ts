@@ -47,7 +47,9 @@ import {
 import type { CloudThumbnailEncoder } from "./thumbnail";
 import {
   DEFAULT_CLOUD_SYNC_SETTINGS,
+  clampAutoUploadMaxSizeMib,
   hasCloudEntitlement,
+  type CloudDeviceList,
   type CloudItem,
   type CloudSessionSnapshot,
   type CloudSyncNotice,
@@ -65,6 +67,9 @@ export interface CloudSyncStatusSnapshot {
   readonly outboxPendingCount: number;
   readonly outboxFailedCount: number;
   readonly devices: readonly CloudDeviceRecord[];
+  readonly maxDevices: number;
+  readonly canManageDevices: boolean;
+  readonly lastNotice: CloudSyncNotice | null;
 }
 
 export interface CloudSyncEngineOptions {
@@ -112,6 +117,7 @@ export async function loadCloudSyncSettings(): Promise<CloudSyncSettings> {
         typeof obj.autoDownloadOriginalImage === "boolean"
           ? obj.autoDownloadOriginalImage
           : DEFAULT_CLOUD_SYNC_SETTINGS.autoDownloadOriginalImage,
+      autoUploadMaxSizeMib: clampAutoUploadMaxSizeMib(obj.autoUploadMaxSizeMib),
     };
   } catch {
     return { ...DEFAULT_CLOUD_SYNC_SETTINGS };
@@ -135,6 +141,10 @@ export async function saveCloudSyncSettings(
       typeof patch.autoDownloadOriginalImage === "boolean"
         ? patch.autoDownloadOriginalImage
         : current.autoDownloadOriginalImage,
+    autoUploadMaxSizeMib:
+      patch.autoUploadMaxSizeMib !== undefined
+        ? clampAutoUploadMaxSizeMib(patch.autoUploadMaxSizeMib)
+        : current.autoUploadMaxSizeMib,
   };
   await chrome.storage.local.set({ [STORAGE_KEY_CLOUD_SYNC_SETTINGS]: next });
   return next;
@@ -152,6 +162,9 @@ export class CloudSyncEngine {
   private readonly onBroadcast?: (message: unknown) => void;
   private readonly clockMs: () => number;
   private activeAccountId: string | null = null;
+  private lastNotice: CloudSyncNotice | null = null;
+  private cachedMaxDevices = 5;
+  private cachedCanManageDevices = true;
 
   constructor(options: CloudSyncEngineOptions) {
     this.session = options.session;
@@ -178,6 +191,8 @@ export class CloudSyncEngine {
       onPasteUpdated: () => broadcast({ type: "PASTE_UPDATED" }),
       onPasteDeleted: (pasteId) =>
         broadcast({ type: "PASTE_DELETED", pasteId }),
+      onProgress: (progress) =>
+        broadcast({ type: "CLOUD_BLOB_DOWNLOAD_PROGRESS", progress }),
     });
 
     this.outbox = new CloudOutbox({
@@ -189,8 +204,11 @@ export class CloudSyncEngine {
       clockMs: this.clockMs,
       isUploadPaused: options.isUploadPaused,
       isCloudSyncEnabled: async () => (await loadCloudSyncSettings()).enableCloudSync,
-      onNotice: (notice: CloudSyncNotice) =>
-        broadcast({ type: "CLOUD_SYNC_NOTICE", notice }),
+      getAutoUploadMaxBytes: async () =>
+        (await loadCloudSyncSettings()).autoUploadMaxSizeMib * 1024 * 1024,
+      onNotice: (notice: CloudSyncNotice) => {
+        this.recordNotice(notice);
+      },
       onPasteMutated: () => broadcast({ type: "PASTE_UPDATED" }),
       onPasteDeleted: (pasteId) =>
         broadcast({ type: "PASTE_DELETED", pasteId }),
@@ -254,6 +272,9 @@ export class CloudSyncEngine {
 
     if (!isSignedIn || !snapshot.accountId) {
       this.activeAccountId = null;
+      this.lastNotice = null;
+      this.cachedMaxDevices = 5;
+      this.cachedCanManageDevices = true;
       this.link.stop();
       this.outbox.stop();
       this.listener.stop();
@@ -263,6 +284,9 @@ export class CloudSyncEngine {
 
     // Cancel any previous account's in-flight listener/outbox work before binding the new account.
     if (this.activeAccountId && this.activeAccountId !== snapshot.accountId) {
+      this.lastNotice = null;
+      this.cachedMaxDevices = 5;
+      this.cachedCanManageDevices = true;
       this.link.stop();
       this.outbox.stop();
       this.listener.stop();
@@ -272,6 +296,10 @@ export class CloudSyncEngine {
     const isEntitled =
       snapshot.status === "Ready" &&
       hasCloudEntitlement(snapshot.entitlement.plan);
+    if (isEntitled && this.lastNotice?.kind === "subscription_required") {
+      this.lastNotice = null;
+      this.onBroadcast?.({ type: "CLOUD_SYNC_NOTICE_CLEARED" });
+    }
 
     if (settings.enableCloudSync) {
       await this.ensureWatchdogAlarm();
@@ -446,6 +474,39 @@ export class CloudSyncEngine {
     return next;
   }
 
+  /** Persists & broadcasts a non-intrusive sync notice (quota, subscription, item size). */
+  recordNotice(notice: CloudSyncNotice): void {
+    this.lastNotice = notice;
+    this.onBroadcast?.({ type: "CLOUD_SYNC_NOTICE", notice });
+  }
+
+  /** Clears the latest inline sync notice after user dismissal. */
+  dismissNotice(): void {
+    this.lastNotice = null;
+    this.onBroadcast?.({ type: "CLOUD_SYNC_NOTICE_CLEARED" });
+  }
+
+  /** Persists a freshly fetched device list into `CloudSyncStore` and notifies Side Panel. */
+  async syncFetchedDeviceList(
+    accountId: string,
+    deviceList: CloudDeviceList,
+  ): Promise<CloudDeviceRecord[]> {
+    this.cachedMaxDevices = deviceList.maxDevices;
+    this.cachedCanManageDevices = deviceList.canManageDevices;
+    const devices = await CloudSyncStore.replaceAccountDevices(
+      accountId,
+      deviceList.devices,
+      this.clockMs(),
+    );
+    this.onBroadcast?.({
+      type: "CLOUD_DEVICES_UPDATED",
+      devices,
+      maxDevices: deviceList.maxDevices,
+      canManageDevices: deviceList.canManageDevices,
+    });
+    return devices;
+  }
+
   async getSyncStatus(): Promise<CloudSyncStatusSnapshot> {
     const [snapshot, settings] = await Promise.all([
       this.session.getSnapshot(),
@@ -460,6 +521,9 @@ export class CloudSyncEngine {
         outboxPendingCount: 0,
         outboxFailedCount: 0,
         devices: [],
+        maxDevices: this.cachedMaxDevices,
+        canManageDevices: this.cachedCanManageDevices,
+        lastNotice: this.lastNotice,
       };
     }
     const [syncState, outboxRows, devices] = await Promise.all([
@@ -480,6 +544,9 @@ export class CloudSyncEngine {
       outboxPendingCount,
       outboxFailedCount,
       devices,
+      maxDevices: this.cachedMaxDevices,
+      canManageDevices: this.cachedCanManageDevices,
+      lastNotice: this.lastNotice,
     };
   }
 
@@ -567,12 +634,7 @@ export class CloudSyncEngine {
   private async refreshAndStoreDevices(accountId: string): Promise<void> {
     const res = await this.session.refreshDevices();
     if (!res.ok) return;
-    const devices = await CloudSyncStore.replaceAccountDevices(
-      accountId,
-      res.value.devices,
-      this.clockMs(),
-    );
-    this.onBroadcast?.({ type: "CLOUD_DEVICES_UPDATED", devices });
+    await this.syncFetchedDeviceList(accountId, res.value);
   }
 
   private async ensureWatchdogAlarm(): Promise<void> {

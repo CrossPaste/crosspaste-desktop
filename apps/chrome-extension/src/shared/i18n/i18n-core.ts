@@ -32,7 +32,12 @@ export function buildTranslator(lang: string): TranslateFn {
   return function t(key: string, ...args: (string | number)[]): string {
     let text = messages[key] ?? key;
     for (const arg of args) {
-      text = text.replace("%s", String(arg));
+      const value = String(arg);
+      if (text.includes("%s")) {
+        text = text.replace("%s", value);
+      } else {
+        text = text.replace(/\{\s*\$[a-zA-Z0-9_]+\s*\}/, value);
+      }
     }
     return text;
   };

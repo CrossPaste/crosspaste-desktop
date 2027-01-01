@@ -5,6 +5,7 @@
  */
 export const AppUrls = {
   homeUrl: "https://crosspaste.com",
+  cloudUrl: "https://crosspaste.com/cloud",
   changeLogUrl: "https://github.com/crosspaste/crosspaste-desktop/blob/main/CHANGELOG.md",
   issueTrackerUrl: "https://github.com/CrossPaste/crosspaste-desktop/issues",
 } as const;

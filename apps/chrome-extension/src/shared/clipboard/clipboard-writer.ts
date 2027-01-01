@@ -6,6 +6,7 @@ import type {
   HtmlPasteItem,
   ImagesPasteItem,
   ColorPasteItem,
+  RtfPasteItem,
 } from "@/shared/models/paste-item";
 import type { PasteData } from "@/shared/models/paste-data";
 import {
@@ -167,6 +168,9 @@ export function canCopyPasteData(
       case PasteType.HTML:
         if ((item as HtmlPasteItem).html.length > 0) return true;
         break;
+      case PasteType.RTF:
+        if ((item as RtfPasteItem).rtf.length > 0) return true;
+        break;
       case PasteType.IMAGE: {
         const img = item as ImagesPasteItem;
         if (!isCopyableImageItem(img)) break;
@@ -206,6 +210,7 @@ export async function copyPasteData(data: PasteData): Promise<void> {
   const blobs: Record<string, Blob> = {};
   let plainText: string | null = null;
   let fallbackColorText: string | null = null;
+  let fallbackRtfText: string | null = null;
 
   for (const item of allItems) {
     switch (item.type) {
@@ -222,6 +227,11 @@ export async function copyPasteData(data: PasteData): Promise<void> {
       case PasteType.COLOR:
         if (!fallbackColorText) {
           fallbackColorText = formatColorFallback((item as ColorPasteItem).color);
+        }
+        break;
+      case PasteType.RTF:
+        if (!fallbackRtfText && (item as RtfPasteItem).rtf.length > 0) {
+          fallbackRtfText = (item as RtfPasteItem).rtf;
         }
         break;
       case PasteType.HTML:
@@ -255,8 +265,8 @@ export async function copyPasteData(data: PasteData): Promise<void> {
     }
   }
 
-  // Always prefer verbatim text/URL over synthetic color formatting.
-  const finalPlainText = plainText ?? fallbackColorText;
+  // Always prefer verbatim text/URL over synthetic color or raw RTF fallback.
+  const finalPlainText = plainText ?? fallbackColorText ?? fallbackRtfText;
   if (finalPlainText) {
     blobs["text/plain"] = new Blob([finalPlainText], { type: "text/plain" });
   }

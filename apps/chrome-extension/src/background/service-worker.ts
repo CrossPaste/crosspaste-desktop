@@ -508,6 +508,19 @@ export async function pollClipboard(): Promise<void> {
         pasteType: collected.pasteType,
       });
       if (inlineImageOversized || collected.size > maxAllowedSize) {
+        const sessionSnap = await getCloudSession()
+          .getSnapshot()
+          .catch(() => null);
+        if (sessionSnap?.status === "Ready" && sessionSnap.accountId) {
+          getCloudSyncEngine().recordNotice({
+            kind: "item_too_large",
+            pasteUuid: "",
+            actualBytes: collected.size,
+            maxBytes: maxAllowedSize,
+            pasteType: collected.pasteType,
+            message: null,
+          });
+        }
         return;
       }
 
@@ -1183,12 +1196,40 @@ async function handleMessage(
       return { session: await getCloudSession().dismissRevoked() };
     case "CLOUD_REFRESH_ACCOUNT":
       return getCloudSession().refreshAccount();
-    case "CLOUD_GET_DEVICES":
-      return getCloudSession().refreshDevices();
-    case "CLOUD_REMOVE_DEVICE":
-      return getCloudSession().removeDevice(
-        typeof message.deviceId === "string" ? message.deviceId : "",
-      );
+    case "CLOUD_GET_DEVICES": {
+      const res = await getCloudSession().refreshDevices();
+      if (res.ok) {
+        const snap = await getCloudSession().getSnapshot();
+        if (snap.accountId) {
+          await getCloudSyncEngine().syncFetchedDeviceList(
+            snap.accountId,
+            res.value,
+          );
+        }
+      }
+      return res;
+    }
+    case "CLOUD_REMOVE_DEVICE": {
+      const deviceId =
+        typeof message.deviceId === "string" ? message.deviceId : "";
+      const res = await getCloudSession().removeDevice(deviceId);
+      if (res.ok) {
+        const snap = await getCloudSession().getSnapshot();
+        if (snap.accountId && (snap.status === "Ready" || snap.status === "SignedInNoPlan")) {
+          const refreshed = await getCloudSession().refreshDevices();
+          if (refreshed.ok) {
+            await getCloudSyncEngine().syncFetchedDeviceList(
+              snap.accountId,
+              refreshed.value,
+            );
+          }
+        }
+      }
+      return res;
+    }
+    case "CLOUD_DISMISS_NOTICE":
+      getCloudSyncEngine().dismissNotice();
+      return { dismissed: true };
     case "CLOUD_GET_SYNC_STATUS":
       return getCloudSyncEngine().getSyncStatus();
     case "CLOUD_UPDATE_SYNC_SETTINGS": {

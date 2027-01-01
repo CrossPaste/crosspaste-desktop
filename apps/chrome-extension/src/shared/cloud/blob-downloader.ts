@@ -22,6 +22,7 @@ import type { CloudSyncClient } from "./sync-client";
 import {
   CloudFailureCode,
   isItemDeletedFailure,
+  type CloudBlobDownloadProgress,
   type CloudDownloadTarget,
 } from "./types";
 
@@ -64,6 +65,7 @@ export interface CloudBlobDownloaderOptions {
   readonly onBlobsReady?: (hash: string) => void;
   readonly onPasteUpdated?: () => void;
   readonly onPasteDeleted?: (pasteId: number) => void;
+  readonly onProgress?: (progress: CloudBlobDownloadProgress) => void;
 }
 
 function resolveBlobStoreHash(paste: PasteData): string {
@@ -93,6 +95,7 @@ export class CloudBlobDownloader {
   private readonly onBlobsReady?: (hash: string) => void;
   private readonly onPasteUpdated?: () => void;
   private readonly onPasteDeleted?: (pasteId: number) => void;
+  private readonly onProgress?: (progress: CloudBlobDownloadProgress) => void;
 
   private readonly inFlight = new Map<string, Promise<BlobDownloadResult>>();
 
@@ -105,6 +108,7 @@ export class CloudBlobDownloader {
     this.onBlobsReady = options.onBlobsReady;
     this.onPasteUpdated = options.onPasteUpdated;
     this.onPasteDeleted = options.onPasteDeleted;
+    this.onProgress = options.onProgress;
   }
 
   /**
@@ -283,6 +287,17 @@ export class CloudBlobDownloader {
         };
       }
 
+      const reportProgress = (loadedBytes: number, totalBytes: number) => {
+        this.onProgress?.({
+          pasteUuid,
+          blobIdx: blob.idx,
+          loadedBytes,
+          totalBytes: Math.max(totalBytes, blob.size),
+        });
+      };
+
+      reportProgress(0, blob.size);
+
       let r2Res = await this.r2Client.downloadDecryptedBlob({
         target,
         key: keyRes.value.keyBytes,
@@ -291,6 +306,7 @@ export class CloudBlobDownloader {
         blobIdx: blob.idx,
         expectedPlaintextSize: blob.size,
         expectedPlaintextSha256: blob.sha256,
+        onProgress: reportProgress,
       });
 
       // Refresh expired presigned GET URL once on HTTP 403.
@@ -319,6 +335,7 @@ export class CloudBlobDownloader {
             blobIdx: blob.idx,
             expectedPlaintextSize: blob.size,
             expectedPlaintextSha256: blob.sha256,
+            onProgress: reportProgress,
           });
         }
       }

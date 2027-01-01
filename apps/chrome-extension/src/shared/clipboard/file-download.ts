@@ -3,6 +3,12 @@ import type { FilesPasteItem, ImagesPasteItem } from "@/shared/models/paste-item
 import { NotificationManager } from "@/shared/notification/notification-manager";
 import { BlobStore } from "@/shared/storage/blob-store";
 
+export interface DownloadPasteMessages {
+  readonly unavailable?: string;
+  readonly downloading?: (fileName: string) => string;
+  readonly failed?: string;
+}
+
 /**
  * Trigger browser downloads for stored FILE or IMAGE blobs via the background
  * service worker. When `availableFileNames` is omitted, checks `BlobStore`
@@ -11,8 +17,18 @@ import { BlobStore } from "@/shared/storage/blob-store";
 export async function downloadPasteFiles(
   data: PasteData,
   availableFileNames?: readonly string[],
-  unavailableMessage = "File content not saved locally",
+  unavailableOrMessages: string | DownloadPasteMessages = "File content not saved locally",
 ): Promise<boolean> {
+  const messages: DownloadPasteMessages =
+    typeof unavailableOrMessages === "string"
+      ? { unavailable: unavailableOrMessages }
+      : unavailableOrMessages;
+  const unavailableMessage =
+    messages.unavailable ?? "File content not saved locally";
+  const formatDownloading =
+    messages.downloading ?? ((name: string) => `Downloading ${name}`);
+  const failedMessage = messages.failed ?? "Download failed";
+
   const item = data.pasteAppearItem ?? data.pasteCollection.pasteItems[0];
   if (!item || (item.type !== "files" && item.type !== "images")) return false;
   const fileItem = item as FilesPasteItem | ImagesPasteItem;
@@ -54,12 +70,12 @@ export async function downloadPasteFiles(
       })) as { success: boolean; error?: string };
       if (result.success) {
         anyDownloaded = true;
-        NotificationManager.success(`Downloading ${fileName}`);
+        NotificationManager.success(formatDownloading(fileName));
       } else {
-        NotificationManager.error(result.error ?? "Download failed");
+        NotificationManager.error(result.error || failedMessage);
       }
     } catch {
-      NotificationManager.error("Download failed");
+      NotificationManager.error(failedMessage);
     }
   }
   return anyDownloaded;

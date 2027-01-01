@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+:root {
+  color-scheme: light;
+}
+
 @theme {
   /* M3 Surface */
   --color-m3-surface: #FFFFFF;
@@ -49,6 +53,8 @@
 }
 
 .dark {
+  color-scheme: dark;
+
   --color-m3-surface: #0A0A0A;
   --color-m3-surface-bright: #1A1A1A;
   --color-m3-surface-container: #171717;
@@ -90,6 +96,19 @@
   --color-scrollbar-thumb-hover: rgba(255, 255, 255, 0.35);
 }
 
+/* Visually hidden utility (accessible to screen readers) */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
 /* Thin scrollbar with transparent track */
 ::-webkit-scrollbar {
   width: 4px;
@@ -118,4 +137,84 @@ dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
   background-color: rgba(0, 0, 0, 0.45);
+}
+
+/* Semantic styled <progress> bar (determinate + indeterminate) */
+progress.cp-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  --progress-bar-radius: 9999px;
+  --progress-bar-track: color-mix(in srgb, var(--color-m3-outline-variant) 60%, transparent);
+  --progress-bar-fill: var(--color-m3-primary);
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-animation-duration: 1.4s;
+  border-radius: var(--progress-bar-radius);
+  background: var(--progress-bar-track);
+}
+
+progress.cp-progress[data-tone="warning"] {
+  --progress-bar-fill: var(--color-m3-warning);
+}
+
+progress.cp-progress[data-tone="error"] {
+  --progress-bar-fill: var(--color-m3-error);
+}
+
+progress.cp-progress[data-tone="success"] {
+  --progress-bar-fill: var(--color-m3-success);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.cp-progress {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+}
+
+progress.cp-progress:indeterminate {
+  --progress-bar-animation: cp-progress-indeterminate
+    var(--progress-bar-indeterminate-animation-duration) infinite linear;
+}
+
+progress.cp-progress:dir(rtl):indeterminate {
+  --progress-bar-animation: cp-progress-indeterminate
+    var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
+}
+
+progress.cp-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.cp-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.cp-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+@keyframes cp-progress-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
+/* Native form range accent */
+input[type="range"].cp-range {
+  accent-color: var(--color-m3-primary);
 }

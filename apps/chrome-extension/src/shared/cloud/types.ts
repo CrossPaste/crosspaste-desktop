@@ -444,6 +444,29 @@ export interface CloudManifestPatchResponse {
   readonly seq: number;
 }
 
+export const MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB = 1;
+export const MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB = 100;
+export const DEFAULT_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB = 25;
+
+export function clampAutoUploadMaxSizeMib(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return DEFAULT_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB;
+  }
+  const rounded = Math.round(raw);
+  return Math.min(
+    MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+    Math.max(MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB, rounded),
+  );
+}
+
+/** Real-time R2 blob download progress broadcast to Side Panel UI. */
+export interface CloudBlobDownloadProgress {
+  readonly pasteUuid: string;
+  readonly blobIdx: number;
+  readonly loadedBytes: number;
+  readonly totalBytes: number;
+}
+
 /** Structured cloud sync notices broadcast to Side Panel UI. */
 export type CloudSyncNotice =
   | {
@@ -461,6 +484,15 @@ export type CloudSyncNotice =
       readonly pasteUuid: string;
       readonly actualBytes: number;
       readonly maxBytes: number;
+      readonly pasteType?: number;
+      readonly message: string | null;
+    }
+  | {
+      readonly kind: "auto_upload_size_exceeded";
+      readonly pasteUuid: string;
+      readonly actualBytes: number;
+      readonly maxBytes: number;
+      readonly pasteType?: number;
       readonly message: string | null;
     };
 
@@ -468,12 +500,14 @@ export interface CloudSyncSettings {
   readonly enableCloudSync: boolean;
   readonly autoWriteRemoteToClipboard: boolean;
   readonly autoDownloadOriginalImage: boolean;
+  readonly autoUploadMaxSizeMib: number;
 }
 
 export const DEFAULT_CLOUD_SYNC_SETTINGS: CloudSyncSettings = Object.freeze({
   enableCloudSync: true,
   autoWriteRemoteToClipboard: false,
   autoDownloadOriginalImage: false,
+  autoUploadMaxSizeMib: DEFAULT_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
 });
 
 /**

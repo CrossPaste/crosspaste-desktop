@@ -113,6 +113,7 @@ export interface CloudOutboxOptions {
   readonly clockMs?: () => number;
   readonly isUploadPaused?: () => boolean | Promise<boolean>;
   readonly isCloudSyncEnabled?: () => Promise<boolean>;
+  readonly getAutoUploadMaxBytes?: () => Promise<number>;
   readonly onNotice?: (notice: CloudSyncNotice) => void;
   readonly onPasteMutated?: () => void;
   readonly onPasteDeleted?: (pasteId: number) => void;
@@ -120,7 +121,11 @@ export interface CloudOutboxOptions {
 
 type PrepareOutcome =
   | { readonly kind: "ready"; readonly snapshot: PersistedUploadSnapshot }
-  | { readonly kind: "drop"; readonly reason: string }
+  | {
+      readonly kind: "drop";
+      readonly reason: string;
+      readonly notice?: CloudSyncNotice;
+    }
   | {
       readonly kind: "terminal_error";
       readonly errorCode: string;
@@ -175,6 +180,7 @@ export class CloudOutbox {
   private readonly clockMs: () => number;
   private readonly isUploadPaused: () => boolean | Promise<boolean>;
   private readonly isCloudSyncEnabled: () => Promise<boolean>;
+  private readonly getAutoUploadMaxBytes?: () => Promise<number>;
   private readonly onNotice?: (notice: CloudSyncNotice) => void;
   private readonly onPasteMutated?: () => void;
   private readonly onPasteDeleted?: (pasteId: number) => void;
@@ -197,6 +203,7 @@ export class CloudOutbox {
     this.isUploadPaused = options.isUploadPaused ?? (() => false);
     this.isCloudSyncEnabled =
       options.isCloudSyncEnabled ?? (async () => true);
+    this.getAutoUploadMaxBytes = options.getAutoUploadMaxBytes;
     this.onNotice = options.onNotice;
     this.onPasteMutated = options.onPasteMutated;
     this.onPasteDeleted = options.onPasteDeleted;
@@ -666,6 +673,9 @@ export class CloudOutbox {
         contentKey,
       );
       if (prepared.kind === "drop") {
+        if (prepared.notice) {
+          this.onNotice?.(prepared.notice);
+        }
         await CloudSyncStore.completeInFlight(
           entry.accountId,
           entry.pasteUuid,
@@ -768,6 +778,9 @@ export class CloudOutbox {
     const effectiveHardLimit =
       quotaMax > 0 ? Math.min(typeLimit, quotaMax) : typeLimit;
     const maxTotalCipherBytes = quotaMax > 0 ? quotaMax : CLOUD_MAX_FILE_BYTES;
+    const autoUploadMaxBytes = this.getAutoUploadMaxBytes
+      ? await this.getAutoUploadMaxBytes().catch(() => 0)
+      : 0;
     const originCreateTime = paste.receivedAt ?? paste.id ?? this.clockMs();
     const createdAtSeconds = Math.floor(originCreateTime / 1000);
 
@@ -781,6 +794,7 @@ export class CloudOutbox {
         kind,
         contentKey,
         effectiveHardLimit,
+        autoUploadMaxBytes,
         originCreateTime,
         createdAtSeconds,
       );
@@ -791,6 +805,7 @@ export class CloudOutbox {
         kind,
         contentKey,
         effectiveHardLimit,
+        autoUploadMaxBytes,
         originCreateTime,
         createdAtSeconds,
       );
@@ -801,6 +816,7 @@ export class CloudOutbox {
         kind,
         contentKey,
         effectiveHardLimit,
+        autoUploadMaxBytes,
         originCreateTime,
         createdAtSeconds,
       );
@@ -826,6 +842,7 @@ export class CloudOutbox {
           pasteUuid: entry.pasteUuid,
           actualBytes: totalCipherBytes,
           maxBytes: maxTotalCipherBytes,
+          pasteType: paste.pasteType,
           message: `Item exceeds maximum cloud upload size (${maxTotalCipherBytes} bytes)`,
         },
       };
@@ -840,6 +857,7 @@ export class CloudOutbox {
     kind: Exclude<CloudItemKind, "unknown">,
     contentKey: CloudContentKey,
     effectiveHardLimit: number,
+    autoUploadMaxBytes: number,
     originCreateTime: number,
     createdAtSeconds: number,
   ): Promise<PrepareOutcome> {
@@ -856,7 +874,22 @@ export class CloudOutbox {
           pasteUuid: entry.pasteUuid,
           actualBytes: paste.size,
           maxBytes: effectiveHardLimit,
+          pasteType: paste.pasteType,
           message: "Clipboard text exceeds 2 MiB cloud limit",
+        },
+      };
+    }
+    if (autoUploadMaxBytes > 0 && paste.size > autoUploadMaxBytes) {
+      return {
+        kind: "drop",
+        reason: "exceeds_auto_upload_threshold",
+        notice: {
+          kind: "auto_upload_size_exceeded",
+          pasteUuid: entry.pasteUuid,
+          actualBytes: paste.size,
+          maxBytes: autoUploadMaxBytes,
+          pasteType: paste.pasteType,
+          message: null,
         },
       };
     }
@@ -916,6 +949,7 @@ export class CloudOutbox {
           pasteUuid: entry.pasteUuid,
           actualBytes: bodyBytes.byteLength,
           maxBytes: effectiveHardLimit,
+          pasteType: paste.pasteType,
           message: "Clipboard content exceeds 2 MiB cloud limit",
         },
       };
@@ -988,6 +1022,7 @@ export class CloudOutbox {
     kind: Exclude<CloudItemKind, "unknown">,
     contentKey: CloudContentKey,
     effectiveHardLimit: number,
+    autoUploadMaxBytes: number,
     originCreateTime: number,
     createdAtSeconds: number,
   ): Promise<PrepareOutcome> {
@@ -1037,7 +1072,22 @@ export class CloudOutbox {
             pasteUuid: entry.pasteUuid,
             actualBytes: totalPlainBytes,
             maxBytes: effectiveHardLimit,
+            pasteType: paste.pasteType,
             message: "Image exceeds 25 MiB cloud limit",
+          },
+        };
+      }
+      if (autoUploadMaxBytes > 0 && totalPlainBytes > autoUploadMaxBytes) {
+        return {
+          kind: "drop",
+          reason: "exceeds_auto_upload_threshold",
+          notice: {
+            kind: "auto_upload_size_exceeded",
+            pasteUuid: entry.pasteUuid,
+            actualBytes: totalPlainBytes,
+            maxBytes: autoUploadMaxBytes,
+            pasteType: paste.pasteType,
+            message: null,
           },
         };
       }
@@ -1221,6 +1271,7 @@ export class CloudOutbox {
     kind: Exclude<CloudItemKind, "unknown">,
     contentKey: CloudContentKey,
     effectiveHardLimit: number,
+    autoUploadMaxBytes: number,
     originCreateTime: number,
     createdAtSeconds: number,
   ): Promise<PrepareOutcome> {
@@ -1257,7 +1308,22 @@ export class CloudOutbox {
             pasteUuid: entry.pasteUuid,
             actualBytes: totalPlainBytes,
             maxBytes: effectiveHardLimit,
+            pasteType: paste.pasteType,
             message: "File exceeds 100 MiB cloud limit",
+          },
+        };
+      }
+      if (autoUploadMaxBytes > 0 && totalPlainBytes > autoUploadMaxBytes) {
+        return {
+          kind: "drop",
+          reason: "exceeds_auto_upload_threshold",
+          notice: {
+            kind: "auto_upload_size_exceeded",
+            pasteUuid: entry.pasteUuid,
+            actualBytes: totalPlainBytes,
+            maxBytes: autoUploadMaxBytes,
+            pasteType: paste.pasteType,
+            message: null,
           },
         };
       }
@@ -1341,6 +1407,7 @@ export class CloudOutbox {
             pasteUuid: entry.pasteUuid,
             actualBytes: totalPlainBytes,
             maxBytes: effectiveHardLimit,
+            pasteType: paste.pasteType,
             message,
           },
         };
@@ -1709,6 +1776,7 @@ export class CloudOutbox {
         pasteUuid: entry.pasteUuid,
         actualBytes: paste.size,
         maxBytes: getCloudMaxBytesForPasteType(paste.pasteType),
+        pasteType: paste.pasteType,
         message: failure.message,
       });
       await CloudSyncStore.markOutboxFailed(
