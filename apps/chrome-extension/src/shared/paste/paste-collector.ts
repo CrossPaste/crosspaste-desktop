@@ -33,6 +33,14 @@ export interface StagedClipboardImageInfo {
   reusedCachedHash?: boolean;
 }
 
+export interface OversizedClipboardMediaInfo {
+  readonly pasteType: number;
+  readonly actualBytes: number;
+  readonly maxBytes: number;
+  /** Lightweight fingerprint for polling deduplication (never reads payload bytes). */
+  readonly fingerprint: string;
+}
+
 export interface ClipboardResult {
   text: string | null;
   html: string | null;
@@ -41,6 +49,52 @@ export interface ClipboardResult {
   imageDataUrl: string | null;
   stagedImage?: StagedClipboardImageInfo | null;
   files: ClipboardFileInfo[] | null;
+  /** Optional metadata emitted when an image or file batch exceeds cloud/local size caps. */
+  oversizedMedia?: OversizedClipboardMediaInfo | null;
+}
+
+/**
+ * Inspects a raw `ClipboardResult` for images (> 25 MiB) or file batches (> 100 MiB)
+ * that were filtered out before materialization, returning lightweight rejection metadata
+ * and a stable polling fingerprint without reading payload bytes.
+ */
+export function detectOversizedClipboardMedia(
+  result: ClipboardResult | null | undefined,
+  hashText: HashFn = CrossPasteHash.hashText,
+): OversizedClipboardMediaInfo | null {
+  if (!result) return null;
+  if (result.oversizedMedia) {
+    return result.oversizedMedia;
+  }
+  if (result.files && result.files.length > 0) {
+    const totalSize = result.files.reduce(
+      (sum, f) => sum + Math.max(0, f.size),
+      0,
+    );
+    if (totalSize > CLOUD_MAX_FILE_BYTES) {
+      const namesKey = result.files
+        .map((f) => `${f.name}:${f.size}:${f.mimeType}`)
+        .sort(cmpUtf16)
+        .join("|");
+      return {
+        pasteType: PasteTypeInt.FILE,
+        actualBytes: totalSize,
+        maxBytes: CLOUD_MAX_FILE_BYTES,
+        fingerprint: `oversize:files:${totalSize}:${hashText(namesKey)}`,
+      };
+    }
+  }
+  if (result.stagedImage && result.stagedImage.size > CLOUD_MAX_IMAGE_BYTES) {
+    const name = result.stagedImage.name || "clipboard-image.png";
+    const id = result.stagedImage.contentHash || result.stagedImage.mimeType;
+    return {
+      pasteType: PasteTypeInt.IMAGE,
+      actualBytes: result.stagedImage.size,
+      maxBytes: CLOUD_MAX_IMAGE_BYTES,
+      fingerprint: `oversize:img:${name}:${result.stagedImage.size}:${id}`,
+    };
+  }
+  return null;
 }
 
 export interface CollectedFileBlob {

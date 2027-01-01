@@ -26,6 +26,8 @@ export function useAvailableFiles(data: PasteData): AvailableFilesState {
     : null;
   const hash = fileItem?.hash;
   const relativePathKey = fileItem?.relativePathList?.join("\0") ?? "";
+  const cloudBlobStatusKey =
+    data.cloudBlobs?.map((b) => `${b.idx}:${b.status}`).join(",") ?? "";
 
   const [state, setState] = useState<AvailableFilesState>({
     availableFiles: [],
@@ -49,7 +51,24 @@ export function useAvailableFiles(data: PasteData): AvailableFilesState {
     }
 
     if (chrome?.runtime?.id === "marketing-mode") {
-      setState({ availableFiles: expectedNames, checked: true });
+      const cloudMedia = (data.cloudBlobs ?? []).filter(
+        (b) => b.kind !== "payload",
+      );
+      if (cloudMedia.length > 0) {
+        const downloadedNames = new Set(
+          cloudMedia
+            .filter((b) => b.status === "downloaded")
+            .map((b) => b.relativePath || b.fileName),
+        );
+        setState({
+          availableFiles: expectedNames.filter((name) =>
+            downloadedNames.has(name),
+          ),
+          checked: true,
+        });
+      } else {
+        setState({ availableFiles: expectedNames, checked: true });
+      }
       return;
     }
 
@@ -76,7 +95,7 @@ export function useAvailableFiles(data: PasteData): AvailableFilesState {
       cancelled = true;
       unsubscribe();
     };
-  }, [hash, relativePathKey, isFileOrImage]);
+  }, [hash, relativePathKey, cloudBlobStatusKey, isFileOrImage]);
 
   return state;
 }

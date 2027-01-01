@@ -22,6 +22,7 @@ import type { CloudSyncClient } from "./sync-client";
 import {
   CloudFailureCode,
   isItemDeletedFailure,
+  type CloudBlobDownloadProgress,
   type CloudDownloadTarget,
 } from "./types";
 
@@ -64,6 +65,7 @@ export interface CloudBlobDownloaderOptions {
   readonly onBlobsReady?: (hash: string) => void;
   readonly onPasteUpdated?: () => void;
   readonly onPasteDeleted?: (pasteId: number) => void;
+  readonly onProgress?: (progress: CloudBlobDownloadProgress) => void;
 }
 
 function resolveBlobStoreHash(paste: PasteData): string {
@@ -93,6 +95,7 @@ export class CloudBlobDownloader {
   private readonly onBlobsReady?: (hash: string) => void;
   private readonly onPasteUpdated?: () => void;
   private readonly onPasteDeleted?: (pasteId: number) => void;
+  private readonly onProgress?: (progress: CloudBlobDownloadProgress) => void;
 
   private readonly inFlight = new Map<string, Promise<BlobDownloadResult>>();
 
@@ -105,6 +108,7 @@ export class CloudBlobDownloader {
     this.onBlobsReady = options.onBlobsReady;
     this.onPasteUpdated = options.onPasteUpdated;
     this.onPasteDeleted = options.onPasteDeleted;
+    this.onProgress = options.onProgress;
   }
 
   /**
@@ -139,25 +143,6 @@ export class CloudBlobDownloader {
     const paste = await PasteStore.getByUuid(pasteUuid);
     if (!paste || paste._id === undefined) {
       return { ok: false, code: "not_found", message: "paste not found" };
-    }
-
-    const snapshot = await this.session.getSnapshot();
-    const accountId = paste.cloudAccountId ?? snapshot.accountId;
-    if (!accountId || snapshot.accountId !== accountId) {
-      return {
-        ok: false,
-        code: "unauthorized",
-        message: "cloud account mismatch or signed out",
-      };
-    }
-
-    // Pre-R2 tombstone check.
-    if (await CloudSyncStore.hasTombstone(accountId, pasteUuid)) {
-      return {
-        ok: false,
-        code: CloudFailureCode.ITEM_DELETED,
-        message: "item has been deleted",
-      };
     }
 
     const allBlobs = paste.cloudBlobs ?? [];
@@ -196,7 +181,8 @@ export class CloudBlobDownloader {
       }
     }
 
-    // Fast path: all requested blobs already exist locally in BlobStore.
+    // Fast path: all requested blobs already exist locally in BlobStore — serve directly
+    // without requiring an active signed-in session (matches DOWNLOAD_FILE local semantics).
     if (missingBlobs.length === 0) {
       if (options.triggerBrowserDownload && this.triggerBrowserDownload) {
         for (const { blob, buf } of alreadyLocal) {
@@ -218,145 +204,202 @@ export class CloudBlobDownloader {
       };
     }
 
-    // Mark pending blobs as downloading.
-    await this.updateBlobStatuses(
-      paste._id,
-      missingBlobs.map((b) => b.idx),
-      "downloading",
-    );
-
-    const keyRes = await this.session.getContentKey(paste.cloudKeyId);
-    if (!keyRes.ok) {
-      const errMsg =
-        keyRes.kind === "failed"
-          ? (keyRes.failure.message ?? keyRes.failure.code ?? "content_key_error")
-          : keyRes.kind;
-      await this.updateBlobStatuses(
-        paste._id,
-        missingBlobs.map((b) => b.idx),
-        "failed",
-        errMsg,
-      );
-      return { ok: false, code: errMsg, message: errMsg };
+    // Remote download required: verify active matching cloud account and pre-R2 tombstone.
+    const snapshot = await this.session.getSnapshot();
+    const accountId = paste.cloudAccountId ?? snapshot.accountId;
+    if (!accountId || snapshot.accountId !== accountId) {
+      return {
+        ok: false,
+        code: "unauthorized",
+        message: "cloud account mismatch or signed out",
+      };
     }
 
-    const fetchedTargets = await this.fetchDownloadTargets(
-      accountId,
-      pasteUuid,
-      paste,
-      missingBlobs,
-    );
-    if (!fetchedTargets.ok) {
-      return fetchedTargets.error;
+    if (await CloudSyncStore.hasTombstone(accountId, pasteUuid)) {
+      return {
+        ok: false,
+        code: CloudFailureCode.ITEM_DELETED,
+        message: "item has been deleted",
+      };
     }
 
-    let targetsByIdx = new Map(fetchedTargets.targets.map((t) => [t.idx, t]));
-    const downloadedFiles: string[] = alreadyLocal.map(({ blob }) =>
-      resolveBlobStoreFileName(blob),
-    );
+    // Mark only the first missing blob as downloading (and reset any stale "downloading"
+    // status on remaining unprocessed blobs to "pending") so an early failure never leaves
+    // subsequent blobs stuck in "downloading".
+    let activeDownloadingIdx: number | null = missingBlobs[0].idx;
+    await this.updateBlobStatusMap(paste._id, {
+      downloading: [activeDownloadingIdx],
+      resetToPending: missingBlobs.slice(1).map((b) => b.idx),
+    });
 
-    if (options.triggerBrowserDownload && this.triggerBrowserDownload) {
-      for (const { blob, buf } of alreadyLocal) {
-        await this.triggerBrowserDownload({
-          bytes: new Uint8Array(buf),
-          hash: blobStoreHash,
-          storeFileName: resolveBlobStoreFileName(blob),
-          fileName: blob.fileName,
-          mimeType: blob.mimeType || "application/octet-stream",
-        });
-      }
-    }
-
-    for (const blob of missingBlobs) {
-      let target = targetsByIdx.get(blob.idx);
-      if (!target) {
+    try {
+      const keyRes = await this.session.getContentKey(paste.cloudKeyId);
+      if (!keyRes.ok) {
+        const errMsg =
+          keyRes.kind === "failed"
+            ? (keyRes.failure.message ?? keyRes.failure.code ?? "content_key_error")
+            : keyRes.kind;
         await this.updateBlobStatuses(
           paste._id,
-          [blob.idx],
+          missingBlobs.map((b) => b.idx),
           "failed",
-          "missing download target",
+          errMsg,
         );
-        return {
-          ok: false,
-          code: "not_found",
-          message: `server omitted download target for blob idx=${blob.idx}`,
-        };
+        activeDownloadingIdx = null;
+        return { ok: false, code: errMsg, message: errMsg };
       }
 
-      let r2Res = await this.r2Client.downloadDecryptedBlob({
-        target,
-        key: keyRes.value.keyBytes,
+      const fetchedTargets = await this.fetchDownloadTargets(
         accountId,
-        itemId: pasteUuid,
-        blobIdx: blob.idx,
-        expectedPlaintextSize: blob.size,
-        expectedPlaintextSha256: blob.sha256,
-      });
+        pasteUuid,
+        paste,
+        missingBlobs,
+      );
+      if (!fetchedTargets.ok) {
+        activeDownloadingIdx = null;
+        return fetchedTargets.error;
+      }
 
-      // Refresh expired presigned GET URL once on HTTP 403.
-      if (
-        !r2Res.ok &&
-        r2Res.kind === "failed" &&
-        r2Res.failure.code === CloudFailureCode.PRESIGNED_EXPIRED
-      ) {
-        const refreshed = await this.fetchDownloadTargets(
-          accountId,
-          pasteUuid,
-          paste,
-          [blob],
-        );
-        if (!refreshed.ok) {
-          return refreshed.error;
-        }
-        targetsByIdx = new Map(refreshed.targets.map((t) => [t.idx, t]));
-        target = targetsByIdx.get(blob.idx);
-        if (target) {
-          r2Res = await this.r2Client.downloadDecryptedBlob({
-            target,
-            key: keyRes.value.keyBytes,
-            accountId,
-            itemId: pasteUuid,
-            blobIdx: blob.idx,
-            expectedPlaintextSize: blob.size,
-            expectedPlaintextSha256: blob.sha256,
+      let targetsByIdx = new Map(fetchedTargets.targets.map((t) => [t.idx, t]));
+      const downloadedFiles: string[] = alreadyLocal.map(({ blob }) =>
+        resolveBlobStoreFileName(blob),
+      );
+
+      if (options.triggerBrowserDownload && this.triggerBrowserDownload) {
+        for (const { blob, buf } of alreadyLocal) {
+          await this.triggerBrowserDownload({
+            bytes: new Uint8Array(buf),
+            hash: blobStoreHash,
+            storeFileName: resolveBlobStoreFileName(blob),
+            fileName: blob.fileName,
+            mimeType: blob.mimeType || "application/octet-stream",
           });
         }
       }
 
-      if (!r2Res.ok) {
-        const code =
-          r2Res.kind === "failed"
-            ? (r2Res.failure.code ?? `http_${r2Res.failure.status ?? "network"}`)
-            : r2Res.kind;
-        const message =
-          r2Res.kind === "failed"
-            ? (r2Res.failure.message ?? code)
-            : code;
-        await this.updateBlobStatuses(paste._id, [blob.idx], "failed", message);
-        return { ok: false, code, message };
+      for (let i = 0; i < missingBlobs.length; i++) {
+        const blob = missingBlobs[i];
+        if (i > 0) {
+          activeDownloadingIdx = blob.idx;
+          await this.updateBlobStatuses(paste._id, [blob.idx], "downloading");
+        }
+
+        let target = targetsByIdx.get(blob.idx);
+        if (!target) {
+          await this.updateBlobStatuses(
+            paste._id,
+            [blob.idx],
+            "failed",
+            "missing download target",
+          );
+          activeDownloadingIdx = null;
+          return {
+            ok: false,
+            code: "not_found",
+            message: `server omitted download target for blob idx=${blob.idx}`,
+          };
+        }
+
+        const reportProgress = (loadedBytes: number, totalBytes: number) => {
+          this.onProgress?.({
+            pasteUuid,
+            blobIdx: blob.idx,
+            loadedBytes,
+            totalBytes: Math.max(totalBytes, blob.size),
+          });
+        };
+
+        reportProgress(0, blob.size);
+
+        let r2Res = await this.r2Client.downloadDecryptedBlob({
+          target,
+          key: keyRes.value.keyBytes,
+          accountId,
+          itemId: pasteUuid,
+          blobIdx: blob.idx,
+          expectedPlaintextSize: blob.size,
+          expectedPlaintextSha256: blob.sha256,
+          onProgress: reportProgress,
+        });
+
+        // Refresh expired presigned GET URL once on HTTP 403.
+        if (
+          !r2Res.ok &&
+          r2Res.kind === "failed" &&
+          r2Res.failure.code === CloudFailureCode.PRESIGNED_EXPIRED
+        ) {
+          const refreshed = await this.fetchDownloadTargets(
+            accountId,
+            pasteUuid,
+            paste,
+            [blob],
+          );
+          if (!refreshed.ok) {
+            activeDownloadingIdx = null;
+            return refreshed.error;
+          }
+          targetsByIdx = new Map(refreshed.targets.map((t) => [t.idx, t]));
+          target = targetsByIdx.get(blob.idx);
+          if (target) {
+            r2Res = await this.r2Client.downloadDecryptedBlob({
+              target,
+              key: keyRes.value.keyBytes,
+              accountId,
+              itemId: pasteUuid,
+              blobIdx: blob.idx,
+              expectedPlaintextSize: blob.size,
+              expectedPlaintextSha256: blob.sha256,
+              onProgress: reportProgress,
+            });
+          }
+        }
+
+        if (!r2Res.ok) {
+          const code =
+            r2Res.kind === "failed"
+              ? (r2Res.failure.code ?? `http_${r2Res.failure.status ?? "network"}`)
+              : r2Res.kind;
+          const message =
+            r2Res.kind === "failed"
+              ? (r2Res.failure.message ?? code)
+              : code;
+          await this.updateBlobStatuses(paste._id, [blob.idx], "failed", message);
+          activeDownloadingIdx = null;
+          return { ok: false, code, message };
+        }
+
+        const storeName = resolveBlobStoreFileName(blob);
+        await BlobStore.put(blobStoreHash, storeName, r2Res.value.bytes.buffer);
+        BlobStore.notifyChange(blobStoreHash);
+        this.onBlobsReady?.(blobStoreHash);
+        await this.updateBlobStatuses(paste._id, [blob.idx], "downloaded");
+        activeDownloadingIdx = null;
+        downloadedFiles.push(storeName);
+
+        if (options.triggerBrowserDownload && this.triggerBrowserDownload) {
+          await this.triggerBrowserDownload({
+            bytes: r2Res.value.bytes,
+            hash: blobStoreHash,
+            storeFileName: storeName,
+            fileName: blob.fileName,
+            mimeType: blob.mimeType || "application/octet-stream",
+          });
+        }
       }
 
-      const storeName = resolveBlobStoreFileName(blob);
-      await BlobStore.put(blobStoreHash, storeName, r2Res.value.bytes.buffer);
-      BlobStore.notifyChange(blobStoreHash);
-      this.onBlobsReady?.(blobStoreHash);
-      await this.updateBlobStatuses(paste._id, [blob.idx], "downloaded");
-      downloadedFiles.push(storeName);
-
-      if (options.triggerBrowserDownload && this.triggerBrowserDownload) {
-        await this.triggerBrowserDownload({
-          bytes: r2Res.value.bytes,
-          hash: blobStoreHash,
-          storeFileName: storeName,
-          fileName: blob.fileName,
-          mimeType: blob.mimeType || "application/octet-stream",
-        });
+      const updatedPaste = (await PasteStore.getById(paste._id)) ?? paste;
+      this.onPasteUpdated?.();
+      return { ok: true, paste: updatedPaste, downloadedFiles };
+    } finally {
+      if (activeDownloadingIdx !== null) {
+        await this.updateBlobStatuses(
+          paste._id,
+          [activeDownloadingIdx],
+          "failed",
+          "download interrupted",
+        ).catch(() => {});
       }
     }
-
-    const updatedPaste = (await PasteStore.getById(paste._id)) ?? paste;
-    this.onPasteUpdated?.();
-    return { ok: true, paste: updatedPaste, downloadedFiles };
   }
 
   private async fetchDownloadTargets(
@@ -416,6 +459,41 @@ export class CloudBlobDownloader {
       );
     }
     return { ok: false, error: { ok: false, code, message } };
+  }
+
+  private async updateBlobStatusMap(
+    pasteId: number,
+    changes: {
+      readonly downloading?: readonly number[];
+      readonly resetToPending?: readonly number[];
+    },
+  ): Promise<void> {
+    const downloadingSet = new Set(changes.downloading ?? []);
+    const resetSet = new Set(changes.resetToPending ?? []);
+    if (downloadingSet.size === 0 && resetSet.size === 0) return;
+
+    const existing = await PasteStore.getById(pasteId);
+    if (!existing || !existing.cloudBlobs) return;
+
+    let changed = false;
+    const nextBlobs = existing.cloudBlobs.map((b) => {
+      if (downloadingSet.has(b.idx)) {
+        changed = true;
+        const updated: PasteCloudBlobMeta = { ...b, status: "downloading" };
+        delete updated.lastError;
+        return updated;
+      }
+      if (resetSet.has(b.idx) && b.status === "downloading") {
+        changed = true;
+        const updated: PasteCloudBlobMeta = { ...b, status: "pending" };
+        delete updated.lastError;
+        return updated;
+      }
+      return b;
+    });
+    if (!changed) return;
+    await PasteStore.updateById(pasteId, { cloudBlobs: nextBlobs });
+    this.onPasteUpdated?.();
   }
 
   private async updateBlobStatuses(

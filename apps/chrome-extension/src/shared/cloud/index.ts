@@ -7,6 +7,7 @@ export * from "./cloud-listener";
 export * from "./cloud-outbox";
 export * from "./cloud-session";
 export * from "./cloud-sync-engine";
+export * from "./cloud-view-model";
 export * from "./content-key-store";
 export * from "./der-signature";
 export * from "./device-identity";
