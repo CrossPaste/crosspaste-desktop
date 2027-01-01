@@ -8,14 +8,18 @@
 //!   Kotlin's test/staging override).
 //! - Applies the configured manual HTTP/SOCKS5 proxy when valid.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crosspaste_ui_core::{
     UPDATE_METADATA_PROPERTIES_URL, UPDATE_VERSION_API_URL, UpdateCheckEvaluation,
-    evaluate_release_metadata, is_valid_proxy_port, normalize_proxy_type,
-    parse_desktop_version_json, parse_metadata_properties,
+    evaluate_release_metadata, is_valid_http_url, normalize_proxy_type, parse_desktop_version_json,
+    parse_metadata_properties, validate_manual_proxy,
 };
+
+/// Maximum response body size accepted from remote update metadata endpoints (matches macOS/Windows).
+pub const MAX_UPDATE_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Interval between automatic background update checks (matches Kotlin `TimeUnit.HOURS.toMillis(2)`).
 pub const PERIODIC_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
@@ -143,6 +147,45 @@ pub fn resolve_update_endpoints_from_env() -> ResolvedUpdateEndpoints {
     resolve_update_endpoints(override_url.as_deref())
 }
 
+/// Distinguishes disabled, valid, and invalid manual proxy configurations so callers never
+/// silently bypass an explicitly enabled manual proxy when saved settings are malformed
+/// (matching Windows `ManualProxyResolution` and macOS `hasValidManualProxy`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManualProxyResolution {
+    Disabled,
+    Valid(String),
+    Invalid,
+}
+
+/// Validates and resolves a manual proxy configuration into a `curl --proxy` URL.
+pub fn resolve_manual_proxy_url(
+    use_manual_proxy: bool,
+    proxy_type: &str,
+    host: &str,
+    port: &str,
+) -> ManualProxyResolution {
+    if !use_manual_proxy {
+        return ManualProxyResolution::Disabled;
+    }
+    let Some(validated) = validate_manual_proxy(host, port) else {
+        return ManualProxyResolution::Invalid;
+    };
+    let scheme = if normalize_proxy_type(proxy_type).eq_ignore_ascii_case("SOCKS") {
+        "socks5h"
+    } else {
+        "http"
+    };
+    let formatted_host = if validated.host.contains(':') {
+        format!("[{}]", validated.host)
+    } else {
+        validated.host
+    };
+    ManualProxyResolution::Valid(format!(
+        "{scheme}://{formatted_host}:{}",
+        validated.port_num
+    ))
+}
+
 /// Formats a manual proxy URL for `curl --proxy` when enabled and valid.
 pub fn build_manual_proxy_url(
     use_manual_proxy: bool,
@@ -150,28 +193,10 @@ pub fn build_manual_proxy_url(
     host: &str,
     port: &str,
 ) -> Option<String> {
-    if !use_manual_proxy {
-        return None;
+    match resolve_manual_proxy_url(use_manual_proxy, proxy_type, host, port) {
+        ManualProxyResolution::Valid(url) => Some(url),
+        ManualProxyResolution::Disabled | ManualProxyResolution::Invalid => None,
     }
-    let trimmed_host = host.trim();
-    let trimmed_port = port.trim();
-    if trimmed_host.is_empty()
-        || !is_valid_proxy_port(trimmed_port)
-        || trimmed_host.chars().any(char::is_whitespace)
-    {
-        return None;
-    }
-    let scheme = if normalize_proxy_type(proxy_type).eq_ignore_ascii_case("SOCKS") {
-        "socks5h"
-    } else {
-        "http"
-    };
-    let formatted_host = if trimmed_host.contains(':') && !trimmed_host.starts_with('[') {
-        format!("[{trimmed_host}]")
-    } else {
-        trimmed_host.to_owned()
-    };
-    Some(format!("{scheme}://{formatted_host}:{trimmed_port}"))
 }
 
 /// Evaluates the latest release against `current_version` using the provided HTTP fetcher.
@@ -217,9 +242,22 @@ pub fn check_latest_release(
 }
 
 fn is_supported_http_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://"))
-        && !url.chars().any(char::is_whitespace)
+    is_valid_http_url(url)
+}
+
+fn read_bounded_response<R: Read>(reader: R, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1) as u64;
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("Failed reading update response: {err}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "Update metadata response exceeded {max_bytes} byte limit"
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| format!("Invalid UTF-8 response: {err}"))
 }
 
 fn fetch_url_with_curl(url: &str, proxy: Option<&str>) -> Result<String, String> {
@@ -237,16 +275,36 @@ fn fetch_url_with_curl(url: &str, proxy: Option<&str>) -> Result<String, String>
         "5",
         "--max-time",
         "8",
+        "-H",
+        "Cache-Control: no-cache, no-store",
     ]);
     if let Some(p) = proxy {
         cmd.args(["--proxy", p]);
     }
-    cmd.arg("--").arg(url);
-    let output = cmd.output().map_err(|err| format!("curl failed: {err}"))?;
-    if !output.status.success() {
-        return Err(format!("HTTP check exited with status {}", output.status));
+    cmd.arg("--")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|err| format!("curl failed: {err}"))?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("curl stdout pipe unavailable".to_owned());
+    };
+    let read_result = read_bounded_response(stdout, MAX_UPDATE_RESPONSE_BYTES);
+    if read_result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return read_result;
     }
-    String::from_utf8(output.stdout).map_err(|err| format!("Invalid UTF-8 response: {err}"))
+    let status = child
+        .wait()
+        .map_err(|err| format!("curl wait failed: {err}"))?;
+    if !status.success() {
+        return Err(format!("HTTP check exited with status {status}"));
+    }
+    read_result
 }
 
 #[cfg(test)]
@@ -273,6 +331,15 @@ mod tests {
 
         let with_whitespace = resolve_update_endpoints(Some("https://example.com/a b"));
         assert_eq!(with_whitespace, default);
+
+        let empty_host = resolve_update_endpoints(Some("https://"));
+        assert_eq!(empty_host, default);
+
+        let slash_host = resolve_update_endpoints(Some("https:///etc/passwd"));
+        assert_eq!(slash_host, default);
+
+        let control_char = resolve_update_endpoints(Some("https://example.com/a\x07b"));
+        assert_eq!(control_char, default);
     }
 
     #[test]
@@ -316,6 +383,54 @@ mod tests {
             build_manual_proxy_url(true, "HTTP", "bad host", "7890"),
             None
         );
+        assert_eq!(
+            resolve_manual_proxy_url(false, "HTTP", "", ""),
+            ManualProxyResolution::Disabled
+        );
+        assert_eq!(
+            resolve_manual_proxy_url(true, "HTTP", "[::1]", "8080"),
+            ManualProxyResolution::Valid("http://[::1]:8080".to_owned())
+        );
+        for invalid_host in [
+            "",
+            "http://127.0.0.1",
+            "127.0.0.1:8080",
+            "user@127.0.0.1",
+            "fe80::1%12",
+            "bad\x07host",
+        ] {
+            assert_eq!(
+                resolve_manual_proxy_url(true, "HTTP", invalid_host, "7890"),
+                ManualProxyResolution::Invalid,
+                "expected invalid manual proxy for host {invalid_host:?}"
+            );
+        }
+        assert_eq!(
+            resolve_manual_proxy_url(true, "HTTP", "127.0.0.1", "0"),
+            ManualProxyResolution::Invalid
+        );
+    }
+
+    #[test]
+    fn read_bounded_response_enforces_size_cap() {
+        let ok_body = "app.version = 3.1.0\napp.revision = 1\n";
+        assert_eq!(
+            read_bounded_response(ok_body.as_bytes(), MAX_UPDATE_RESPONSE_BYTES).unwrap(),
+            ok_body
+        );
+
+        let exact = vec![b'a'; MAX_UPDATE_RESPONSE_BYTES];
+        assert_eq!(
+            read_bounded_response(exact.as_slice(), MAX_UPDATE_RESPONSE_BYTES)
+                .unwrap()
+                .len(),
+            MAX_UPDATE_RESPONSE_BYTES
+        );
+
+        let oversized = vec![b'a'; MAX_UPDATE_RESPONSE_BYTES + 1];
+        let err = read_bounded_response(oversized.as_slice(), MAX_UPDATE_RESPONSE_BYTES)
+            .expect_err("oversized metadata payload must be rejected");
+        assert!(err.contains("exceeded"));
     }
 
     #[test]

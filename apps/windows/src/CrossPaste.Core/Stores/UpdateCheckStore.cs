@@ -635,7 +635,7 @@ public sealed class UpdateCheckStore : IDisposable
                             return;
                         }
                     }
-                    else if (discoveredCandidate is not null && settings.AutoDownloadUpdate)
+                    else if (_activeCandidate is not null && settings.AutoDownloadUpdate)
                     {
                         _downloadedFilePath = null;
                         _downloadedVersion = null;
@@ -652,7 +652,7 @@ public sealed class UpdateCheckStore : IDisposable
                         }
                         followUpDownloadTask = DownloadCandidateAsync(
                             settings,
-                            discoveredCandidate,
+                            _activeCandidate,
                             localeStore,
                             notificationStore,
                             manual: userInitiated,

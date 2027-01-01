@@ -9,6 +9,7 @@
 use serde::Deserialize;
 
 use crate::changelog::is_newer_version;
+pub use crosspaste_core::net::url_validity::is_valid_http_url;
 
 pub const UPDATE_METADATA_PROPERTIES_URL: &str =
     "https://oss.crosspaste.com/site/metadata.properties";
@@ -128,16 +129,28 @@ pub fn parse_desktop_version_json(body: &str) -> Option<ReleaseMetadata> {
     })
 }
 
+/// Validates that a release tag is safe to interpolate as a single GitHub `/releases/tag/<tag>`
+/// path segment (rejecting path traversal, separators, query/fragment delimiters, percent escapes,
+/// whitespace, and control characters).
+pub fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag != "."
+        && tag != ".."
+        && !tag.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        })
+}
+
 /// Evaluates parsed release metadata against `current_version`.
 pub fn evaluate_release_metadata(
     current_version: &str,
     metadata: &ReleaseMetadata,
 ) -> UpdateCheckEvaluation {
     let has_update = is_newer_version(&metadata.version, current_version);
-    let release_url = if metadata.tag.is_empty() {
-        RELEASES_PAGE_URL.to_owned()
-    } else {
+    let release_url = if is_safe_release_tag(&metadata.tag) {
         format!("{RELEASES_PAGE_URL}/tag/{}", metadata.tag)
+    } else {
+        RELEASES_PAGE_URL.to_owned()
     };
     UpdateCheckEvaluation {
         has_update,
@@ -219,5 +232,43 @@ app.revision = 42
         assert_eq!(endpoints.macos_appcast_url, MACOS_SPARKLE_APPCAST_URL);
         assert_eq!(endpoints.windows_appcast_url, WINDOWS_SPARKLE_APPCAST_URL);
         assert_eq!(endpoints.microsoft_store_uri, MICROSOFT_STORE_URI);
+    }
+
+    #[test]
+    fn unsafe_release_tags_fall_back_to_releases_root_url() {
+        for unsafe_tag in [
+            "../../../../attacker/repo/releases",
+            "3.1.0/../../evil",
+            "3.1.0\\evil",
+            "3.1.0?next=https://evil.example",
+            "3.1.0#frag",
+            "3.1.0%2f..%2fevil",
+            "v3.1.0 1",
+            "v3.1.0\r\n",
+            ".",
+            "..",
+        ] {
+            let meta = ReleaseMetadata {
+                version: "3.1.0".to_owned(),
+                revision: "1".to_owned(),
+                tag: unsafe_tag.to_owned(),
+            };
+            let eval = evaluate_release_metadata("3.0.1", &meta);
+            assert!(eval.has_update);
+            assert_eq!(
+                eval.release_url, RELEASES_PAGE_URL,
+                "unsafe tag {unsafe_tag:?} must fall back to RELEASES_PAGE_URL"
+            );
+        }
+
+        let safe_meta = ReleaseMetadata {
+            version: "3.1.0".to_owned(),
+            revision: "1".to_owned(),
+            tag: "v3.1.0-rc.1+build_2".to_owned(),
+        };
+        assert_eq!(
+            evaluate_release_metadata("3.0.1", &safe_meta).release_url,
+            "https://github.com/CrossPaste/crosspaste-desktop/releases/tag/v3.1.0-rc.1+build_2"
+        );
     }
 }

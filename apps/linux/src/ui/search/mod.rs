@@ -70,8 +70,8 @@ use crate::stores::AppStores;
 use crate::stores::bubble_editor_store::{BubbleEditorStore, BubbleSaveCompletion};
 use crate::stores::history::{HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult};
 use crate::stores::update_check_store::{
-    PERIODIC_UPDATE_CHECK_INTERVAL, STARTUP_UPDATE_CHECK_DELAY, UpdateCheckMode,
-    build_manual_proxy_url, check_latest_release,
+    ManualProxyResolution, PERIODIC_UPDATE_CHECK_INTERVAL, STARTUP_UPDATE_CHECK_DELAY,
+    UpdateCheckMode, check_latest_release, resolve_manual_proxy_url,
 };
 use crate::ui::bubble_editor::{BubbleEditorAnchor, BubbleEditorCallbacks, BubbleEditorWindow};
 use crate::ui::color_picker::open_color_picker_dialog;

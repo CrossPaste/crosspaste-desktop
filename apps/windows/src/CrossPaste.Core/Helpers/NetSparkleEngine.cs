@@ -919,7 +919,10 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
     private readonly SettingsSnapshot _settings;
     private readonly TimeSpan _timeout;
     private readonly WindowsUpdatePackageKind _packageKind;
+    private readonly object _gate = new();
     private CancellationTokenSource? _activeCts;
+    private bool _cancelRequested;
+    private bool _disposed;
     private volatile bool _isDownloading;
     private volatile bool _hasStartedDownload;
 
@@ -962,10 +965,35 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
             return;
         }
 
-        CancelDownload();
-        var cts = new CancellationTokenSource(_timeout);
-        _activeCts = cts;
-        _isDownloading = true;
+        CancellationTokenSource? previousCts = null;
+        CancellationTokenSource? cts = null;
+        bool alreadyCanceled;
+        lock (_gate)
+        {
+            alreadyCanceled = _disposed || _cancelRequested;
+            if (!alreadyCanceled)
+            {
+                previousCts = _activeCts;
+                cts = new CancellationTokenSource(_timeout);
+                _activeCts = cts;
+                _isDownloading = true;
+            }
+        }
+
+        if (alreadyCanceled || cts is null)
+        {
+            DownloadFileCompleted?.Invoke(this, new AsyncCompletedEventArgs(null, cancelled: true, userState: null));
+            return;
+        }
+
+        try
+        {
+            previousCts?.Cancel();
+        }
+        catch
+        {
+            // Ignore cancel races on a superseded download.
+        }
 
         try
         {
@@ -1022,26 +1050,51 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
                 }
             }
 
-            _isDownloading = false;
+            lock (_gate)
+            {
+                _isDownloading = false;
+            }
             DownloadFileCompleted?.Invoke(this, new AsyncCompletedEventArgs(null, cancelled: false, userState: null));
         }
         catch (OperationCanceledException)
         {
-            _isDownloading = false;
+            bool canceledByCaller;
+            lock (_gate)
+            {
+                canceledByCaller = _cancelRequested || _disposed;
+                _isDownloading = false;
+            }
             TryDeleteFile(downloadFilePath);
-            DownloadFileCompleted?.Invoke(this, new AsyncCompletedEventArgs(null, cancelled: true, userState: null));
+            if (canceledByCaller)
+            {
+                DownloadFileCompleted?.Invoke(this, new AsyncCompletedEventArgs(null, cancelled: true, userState: null));
+            }
+            else
+            {
+                DownloadFileCompleted?.Invoke(this, new AsyncCompletedEventArgs(
+                    new TimeoutException("Update download timed out."),
+                    cancelled: false,
+                    userState: null));
+            }
         }
         catch (Exception ex)
         {
-            _isDownloading = false;
+            lock (_gate)
+            {
+                _isDownloading = false;
+            }
             TryDeleteFile(downloadFilePath);
             DownloadFileCompleted?.Invoke(this, new AsyncCompletedEventArgs(ex, cancelled: false, userState: null));
         }
         finally
         {
-            if (ReferenceEquals(_activeCts, cts))
+            lock (_gate)
             {
-                _activeCts = null;
+                _isDownloading = false;
+                if (ReferenceEquals(_activeCts, cts))
+                {
+                    _activeCts = null;
+                }
             }
             cts.Dispose();
         }
@@ -1049,9 +1102,16 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
 
     public void CancelDownload()
     {
+        CancellationTokenSource? cts;
+        lock (_gate)
+        {
+            _cancelRequested = true;
+            cts = _activeCts;
+        }
+
         try
         {
-            _activeCts?.Cancel();
+            cts?.Cancel();
         }
         catch
         {
@@ -1071,9 +1131,22 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
 
     public void Dispose()
     {
-        CancelDownload();
-        _activeCts?.Dispose();
-        _activeCts = null;
+        CancellationTokenSource? cts;
+        lock (_gate)
+        {
+            _disposed = true;
+            _cancelRequested = true;
+            cts = _activeCts;
+        }
+
+        try
+        {
+            cts?.Cancel();
+        }
+        catch
+        {
+            // Ignore disposal races.
+        }
     }
 
     private static void TryDeleteFile(string path)
@@ -1104,6 +1177,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
     private readonly string _downloadDirectory;
     private readonly string? _portableInstallRoot;
     private readonly TimeSpan _checkTimeout;
+    private readonly TimeSpan? _downloadTimeout;
     private readonly object _downloadGate = new();
     private SparkleUpdater? _activeDownloadUpdater;
     private CancellationTokenSource? _activeDownloadCts;
@@ -1118,7 +1192,8 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         string? baseDirectoryOverride = null,
         bool? isPortableDirWritableOverride = null,
         bool allowEnvironmentOverrides = true,
-        string? installedVersionOverride = null)
+        string? installedVersionOverride = null,
+        TimeSpan? downloadTimeout = null)
     {
         _targetArchitecture = targetArchitecture ?? RuntimeInformation.ProcessArchitecture;
         _appcastUrlOverride = NormalizeOptional(appcastUrlOverride)
@@ -1137,6 +1212,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             ? Path.Combine(Path.GetTempPath(), "CrossPaste", "updates")
             : downloadDirectory;
         _checkTimeout = checkTimeout ?? TimeSpan.FromSeconds(15);
+        _downloadTimeout = downloadTimeout;
 
         var isStore = isPackagedStoreAppOverride ?? WindowsPackageIdentityDetector.IsPackagedStoreApp();
         var hasValidKey = StrictEd25519SoftwareDownloadVerifier.IsValidBase64Ed25519PublicKey(_publicEd25519Key);
@@ -1285,6 +1361,11 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         Action<int>? onProgressPercent,
         CancellationToken cancellationToken)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new SparkleDownloadOutcome(false, true, false, null, null);
+        }
+
         if (!IsSparkleActive || HasStorageInsideManagedSubtrees(settings))
         {
             return new SparkleDownloadOutcome(false, false, false, null, "Sparkle updater is not active.");
@@ -1334,6 +1415,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         {
             try
             {
+                fileDownloader.CancelDownload();
                 sparkle.CancelFileDownload();
             }
             catch
@@ -1378,8 +1460,9 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
                 DownloadedFilePath: null,
                 ErrorMessage: null));
         };
-        sparkle.DownloadedFileIsCorrupt += (_, _) =>
+        sparkle.DownloadedFileIsCorrupt += (_, path) =>
         {
+            TryDeleteUntrustedDownload(path);
             tcs.TrySetResult(new SparkleDownloadOutcome(
                 Succeeded: false,
                 Canceled: false,
@@ -1387,8 +1470,9 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
                 DownloadedFilePath: null,
                 ErrorMessage: "Downloaded update failed Ed25519 signature verification."));
         };
-        sparkle.DownloadedFileThrewWhileCheckingSignature += (_, _) =>
+        sparkle.DownloadedFileThrewWhileCheckingSignature += (_, path) =>
         {
+            TryDeleteUntrustedDownload(path);
             tcs.TrySetResult(new SparkleDownloadOutcome(
                 Succeeded: false,
                 Canceled: false,
@@ -1558,6 +1642,31 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         CancelDownload();
     }
 
+    private void TryDeleteUntrustedDownload(string? path)
+    {
+        if (!WindowsInstallerLaunchSafety.IsSafeUpdateFilePath(
+                path,
+                _downloadDirectory,
+                PackageKind,
+                out var safePath,
+                out _))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(safePath))
+            {
+                File.Delete(safePath);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of untrusted download artifact.
+        }
+    }
+
     private bool HasStorageInsideManagedSubtrees(SettingsSnapshot settings) =>
         Channel == WindowsUpdateChannel.PortableZip
         && (WindowsPortableZipUpdater.IsPathInsideManagedSubtrees(settings.EffectiveStoragePath, _portableInstallRoot)
@@ -1573,7 +1682,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
     {
         var verifier = new StrictEd25519SoftwareDownloadVerifier(_publicEd25519Key);
         var dataDownloader = new CrossPasteAppCastDataDownloader(settings, _checkTimeout, cancellationToken);
-        fileDownloader = new CrossPasteUpdateFileDownloader(settings, packageKind: PackageKind);
+        fileDownloader = new CrossPasteUpdateFileDownloader(settings, timeout: _downloadTimeout, packageKind: PackageKind);
 
         var installedVersion = ResolveInstalledVersion(
             settings.AppVersion,

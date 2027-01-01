@@ -320,8 +320,9 @@ pub use theme::{
 };
 pub use updates::{
     RELEASES_PAGE_URL, ReleaseMetadata, UPDATE_METADATA_PROPERTIES_URL, UPDATE_VERSION_API_URL,
-    UpdateCheckEvaluation, UpdateEndpoints, evaluate_release_metadata, is_valid_proxy_port,
-    normalize_proxy_type, parse_desktop_version_json, parse_metadata_properties,
+    UpdateCheckEvaluation, UpdateEndpoints, evaluate_release_metadata, is_safe_release_tag,
+    is_valid_http_url, is_valid_proxy_port, normalize_proxy_type, parse_desktop_version_json,
+    parse_metadata_properties,
 };
 pub use virtual_strip::{
     VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS, VIRTUAL_STRIP_UNMEASURED_FALLBACK_CARDS,
