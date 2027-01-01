@@ -1423,6 +1423,9 @@ export class CloudOutbox {
         const blobRef = blobRefByIdx.get(target.idx);
         if (!blobRef) continue;
         const plainBytes = await this.loadBlobSourceBytes(blobRef);
+        if (!(await isStillAllowedToUpload())) {
+          return requeueCancelled();
+        }
         if (!plainBytes) {
           await CloudSyncStore.markOutboxFailed(
             entry.accountId,
@@ -1494,6 +1497,9 @@ export class CloudOutbox {
         completeRes.failure.missing.length > 0 &&
         round < this.config.maxBlobRetryAttempts
       ) {
+        if (!(await isStillAllowedToUpload())) {
+          return requeueCancelled();
+        }
         const missingSet = new Set(completeRes.failure.missing);
         const refreshed = await this.syncClient.putItem(entry.pasteUuid, putRequest);
         if (!refreshed.ok) {

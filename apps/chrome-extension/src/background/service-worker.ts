@@ -627,6 +627,9 @@ function ensureMigrated(): Promise<void> {
     migrationPromise = (async () => {
       await retireLegacySyncState();
       await PasteStore.purgeDeleted().catch(() => {});
+      if (typeof BlobStore.pruneExpiredStaged === "function") {
+        await BlobStore.pruneExpiredStaged().catch(() => {});
+      }
     })().catch((e) => {
       migrationPromise = null;
       throw e;
@@ -700,6 +703,9 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
     void (async () => {
       // Restore native host desktop-conflict state and clipboard polling BEFORE draining outbox.
       await ensureRuntimeReady().catch(() => {});
+      if (typeof BlobStore.pruneExpiredStaged === "function") {
+        await BlobStore.pruneExpiredStaged().catch(() => {});
+      }
       await getCloudSyncEngine().onWatchdogAlarm();
     })();
   }

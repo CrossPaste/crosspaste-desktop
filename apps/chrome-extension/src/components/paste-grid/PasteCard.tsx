@@ -229,7 +229,7 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
   const isDownloadable =
     (data.pasteType === PasteTypeInt.FILE || data.pasteType === PasteTypeInt.IMAGE) &&
     (availableFiles.length > 0 || (data.cloudBlobs?.some((b) => b.kind !== "payload") ?? false));
-  const canCopy = canCopyPasteData(data);
+  const canCopy = canCopyPasteData(data, availableFiles);
   const dragText = getDragText(data);
 
   const imageItem = displayItem?.type === PasteType.IMAGE ? (displayItem as ImagesPasteItem) : undefined;

@@ -9,11 +9,13 @@
 
 import type { OffscreenClipboardWritePayload } from "@/shared/cloud/clipboard-echo-guard";
 import {
+  MAX_IPC_INLINE_BYTES,
+  beginClipboardStagingBatch,
+  planClipboardFileReads,
   stageLargeClipboardFile,
   stageLargeClipboardImage,
 } from "@/shared/paste/clipboard-staging";
 import {
-  CLOUD_MAX_FILE_BYTES,
   CLOUD_MAX_IMAGE_BYTES,
   MAX_OFFSCREEN_FILE_SIZE,
 } from "@/shared/paste/limits";
@@ -43,8 +45,9 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
     let settled = false;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     const forceStage = options?.forceStage === true;
+    const stagingBatch = beginClipboardStagingBatch();
 
-    const settle = () => {
+    const settle = (completedCleanly: boolean) => {
       if (settled) return;
       settled = true;
       if (timeoutHandle !== null) {
@@ -53,6 +56,9 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
       }
       div.removeEventListener("paste", handlePaste);
       div.innerHTML = "";
+      if (completedCleanly) {
+        stagingBatch.commit();
+      }
       resolve(result);
     };
 
@@ -61,19 +67,18 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
 
       const items = e.clipboardData?.items;
       if (!items || items.length === 0) {
-        settle();
+        settle(true);
         return;
       }
 
       let pending = 0;
       let hasStagedMedia = false;
       const done = () => {
-        if (--pending === 0) settle();
+        if (--pending === 0) settle(true);
       };
 
       // Pre-extract all File/Blob handles synchronously before the paste event exits,
-      // and enforce cumulative file byte caps before reading any large file into memory.
-      let totalFileBytes = 0;
+      // and enforce cumulative byte & IPC caps before reading payload bytes into memory.
       const extractedFiles: File[] = [];
       let extractedImage: File | null = null;
 
@@ -106,14 +111,19 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
           const file = item.getAsFile();
           if (file) {
             extractedFiles.push(file);
-            totalFileBytes += file.size;
           }
         }
       }
 
+      let remainingInlineBudget = MAX_IPC_INLINE_BYTES;
+
       if (extractedImage) {
         const blob = extractedImage;
-        if (blob.size <= MAX_OFFSCREEN_FILE_SIZE) {
+        if (
+          blob.size <= MAX_OFFSCREEN_FILE_SIZE &&
+          blob.size <= remainingInlineBudget
+        ) {
+          remainingInlineBudget -= blob.size;
           pending++;
           const reader = new FileReader();
           reader.onloadend = () => {
@@ -126,6 +136,7 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
           pending++;
           void stageLargeClipboardImage(blob, "clipboard-image.png", {
             forceStage,
+            batch: stagingBatch,
             isCancelled: () => settled,
           })
             .then((staged) => {
@@ -149,8 +160,13 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
 
       if (extractedFiles.length > 0) {
         result.files = [];
-        const withinCloudFileCap = totalFileBytes <= CLOUD_MAX_FILE_BYTES;
-        for (const file of extractedFiles) {
+        const fileReadModes = planClipboardFileReads(
+          extractedFiles,
+          remainingInlineBudget,
+        );
+        for (let i = 0; i < extractedFiles.length; i++) {
+          const file = extractedFiles[i];
+          const mode = fileReadModes[i];
           const fileInfo: ClipboardFileInfo = {
             name: file.name,
             size: file.size,
@@ -158,7 +174,7 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
             dataUrl: null,
           };
           result.files.push(fileInfo);
-          if (file.size <= MAX_OFFSCREEN_FILE_SIZE) {
+          if (mode === "inline") {
             pending++;
             const reader = new FileReader();
             reader.onloadend = () => {
@@ -166,11 +182,12 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
               done();
             };
             reader.readAsDataURL(file);
-          } else if (withinCloudFileCap && file.size <= CLOUD_MAX_FILE_BYTES) {
+          } else if (mode === "stage") {
             hasStagedMedia = true;
             pending++;
             void stageLargeClipboardFile(file, {
               forceStage,
+              batch: stagingBatch,
               isCancelled: () => settled,
             })
               .then((staged) => {
@@ -192,14 +209,14 @@ function readClipboard(options?: { forceStage?: boolean }): Promise<ClipboardRes
 
       if (hasStagedMedia && timeoutHandle !== null) {
         clearTimeout(timeoutHandle);
-        timeoutHandle = setTimeout(settle, STAGED_CLIPBOARD_TIMEOUT_MS);
+        timeoutHandle = setTimeout(() => settle(false), STAGED_CLIPBOARD_TIMEOUT_MS);
       }
 
-      if (pending === 0) settle();
+      if (pending === 0) settle(true);
     };
 
     div.addEventListener("paste", handlePaste);
-    timeoutHandle = setTimeout(settle, SMALL_CLIPBOARD_TIMEOUT_MS);
+    timeoutHandle = setTimeout(() => settle(false), SMALL_CLIPBOARD_TIMEOUT_MS);
     div.focus();
     document.execCommand("paste");
   });

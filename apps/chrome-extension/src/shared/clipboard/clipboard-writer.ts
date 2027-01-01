@@ -8,6 +8,7 @@ import type {
   ColorPasteItem,
 } from "@/shared/models/paste-item";
 import type { PasteData } from "@/shared/models/paste-data";
+import { BlobStore } from "@/shared/storage/blob-store";
 import { argbToComponents, argbToHex, argbToRgba } from "@/shared/utils/color";
 
 function formatColorFallback(color: number): string {
@@ -24,9 +25,14 @@ function collectAllItems(data: PasteData): PasteItem[] {
 
 /**
  * Returns true if `data` contains at least one format that Chrome's Web Clipboard API
- * can write (text, URL, color, HTML, or inline image). Pure file records return false.
+ * can write (text, URL, color, HTML, or an image with inline `dataUrl` or locally
+ * materialized `BlobStore` bytes). Pure file records and unfetched remote cloud
+ * thumbnails return false.
  */
-export function canCopyPasteData(data: PasteData): boolean {
+export function canCopyPasteData(
+  data: PasteData,
+  availableFiles?: readonly string[],
+): boolean {
   for (const item of collectAllItems(data)) {
     switch (item.type) {
       case PasteType.TEXT:
@@ -40,9 +46,22 @@ export function canCopyPasteData(data: PasteData): boolean {
       case PasteType.HTML:
         if ((item as HtmlPasteItem).html.length > 0) return true;
         break;
-      case PasteType.IMAGE:
-        if ((item as ImagesPasteItem).dataUrl) return true;
+      case PasteType.IMAGE: {
+        const img = item as ImagesPasteItem;
+        if (img.dataUrl) return true;
+        const primaryName = img.relativePathList?.[0];
+        if (!img.hash || !primaryName) break;
+        if (availableFiles !== undefined) {
+          if (availableFiles.includes(primaryName)) return true;
+        } else {
+          const hasDownloadedCloudImage =
+            data.cloudBlobs?.some(
+              (b) => b.kind === "image" && b.status === "downloaded",
+            ) ?? false;
+          if (data.remote !== true || hasDownloadedCloudImage) return true;
+        }
         break;
+      }
     }
   }
   return false;
@@ -89,11 +108,20 @@ export async function copyPasteData(data: PasteData): Promise<void> {
         }
         break;
       case PasteType.IMAGE: {
-        const dataUrl = (item as ImagesPasteItem).dataUrl;
+        const img = item as ImagesPasteItem;
+        const dataUrl = img.dataUrl;
         if (dataUrl && !blobs["image/png"]) {
           const res = await fetch(dataUrl);
           const blob = await res.blob();
           blobs[blob.type || "image/png"] = blob;
+        } else if (!blobs["image/png"] && img.hash && img.relativePathList?.[0]) {
+          const buf = await BlobStore.get(img.hash, img.relativePathList[0]);
+          if (buf) {
+            const mime = img.identifiers?.[0]?.startsWith("image/")
+              ? img.identifiers[0]
+              : "image/png";
+            blobs[mime] = new Blob([buf], { type: mime });
+          }
         }
         break;
       }

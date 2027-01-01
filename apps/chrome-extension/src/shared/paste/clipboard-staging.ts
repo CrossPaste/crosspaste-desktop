@@ -1,12 +1,17 @@
 /**
- * Bounded IndexedDB staging helpers for large clipboard images (> 1 MiB, <= 25 MiB)
- * and files (> 1 MiB, <= 100 MiB total) captured inside the offscreen document.
+ * Bounded IndexedDB staging helpers for clipboard images (<= 25 MiB) and files
+ * (<= 100 MiB cumulative) captured inside the offscreen document.
  *
- * Avoids sending multi-megabyte base64 strings across `chrome.runtime.sendMessage` IPC
- * while enforcing upfront byte limits before reading payload bytes into memory.
- * Uses a lightweight 2 KiB head + 2 KiB tail fingerprint cache so 1-second clipboard
- * polling does not repeatedly hash or rewrite an unchanged large file sitting on the
- * system clipboard.
+ * Guarantees:
+ * - Enforces upfront byte caps before reading payload bytes into memory.
+ * - Keeps IPC `chrome.runtime.sendMessage` responses well below Chrome's 64 MiB limit
+ *   by capping cumulative inline base64 payloads (`MAX_IPC_INLINE_BYTES = 4 MiB`) and
+ *   routing overflow / large items directly into `BlobStore`.
+ * - Computes exact full-content `CrossPasteHash` values (never head/tail sampling) so
+ *   middle-byte mutations are never misclassified as duplicates.
+ * - Retains the entire previous clipboard batch's exact content keys (unbounded by a tiny
+ *   fixed LRU size, replaced atomically per clipboard batch) so polling 20+ unchanged
+ *   large files never re-writes IndexedDB.
  */
 
 import { CrossPasteHash } from "@/shared/core";
@@ -17,26 +22,34 @@ import {
 } from "./limits";
 import { BlobStore } from "@/shared/storage/blob-store";
 
-const FINGERPRINT_SAMPLE_BYTES = 2048;
-const MAX_FINGERPRINT_CACHE_ENTRIES = 8;
+/**
+ * Maximum cumulative raw byte budget serialized as base64 `dataUrl` inside a single
+ * `READ_CLIPBOARD` IPC response (~5.3 MiB base64 JSON, comfortably below Chrome's 64 MiB limit).
+ * Any files exceeding either `MAX_OFFSCREEN_FILE_SIZE` (1 MiB) or this remaining budget are
+ * staged directly into IndexedDB `BlobStore` instead.
+ */
+export const MAX_IPC_INLINE_BYTES = 4 * 1024 * 1024;
 
-const largeMediaHashCache = new Map<string, string>();
+let lastObservedBatchKeys = new Set<string>();
 
-function rememberCachedHash(fingerprint: string, contentHash: string): void {
-  largeMediaHashCache.delete(fingerprint);
-  largeMediaHashCache.set(fingerprint, contentHash);
-  while (largeMediaHashCache.size > MAX_FINGERPRINT_CACHE_ENTRIES) {
-    const oldest = largeMediaHashCache.keys().next().value;
-    if (oldest !== undefined) {
-      largeMediaHashCache.delete(oldest);
-    } else {
-      break;
-    }
-  }
+export interface ClipboardStagingBatch {
+  readonly keys: Set<string>;
+  /** Replaces the previous batch's exact key set once the read cycle completes cleanly. */
+  commit(): void;
+}
+
+export function beginClipboardStagingBatch(): ClipboardStagingBatch {
+  const keys = new Set<string>();
+  return {
+    keys,
+    commit() {
+      lastObservedBatchKeys = keys;
+    },
+  };
 }
 
 export function clearLargeMediaFingerprintCache(): void {
-  largeMediaHashCache.clear();
+  lastObservedBatchKeys = new Set<string>();
 }
 
 function generateStageId(): string {
@@ -46,55 +59,54 @@ function generateStageId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
-async function computeBlobSampleFingerprint(
-  blob: Blob,
-  prefix: string,
-): Promise<string> {
-  const headLen = Math.min(FINGERPRINT_SAMPLE_BYTES, blob.size);
-  const headBuf = await blob.slice(0, headLen).arrayBuffer();
-  const tailStart = Math.max(0, blob.size - FINGERPRINT_SAMPLE_BYTES);
-  const tailBuf =
-    tailStart > 0 ? await blob.slice(tailStart, blob.size).arrayBuffer() : null;
-  const headHash = CrossPasteHash.hashBytes(new Uint8Array(headBuf));
-  const tailHash = tailBuf
-    ? CrossPasteHash.hashBytes(new Uint8Array(tailBuf))
-    : headHash;
-  const headEdge = bytesToHex(new Uint8Array(headBuf, 0, Math.min(8, headBuf.byteLength)));
-  return `${prefix}:${blob.size}:${blob.type}:${headHash}:${tailHash}:${headEdge}`;
-}
-
 export interface StagedBlobOutcome {
   readonly contentHash: string;
   readonly stagedBlobId?: string;
   readonly reusedCachedHash?: boolean;
 }
 
+export interface StageBlobOptions {
+  readonly forceStage?: boolean;
+  readonly isCancelled?: () => boolean;
+  readonly batch?: ClipboardStagingBatch;
+  readonly nowMs?: number;
+}
+
 /**
- * Stages a large clipboard image (`> MAX_OFFSCREEN_FILE_SIZE` and `<= CLOUD_MAX_IMAGE_BYTES`)
- * directly into `BlobStore`. Returns `null` if the blob exceeds the image cap.
+ * Decides per-file whether `offscreen.ts` should inline as `dataUrl`, stage into IndexedDB,
+ * or skip reading entirely when the cumulative batch exceeds `CLOUD_MAX_FILE_BYTES` (100 MiB).
+ */
+export function planClipboardFileReads(
+  files: readonly { size: number }[],
+  initialInlineBudget: number = MAX_IPC_INLINE_BYTES,
+): Array<"inline" | "stage" | "skip"> {
+  const totalBytes = files.reduce((sum, f) => sum + Math.max(0, f.size), 0);
+  if (totalBytes > CLOUD_MAX_FILE_BYTES) {
+    return files.map(() => "skip");
+  }
+  let remainingInline = Math.max(0, initialInlineBudget);
+  return files.map((f) => {
+    const size = Math.max(0, f.size);
+    if (size <= MAX_OFFSCREEN_FILE_SIZE && size <= remainingInline) {
+      remainingInline -= size;
+      return "inline";
+    }
+    return "stage";
+  });
+}
+
+/**
+ * Stages a clipboard image (`<= CLOUD_MAX_IMAGE_BYTES`) directly into `BlobStore`.
+ * Computes the exact full-content hash (`CrossPasteHash.hashBytes`) and skips redundant
+ * IndexedDB writes when the exact content matches the previous clipboard batch.
  */
 export async function stageLargeClipboardImage(
   blob: Blob,
   fileName: string,
-  options?: { forceStage?: boolean; isCancelled?: () => boolean },
+  options?: StageBlobOptions,
 ): Promise<StagedBlobOutcome | null> {
-  if (blob.size <= MAX_OFFSCREEN_FILE_SIZE || blob.size > CLOUD_MAX_IMAGE_BYTES) {
+  if (blob.size <= 0 || blob.size > CLOUD_MAX_IMAGE_BYTES) {
     return null;
-  }
-
-  const fingerprint = await computeBlobSampleFingerprint(blob, `img:${fileName}`);
-  const cachedHash = largeMediaHashCache.get(fingerprint);
-  if (!options?.forceStage && cachedHash) {
-    rememberCachedHash(fingerprint, cachedHash);
-    return { contentHash: cachedHash, reusedCachedHash: true };
   }
 
   const buf = await blob.arrayBuffer();
@@ -102,13 +114,24 @@ export async function stageLargeClipboardImage(
     return null;
   }
   const contentHash = CrossPasteHash.hashBytes(new Uint8Array(buf));
-  rememberCachedHash(fingerprint, contentHash);
+  const exactKey = `img:${fileName}:${buf.byteLength}:${contentHash}`;
+
+  const alreadyObserved = lastObservedBatchKeys.has(exactKey);
+  if (options?.batch) {
+    options.batch.keys.add(exactKey);
+  } else {
+    lastObservedBatchKeys.add(exactKey);
+  }
+
+  if (!options?.forceStage && alreadyObserved) {
+    return { contentHash, reusedCachedHash: true };
+  }
 
   if (options?.isCancelled?.()) {
     return null;
   }
   const stageId = generateStageId();
-  await BlobStore.putStaged(stageId, fileName, buf);
+  await BlobStore.putStaged(stageId, fileName, buf, options?.nowMs);
   if (options?.isCancelled?.()) {
     await BlobStore.deleteStaged([stageId]).catch(() => {});
     return null;
@@ -117,27 +140,17 @@ export async function stageLargeClipboardImage(
 }
 
 /**
- * Stages a large clipboard file (`> MAX_OFFSCREEN_FILE_SIZE` and `<= CLOUD_MAX_FILE_BYTES`)
- * directly into `BlobStore`. Callers must verify the cumulative paste file size <= `CLOUD_MAX_FILE_BYTES`
- * upfront before invoking this helper.
+ * Stages a clipboard file (`<= CLOUD_MAX_FILE_BYTES`) directly into `BlobStore`.
+ * Supports both large files (`> 1 MiB`) and small files overflowed from the inline IPC budget.
+ * Computes the exact full-content hash (`CrossPasteHash.hashFileBytes`) and skips redundant
+ * IndexedDB writes when the exact content matches the previous clipboard batch.
  */
 export async function stageLargeClipboardFile(
   file: File,
-  options?: { forceStage?: boolean; isCancelled?: () => boolean },
+  options?: StageBlobOptions,
 ): Promise<StagedBlobOutcome | null> {
-  if (file.size <= MAX_OFFSCREEN_FILE_SIZE || file.size > CLOUD_MAX_FILE_BYTES) {
+  if (file.size < 0 || file.size > CLOUD_MAX_FILE_BYTES) {
     return null;
-  }
-
-  const lastMod = typeof file.lastModified === "number" ? file.lastModified : 0;
-  const fingerprint = await computeBlobSampleFingerprint(
-    file,
-    `file:${file.name}:${lastMod}`,
-  );
-  const cachedHash = largeMediaHashCache.get(fingerprint);
-  if (!options?.forceStage && cachedHash) {
-    rememberCachedHash(fingerprint, cachedHash);
-    return { contentHash: cachedHash, reusedCachedHash: true };
   }
 
   const buf = await file.arrayBuffer();
@@ -145,13 +158,24 @@ export async function stageLargeClipboardFile(
     return null;
   }
   const contentHash = CrossPasteHash.hashFileBytes(new Uint8Array(buf));
-  rememberCachedHash(fingerprint, contentHash);
+  const exactKey = `file:${file.name}:${buf.byteLength}:${contentHash}`;
+
+  const alreadyObserved = lastObservedBatchKeys.has(exactKey);
+  if (options?.batch) {
+    options.batch.keys.add(exactKey);
+  } else {
+    lastObservedBatchKeys.add(exactKey);
+  }
+
+  if (!options?.forceStage && alreadyObserved) {
+    return { contentHash, reusedCachedHash: true };
+  }
 
   if (options?.isCancelled?.()) {
     return null;
   }
   const stageId = generateStageId();
-  await BlobStore.putStaged(stageId, file.name, buf);
+  await BlobStore.putStaged(stageId, file.name, buf, options?.nowMs);
   if (options?.isCancelled?.()) {
     await BlobStore.deleteStaged([stageId]).catch(() => {});
     return null;

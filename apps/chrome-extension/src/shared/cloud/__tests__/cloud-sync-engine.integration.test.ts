@@ -14,7 +14,9 @@ import { CrossPasteHash } from "@/shared/core";
 import { BlobStore } from "@/shared/storage/blob-store";
 import { CloudSyncStore } from "@/shared/storage/cloud-sync-store";
 import {
+  beginClipboardStagingBatch,
   clearLargeMediaFingerprintCache,
+  planClipboardFileReads,
   stageLargeClipboardFile,
 } from "@/shared/paste/clipboard-staging";
 import { collectPasteItems } from "@/shared/paste/paste-collector";
@@ -170,6 +172,7 @@ class MockCrossPasteCloudServer {
   putItemIds: string[] = [];
   deleteItemIds: string[] = [];
   onBeforePut?: (itemId: string) => Promise<void> | void;
+  onBeforeComplete?: (itemId: string) => Promise<void> | void;
 
   async publishRemoteItem(params: {
     itemId: string;
@@ -428,6 +431,10 @@ class MockCrossPasteCloudServer {
 
       const completeMatch = /^\/v1\/items\/([^/]+)\/complete$/.exec(url.pathname);
       if (completeMatch && method === "POST") {
+        const completeItemId = decodeURIComponent(completeMatch[1]);
+        if (this.onBeforeComplete) {
+          await this.onBeforeComplete(completeItemId);
+        }
         if (this.nextCompleteOverride) {
           const resp = this.nextCompleteOverride;
           this.nextCompleteOverride = null;
@@ -1746,6 +1753,141 @@ describe("Pure-cloud bidirectional clipboard sync engine integration", () => {
     expect(hugeEntry?.status).toBe("failed");
     expect(hugeEntry?.lastErrorCode).toBe("file_manifest_too_large");
     expect(server.items.get(siblingAfterHuge.uuid)?.seq).toBeGreaterThan(0);
+
+    engine.stop();
+  });
+
+  it("enforces IPC file read budget, exact full-hash staging for 20+ files, staged blob TTL pruning, and cancel guards across blob reads & 409 missing[]", async () => {
+    clearLargeMediaFingerprintCache();
+
+    // 1. IPC budget: 48 x 1 MiB files -> only first 4 inline, rest staged; 101 x 1 MiB -> all skipped.
+    const files48 = Array.from({ length: 48 }, () => ({ size: 1024 * 1024 }));
+    const plan48 = planClipboardFileReads(files48);
+    expect(plan48.filter((m) => m === "inline")).toHaveLength(4);
+    expect(plan48.filter((m) => m === "stage")).toHaveLength(44);
+
+    const files101 = Array.from({ length: 101 }, () => ({ size: 1024 * 1024 }));
+    expect(planClipboardFileReads(files101).every((m) => m === "skip")).toBe(true);
+
+    // 2. Middle-byte mutation with identical name/size/lastModified is detected (no sample-hash collision).
+    const baseBytes = new Uint8Array(2 * 1024 * 1024);
+    const mutatedBytes = new Uint8Array(baseBytes);
+    mutatedBytes[1024 * 1024] = 0x7f;
+    const f1 = new File([baseBytes], "same.bin", { lastModified: 1_700_000_000_000 });
+    const f2 = new File([mutatedBytes], "same.bin", { lastModified: 1_700_000_000_000 });
+    const b1 = beginClipboardStagingBatch();
+    const res1 = await stageLargeClipboardFile(f1, { batch: b1, nowMs: 1_000 });
+    b1.commit();
+    const b2 = beginClipboardStagingBatch();
+    const res2 = await stageLargeClipboardFile(f2, { batch: b2, nowMs: 1_000 });
+    b2.commit();
+    expect(res1?.contentHash).not.toBe(res2?.contentHash);
+    expect(res2?.stagedBlobId).toBeTruthy();
+    expect(res2?.reusedCachedHash).toBeUndefined();
+
+    // 3. 20 unchanged files (> 8) produce ZERO IndexedDB putStaged writes on the second poll.
+    clearLargeMediaFingerprintCache();
+    const batchFiles = Array.from({ length: 20 }, (_, i) => {
+      const buf = new Uint8Array(16 * 1024);
+      buf[0] = i;
+      return new File([buf], `multi-${i}.bin`, { lastModified: 1_700_000_000_000 });
+    });
+    const batch1 = beginClipboardStagingBatch();
+    const firstStageIds: string[] = [];
+    for (const f of batchFiles) {
+      const out = await stageLargeClipboardFile(f, { batch: batch1, nowMs: 1_000 });
+      expect(out?.stagedBlobId).toBeTruthy();
+      firstStageIds.push(out!.stagedBlobId!);
+    }
+    batch1.commit();
+
+    const batch2 = beginClipboardStagingBatch();
+    for (const f of batchFiles) {
+      const out = await stageLargeClipboardFile(f, { batch: batch2, nowMs: 2_000 });
+      expect(out?.reusedCachedHash).toBe(true);
+      expect(out?.stagedBlobId).toBeUndefined();
+    }
+    batch2.commit();
+
+    // 4. Orphaned staged blobs older than TTL are pruned while fresh ones remain.
+    await BlobStore.putStaged("fresh-stage", "keep.bin", new Uint8Array([9]).buffer, 500_000);
+    const pruned = await BlobStore.pruneExpiredStaged(60_000, 505_000);
+    expect(pruned).toBe(firstStageIds.length + 2); // 20 batchFiles + f1 + f2
+    // Fresh staged blob is still committable.
+    await BlobStore.commitStaged("fresh-hash", [{ name: "keep.bin", stageId: "fresh-stage" }]);
+    expect(await BlobStore.get("fresh-hash", "keep.bin")).toBeDefined();
+
+    // 5. Cancel guards inside executePreparedUpload: stopping sync during BlobStore.get blocks
+    //    R2 PUT, and stopping sync during POST /complete (409 missing[]) blocks the refresh PUT.
+    const { engine, server } = await createHarness();
+    const filePayload = new Uint8Array(128 * 1024).fill(0x33);
+    const fileHash = CrossPasteHash.hashFileBytes(filePayload);
+    await BlobStore.put(fileHash, "cancel-test.bin", filePayload.buffer);
+    const cancelUuid = generateUuidV7();
+    const cancelPasteId = await PasteStore.createPasteData({
+      id: Date.now(),
+      appInstanceId: SELF_APP_ID,
+      pasteUuid: cancelUuid,
+      remote: false,
+      favorite: false,
+      pasteAppearItem: {
+        type: PasteType.FILE,
+        identifiers: ["application/octet-stream"],
+        hash: fileHash,
+        size: filePayload.byteLength,
+        count: 1,
+        relativePathList: ["cancel-test.bin"],
+        fileInfoTreeMap: {
+          "cancel-test.bin": { type: "file", size: filePayload.byteLength, hash: fileHash },
+        },
+      },
+      pasteCollection: { pasteItems: [] },
+      pasteType: PasteTypeInt.FILE,
+      source: "Chrome",
+      size: filePayload.byteLength,
+      hash: fileHash,
+      pasteState: PasteState.LOADED,
+      receivedAt: Date.now(),
+    });
+    await CloudSyncStore.enqueueUpload({
+      accountId: ACCOUNT_ID,
+      pasteUuid: cancelUuid,
+      localPasteId: cancelPasteId!,
+    });
+
+    // 5a. Stop during BlobStore.get inside executePreparedUpload (after PUT already returned upload target) -> 0 R2 PUTs!
+    const origGet = BlobStore.get.bind(BlobStore);
+    let getCalls = 0;
+    const getSpy = vi.spyOn(BlobStore, "get").mockImplementation(async (h, name) => {
+      const res = await origGet(h, name);
+      getCalls += 1;
+      // 1st BlobStore.get is in prepareFileUpload; 2nd is loadBlobSourceBytes before R2 PUT.
+      if (getCalls === 2) {
+        await engine.updateSettings({ enableCloudSync: false });
+        engine.outbox.stop();
+      }
+      return res;
+    });
+    await engine.outbox.drainDueOnce(ACCOUNT_ID);
+    getSpy.mockRestore();
+    expect(server.r2PutRequests).toHaveLength(0);
+
+    // 5b. Re-enable sync, let R2 PUT run, then stop during POST /complete returning 409 missing:[0] -> NO refresh PUT!
+    server.putItemIds = [];
+    server.nextCompleteOverride = jsonRes(409, {
+      error: { code: "conflict", message: "missing blob", missing: [0] },
+      missing: [0],
+    });
+    server.onBeforeComplete = async () => {
+      await engine.updateSettings({ enableCloudSync: false });
+      engine.outbox.stop();
+    };
+    await engine.updateSettings({ enableCloudSync: true });
+    await engine.outbox.triggerDrain(ACCOUNT_ID);
+    server.onBeforeComplete = undefined;
+    // Exactly 1 PUT (initial retry) and 0 follow-up refresh PUTs after 409 missing[]!
+    expect(server.putItemIds).toEqual([cancelUuid]);
+    expect(server.r2PutRequests).toHaveLength(1);
 
     engine.stop();
   });

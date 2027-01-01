@@ -228,8 +228,8 @@ export function PasteDetailView({ data, onBack, onCopy, onDownload, onDelete }: 
   const i18nKey = typeValue ? PASTE_TYPE_I18N_KEYS[typeValue] : null;
   const typeLabel = i18nKey ? t(i18nKey) : "Unknown";
   const colorClass = TYPE_COLORS[data.pasteType] ?? "bg-m3-surface text-m3-on-surface-variant";
-  const canCopy = canCopyPasteData(data);
   const { availableFiles, checked } = useAvailableFiles(data);
+  const canCopy = canCopyPasteData(data, availableFiles);
   const hasCloudBlobs =
     Boolean(data.pasteUuid) &&
     (data.cloudBlobs?.some((b) => b.kind !== "payload") ?? false);

@@ -53,6 +53,24 @@ function blobKey(pasteHash: string, fileName: string): string {
 }
 
 const STAGED_BLOB_PREFIX = "__staged__:";
+/** Default expiration window for orphaned staged clipboard blobs (5 minutes). */
+export const DEFAULT_STAGED_BLOB_TTL_MS = 5 * 60 * 1000;
+
+interface StoredStagedBlob {
+  readonly __stagedBlob: true;
+  readonly createdAt: number;
+  readonly data: ArrayBuffer;
+}
+
+function isStoredStagedBlob(value: unknown): value is StoredStagedBlob {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Partial<StoredStagedBlob>).__stagedBlob === true &&
+    typeof (value as Partial<StoredStagedBlob>).createdAt === "number" &&
+    (value as Partial<StoredStagedBlob>).data instanceof ArrayBuffer
+  );
+}
 
 function stagedBlobKey(stageId: string, fileName: string): string {
   return `${STAGED_BLOB_PREFIX}${stageId}/${fileName}`;
@@ -65,14 +83,20 @@ export const BlobStore = {
     await db.put(STORE_NAME, data, blobKey(pasteHash, fileName));
   },
 
-  /** Store a temporary staged blob written by the offscreen clipboard reader. */
+  /** Store a timestamped temporary staged blob written by the offscreen clipboard reader. */
   async putStaged(
     stageId: string,
     fileName: string,
     data: ArrayBuffer,
+    nowMs: number = Date.now(),
   ): Promise<void> {
     const db = await getDb();
-    await db.put(STORE_NAME, data, stagedBlobKey(stageId, fileName));
+    const record: StoredStagedBlob = {
+      __stagedBlob: true,
+      createdAt: nowMs,
+      data,
+    };
+    await db.put(STORE_NAME, record, stagedBlobKey(stageId, fileName));
   },
 
   /**
@@ -92,7 +116,12 @@ export const BlobStore = {
     for (const entry of entries) {
       if (entry.stageId) {
         const sKey = stagedBlobKey(entry.stageId, entry.name);
-        const stagedBuf = (await tx.store.get(sKey)) as ArrayBuffer | undefined;
+        const raw = await tx.store.get(sKey);
+        const stagedBuf = isStoredStagedBlob(raw)
+          ? raw.data
+          : raw instanceof ArrayBuffer
+            ? raw
+            : undefined;
         if (!stagedBuf) {
           throw new Error(`Staged clipboard blob missing: ${entry.name}`);
         }
@@ -137,6 +166,33 @@ export const BlobStore = {
       }
     }
     await tx.done;
+  },
+
+  /**
+   * Garbage-collects orphaned temporary staged blobs whose age meets or exceeds `maxAgeMs`
+   * (e.g. after IPC delivery loss, MV3 Service Worker eviction, or browser restart).
+   */
+  async pruneExpiredStaged(
+    maxAgeMs: number = DEFAULT_STAGED_BLOB_TTL_MS,
+    nowMs: number = Date.now(),
+  ): Promise<number> {
+    const db = await getDb();
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    let pruned = 0;
+    let cursor = await tx.store.openCursor(
+      IDBKeyRange.bound(STAGED_BLOB_PREFIX, STAGED_BLOB_PREFIX + "\uffff"),
+    );
+    while (cursor) {
+      const val = cursor.value;
+      const createdAt = isStoredStagedBlob(val) ? val.createdAt : 0;
+      if (maxAgeMs <= 0 || nowMs - createdAt >= maxAgeMs) {
+        await cursor.delete();
+        pruned += 1;
+      }
+      cursor = await cursor.continue();
+    }
+    await tx.done;
+    return pruned;
   },
 
   /** Store multiple file blobs for a single paste */
