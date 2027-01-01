@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PasteState } from "@/shared/models/paste-data";
 import { PasteType, PasteTypeInt } from "@/shared/models/paste-item";
 import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
@@ -74,23 +74,50 @@ function setupChromeStub(
 ) {
   let onMessageListener: MessageListener | null = null;
   let onAlarmListener: AlarmListener | null = null;
+  const portControls: Array<{
+    emitMessage: (msg: unknown) => void;
+    emitDisconnect: () => void;
+    postMessage: ReturnType<typeof vi.fn>;
+  }> = [];
+
+  let currentNativeHostMode: "stall" | "disconnect" | "connected" =
+    options?.nativeHostMode ?? "stall";
+
   const connectNativeMock = vi.fn(() => {
-    const mode = options?.nativeHostMode ?? "stall";
+    const mode = currentNativeHostMode;
+    let msgListener: ((msg: unknown) => void) | null = null;
+    let disconnectListener: (() => void) | null = null;
+    const postMessage = vi.fn();
+    portControls.push({
+      emitMessage: (msg: unknown) => msgListener?.(msg),
+      emitDisconnect: () => disconnectListener?.(),
+      postMessage,
+    });
     const port = {
       onMessage: {
         addListener: vi.fn((cb: (msg: unknown) => void) => {
+          msgListener = cb;
           if (mode === "connected") {
-            queueMicrotask(() => cb({ type: "hello" }));
+            queueMicrotask(() =>
+              cb({
+                status: "running",
+                cloudSignedIn: true,
+                cloudSyncEnabled: true,
+                accountFingerprint: "0123456789abcdef",
+              }),
+            );
           }
         }),
       },
       onDisconnect: {
         addListener: vi.fn((cb: () => void) => {
+          disconnectListener = cb;
           if (mode === "disconnect") {
             queueMicrotask(() => cb());
           }
         }),
       },
+      postMessage,
       disconnect: vi.fn(),
     };
     return port;
@@ -127,8 +154,11 @@ function setupChromeStub(
       session: makeArea(sessionStore),
     },
     runtime: {
+      id: "aajpcfbdbnaidaaljamjpmmjcfebhmlh",
       ContextType: { OFFSCREEN_DOCUMENT: "OFFSCREEN_DOCUMENT" },
       getContexts: vi.fn(async () => [{ contextType: "OFFSCREEN_DOCUMENT" }]),
+      getURL: vi.fn((p: string) => `chrome-extension://aajpcfbdbnaidaaljamjpmmjcfebhmlh/${p}`),
+      getPlatformInfo: vi.fn(async () => ({ os: "mac", arch: "arm64" })),
       connectNative: connectNativeMock,
       sendMessage: vi.fn(sendMessageImpl ?? (async () => ({}))),
       onInstalled: { addListener: vi.fn() },
@@ -144,6 +174,15 @@ function setupChromeStub(
       createDocument: vi.fn(async () => {}),
     },
     action: {
+      onClicked: { addListener: vi.fn() },
+      setBadgeText: vi.fn(async () => {}),
+      setBadgeBackgroundColor: vi.fn(async () => {}),
+      setBadgeTextColor: vi.fn(async () => {}),
+      setTitle: vi.fn(async () => {}),
+    },
+    notifications: {
+      create: vi.fn(async () => "crosspaste_desktop_conflict"),
+      clear: vi.fn(async () => true),
       onClicked: { addListener: vi.fn() },
     },
     sidePanel: {
@@ -168,10 +207,27 @@ function setupChromeStub(
     getListener: () => onMessageListener,
     getAlarmListener: () => onAlarmListener,
     connectNativeMock,
+    portControls,
+    setNativeHostMode: (mode: "stall" | "disconnect" | "connected") => {
+      currentNativeHostMode = mode;
+    },
   };
 }
 
 describe("service-worker message handling and clipboard polling", () => {
+  let loadedSw: typeof import("../service-worker") | null = null;
+
+  async function loadServiceWorker() {
+    const mod = await import("../service-worker");
+    loadedSw = mod;
+    return mod;
+  }
+
+  afterEach(() => {
+    loadedSw?.resetBackgroundRuntimeForTest();
+    loadedSw = null;
+  });
+
   beforeEach(() => {
     vi.resetModules();
     vi.unstubAllGlobals();
@@ -200,7 +256,7 @@ describe("service-worker message handling and clipboard polling", () => {
     const sampleItems = [{ _id: 1, hash: "h1" }];
     getItemsMock.mockResolvedValue(sampleItems);
 
-    await import("../service-worker");
+    await loadServiceWorker();
     const listener = getListener();
     expect(listener).not.toBeNull();
 
@@ -255,7 +311,7 @@ describe("service-worker message handling and clipboard polling", () => {
       async (msg) => (msg.type === "READ_CLIPBOARD" ? clipboardSnapshot : {}),
     );
 
-    const mod = await import("../service-worker");
+    const mod = await loadServiceWorker();
     await mod.pollClipboard();
     expect(createPasteDataMock).toHaveBeenCalledTimes(1);
     expect(createPasteDataMock.mock.calls[0][0].pasteAppearItem.relativePathList).toEqual(["a.bin"]);
@@ -297,7 +353,8 @@ describe("service-worker message handling and clipboard polling", () => {
       async (msg) => (msg.type === "READ_CLIPBOARD" ? clipboardSnapshot : {}),
     );
 
-    const mod = await import("../service-worker");
+    const mod = await loadServiceWorker();
+    loadedSw = mod;
     const listener = getListener()!;
     const dispatch = (message: Record<string, unknown>) =>
       new Promise<unknown>((resolve) => {
@@ -393,7 +450,7 @@ describe("service-worker message handling and clipboard polling", () => {
       },
     );
 
-    const mod = await import("../service-worker");
+    const mod = await loadServiceWorker();
     await mod.pollClipboard();
 
     expect(blobReplaceAllMock).not.toHaveBeenCalled();
@@ -442,7 +499,7 @@ describe("service-worker message handling and clipboard polling", () => {
       },
     );
 
-    const mod = await import("../service-worker");
+    const mod = await loadServiceWorker();
     const onLocalSpy = vi.spyOn(
       mod.getCloudSyncEngine(),
       "onLocalPasteCaptured",
@@ -553,7 +610,7 @@ describe("service-worker message handling and clipboard polling", () => {
     );
 
     const { CLOUD_SYNC_WATCHDOG_ALARM } = await import("@/shared/cloud");
-    await import("../service-worker");
+    await loadServiceWorker();
     const onAlarm = getAlarmListener();
     expect(onAlarm).not.toBeNull();
 
@@ -568,7 +625,7 @@ describe("service-worker message handling and clipboard polling", () => {
     const { getListener } = setupChromeStub({ local_app_instance_id: "inst-del" }, {});
     deleteLocalPasteAtomicallyMock.mockRejectedValueOnce(new Error("idb_tx_aborted"));
 
-    await import("../service-worker");
+    await loadServiceWorker();
     const listener = getListener()!;
     const response = (await new Promise<unknown>((resolve) => {
       listener({ type: "DELETE_PASTE", pasteId: 42 }, {}, resolve);
@@ -611,7 +668,7 @@ describe("service-worker message handling and clipboard polling", () => {
       async (msg) => (msg.type === "READ_CLIPBOARD" ? clipboardSnapshot : {}),
     );
 
-    const mod = await import("../service-worker");
+    const mod = await loadServiceWorker();
     await mod.pollClipboard();
 
     expect(createPasteDataMock).toHaveBeenCalledTimes(1);
@@ -650,5 +707,74 @@ describe("service-worker message handling and clipboard polling", () => {
     expect(blobCommitStagedMock.mock.calls[1][1]).toEqual([
       { name: "clipboard-image.png", stageId: "stage-img-1" },
     ]);
+  });
+
+  it("pauses capture while desktop is connected and primes clipboard signature on exit to avoid duplicate recapture", async () => {
+    const sessionStore: Record<string, unknown> = {};
+    let clipboardText = "copied-while-desktop-running";
+    const { getListener, portControls, setNativeHostMode } = setupChromeStub(
+      { local_app_instance_id: "inst-desktop-guard" },
+      sessionStore,
+      async (msg) => {
+        if (msg.type === "READ_CLIPBOARD") {
+          return {
+            text: clipboardText,
+            html: null,
+            htmlBackgroundColor: null,
+            rtf: null,
+            imageDataUrl: null,
+            files: null,
+          };
+        }
+        return {};
+      },
+      { nativeHostMode: "connected" },
+    );
+
+    const mod = await loadServiceWorker();
+    loadedSw = mod;
+    const listener = getListener()!;
+    const dispatch = (message: Record<string, unknown>) =>
+      new Promise<unknown>((resolve) => {
+        listener(message, {}, resolve);
+      });
+
+    // Kick off runtime initialization and wait for connected native-host heartbeat.
+    await dispatch({ type: "GET_DESKTOP_CONFLICT_STATE" });
+    await vi.waitFor(async () => {
+      const res = (await dispatch({ type: "GET_DESKTOP_CONFLICT_STATE" })) as {
+        conflictState: { desktopConnected: boolean; capturePaused: boolean };
+      };
+      expect(res.conflictState.desktopConnected).toBe(true);
+      expect(res.conflictState.capturePaused).toBe(true);
+    });
+
+    // Polling while desktop is connected MUST NOT capture or ingest anything.
+    await mod.pollClipboard();
+    expect(createPasteDataMock).not.toHaveBeenCalled();
+
+    // Desktop exits -> onDisconnect primes lastSignature with "copied-while-desktop-running",
+    // so polling immediately after exit MUST NOT duplicate-capture what desktop already uploaded!
+    setNativeHostMode("disconnect");
+    portControls[0].emitDisconnect();
+    await vi.waitFor(async () => {
+      const res = (await dispatch({ type: "GET_DESKTOP_CONFLICT_STATE" })) as {
+        conflictState: { desktopConnected: boolean; capturePaused: boolean; kind: string };
+      };
+      expect(res.conflictState.desktopConnected).toBe(false);
+      expect(res.conflictState.capturePaused).toBe(false);
+      expect(res.conflictState.kind).toBe("none");
+    });
+
+    await mod.pollClipboard();
+    expect(createPasteDataMock).not.toHaveBeenCalled();
+
+    // A genuinely NEW user copy AFTER desktop exits IS captured once.
+    clipboardText = "fresh-copy-after-desktop-exit";
+    await mod.pollClipboard();
+    expect(createPasteDataMock).toHaveBeenCalledTimes(1);
+    expect(createPasteDataMock.mock.calls[0][0].pasteAppearItem.text).toBe(
+      "fresh-copy-after-desktop-exit",
+    );
   });
 });

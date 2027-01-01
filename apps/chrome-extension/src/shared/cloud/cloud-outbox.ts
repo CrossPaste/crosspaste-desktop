@@ -111,7 +111,7 @@ export interface CloudOutboxOptions {
   readonly thumbnailEncoder?: CloudThumbnailEncoder;
   readonly config?: Partial<CloudOutboxConfig>;
   readonly clockMs?: () => number;
-  readonly isUploadPaused?: () => boolean;
+  readonly isUploadPaused?: () => boolean | Promise<boolean>;
   readonly isCloudSyncEnabled?: () => Promise<boolean>;
   readonly onNotice?: (notice: CloudSyncNotice) => void;
   readonly onPasteMutated?: () => void;
@@ -173,7 +173,7 @@ export class CloudOutbox {
   private readonly thumbnailEncoder: CloudThumbnailEncoder;
   private readonly config: CloudOutboxConfig;
   private readonly clockMs: () => number;
-  private readonly isUploadPaused: () => boolean;
+  private readonly isUploadPaused: () => boolean | Promise<boolean>;
   private readonly isCloudSyncEnabled: () => Promise<boolean>;
   private readonly onNotice?: (notice: CloudSyncNotice) => void;
   private readonly onPasteMutated?: () => void;
@@ -225,7 +225,7 @@ export class CloudOutbox {
     if (paste.remote === true) {
       return null;
     }
-    if (this.isUploadPaused()) {
+    if (await this.isUploadPaused()) {
       return null;
     }
     if (!(await this.isCloudSyncEnabled())) {
@@ -324,7 +324,7 @@ export class CloudOutbox {
     ) {
       return false;
     }
-    if (this.isUploadPaused()) {
+    if (await this.isUploadPaused()) {
       return false;
     }
     return this.isCloudSyncEnabled();

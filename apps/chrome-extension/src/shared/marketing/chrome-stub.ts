@@ -1,5 +1,6 @@
 import { getMarketingPastes, invalidateMarketingCache } from "./marketing-fixtures";
 import { createInitialSessionState, toSessionSnapshot } from "@/shared/cloud";
+import { INITIAL_DESKTOP_CONFLICT_STATE } from "@/shared/conflict/desktop-conflict-types";
 
 type Listener = (msg: Record<string, unknown>, sender?: unknown, sendResponse?: (r: unknown) => void) => void | boolean;
 
@@ -47,7 +48,17 @@ async function handleSendMessage(message: Record<string, unknown>): Promise<unkn
     case "DOWNLOAD_FILE":
       return { success: true };
     case "GET_DESKTOP_STATUS":
-      return { desktopConnected: false };
+      return {
+        desktopConnected: false,
+        conflictState: INITIAL_DESKTOP_CONFLICT_STATE,
+      };
+    case "GET_DESKTOP_CONFLICT_STATE":
+    case "SET_DESKTOP_CONFLICT_OVERRIDE":
+    case "IGNORE_HEURISTIC_DEVICE":
+    case "UNIGNORE_HEURISTIC_DEVICE":
+    case "DISMISS_HEURISTIC_CONFLICT":
+    case "RECHECK_DESKTOP_CONFLICT":
+      return { conflictState: INITIAL_DESKTOP_CONFLICT_STATE };
     case "CLOUD_GET_SESSION":
       return { session: toSessionSnapshot(createInitialSessionState()) };
     case "LOCAL_COPY":

@@ -77,7 +77,8 @@ export interface CloudSyncEngineOptions {
   readonly linkConfig?: Partial<CloudLinkConfig>;
   readonly outboxConfig?: Partial<CloudOutboxConfig>;
   readonly getAppInstanceId?: () => Promise<string>;
-  readonly isUploadPaused?: () => boolean;
+  readonly isUploadPaused?: () => boolean | Promise<boolean>;
+  readonly isAutoWriteClipboardPaused?: () => boolean | Promise<boolean>;
   readonly writeRemoteToClipboard?: (paste: PasteData) => Promise<void>;
   readonly triggerBrowserDownload?: (
     params: CloudBrowserDownloadParams,
@@ -201,8 +202,12 @@ export class CloudSyncEngine {
       r2Client: this.r2Client,
       getAppInstanceId: options.getAppInstanceId ?? ensureCloudAppInstanceId,
       clockMs: this.clockMs,
-      shouldAutoWriteClipboard: async () =>
-        (await loadCloudSyncSettings()).autoWriteRemoteToClipboard,
+      shouldAutoWriteClipboard: async () => {
+        if (options.isAutoWriteClipboardPaused && (await options.isAutoWriteClipboardPaused())) {
+          return false;
+        }
+        return (await loadCloudSyncSettings()).autoWriteRemoteToClipboard;
+      },
       writeRemoteToClipboard: options.writeRemoteToClipboard,
       shouldAutoDownloadOriginalImage: async () =>
         (await loadCloudSyncSettings()).autoDownloadOriginalImage,
