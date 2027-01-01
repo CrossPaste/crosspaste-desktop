@@ -21,6 +21,7 @@ import {
   requestCloudSignOut,
   requestUpdateCloudSettings,
   shouldApplySettingsRevision,
+  shouldInvalidatePendingSignInOnSessionChange,
 } from "@/shared/hooks/use-cloud-state";
 import {
   PASTE_LIST_PAGE_SIZE,
@@ -604,5 +605,32 @@ describe("Cloud Side Panel P1 regression hardening", () => {
       expect(okRes.value.settings.autoUploadMaxSizeMib).toBe(5);
       expect(okRes.value.revision).toBe(3);
     }
+  });
+
+  it("R3-1: preserves in-flight OTP sign-in across Revoked cooldown broadcasts while invalidating fresh revocations", () => {
+    // Already Revoked (or LoggedOut) receiving a cooldown broadcast must NOT cancel sign-in.
+    expect(
+      shouldInvalidatePendingSignInOnSessionChange("Revoked", "Revoked"),
+    ).toBe(false);
+    expect(
+      shouldInvalidatePendingSignInOnSessionChange("LoggedOut", "LoggedOut"),
+    ).toBe(false);
+    expect(
+      shouldInvalidatePendingSignInOnSessionChange("LoggedOut", "Revoked"),
+    ).toBe(false);
+
+    // Transitioning from an active signed-in state into Revoked or completing sign-in MUST invalidate.
+    expect(
+      shouldInvalidatePendingSignInOnSessionChange("Ready", "Revoked"),
+    ).toBe(true);
+    expect(
+      shouldInvalidatePendingSignInOnSessionChange("SignedInNoPlan", "Revoked"),
+    ).toBe(true);
+    expect(
+      shouldInvalidatePendingSignInOnSessionChange("Revoked", "Ready"),
+    ).toBe(true);
+    expect(
+      shouldInvalidatePendingSignInOnSessionChange("LoggedOut", "SignedInNoPlan"),
+    ).toBe(true);
   });
 });

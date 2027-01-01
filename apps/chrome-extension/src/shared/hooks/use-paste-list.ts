@@ -92,7 +92,7 @@ export async function fetchPastesRange(
 export function usePasteList(searchParams: PasteSearchParams) {
   const [items, setItems] = useState<PasteData[]>([]);
   const [loading, setLoading] = useState(true);
-  const [hasMore, setHasMore] = useState(true);
+  const [hasMore, setHasMore] = useState(false);
   const offsetRef = useRef(0);
   const busyRef = useRef(false);
   const requestGenRef = useRef(0);
@@ -117,6 +117,11 @@ export function usePasteList(searchParams: PasteSearchParams) {
       });
       offsetRef.current += newItems.length;
       if (newItems.length < PAGE_SIZE) setHasMore(false);
+    } else {
+      // Pause auto-pagination on failure so IntersectionObserver does not spin
+      // in an infinite retry loop while the last item stays visible; subsequent
+      // PASTE_UPDATED reloads or search changes resume pagination cleanly.
+      setHasMore(false);
     }
 
     setLoading(false);
@@ -171,11 +176,13 @@ export function usePasteList(searchParams: PasteSearchParams) {
     [removeLocal],
   );
 
-  // Reload when search params change
+  // Reset items and reload when search params change so failed first-page loads
+  // never retain stale items from a previous filter or mix results on retry.
   useEffect(() => {
+    setItems([]);
     setLoading(true);
     offsetRef.current = 0;
-    setHasMore(true);
+    setHasMore(false);
     void reload(false);
   }, [searchParams.query, searchParams.pasteType, reload]);
 

@@ -82,10 +82,14 @@ export function EmailLoginCard() {
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const codeInputRef = useRef<HTMLInputElement | null>(null);
   const formOpGenRef = useRef<number>(0);
+  const submittingRef = useRef<boolean>(false);
+  const resendingRef = useRef<boolean>(false);
 
   useEffect(() => {
     return () => {
       formOpGenRef.current += 1;
+      submittingRef.current = false;
+      resendingRef.current = false;
     };
   }, []);
 
@@ -176,7 +180,9 @@ export function EmailLoginCard() {
 
   const handleSendCode = async (e: FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || resending || submittingRef.current || resendingRef.current) {
+      return;
+    }
 
     const normalized = normalizeEmail(email);
     if (!isValidEmail(normalized)) {
@@ -187,6 +193,7 @@ export function EmailLoginCard() {
     }
 
     const opGen = ++formOpGenRef.current;
+    submittingRef.current = true;
     setEmail(normalized);
     setEmailError(null);
     setCodeError(null);
@@ -194,6 +201,7 @@ export function EmailLoginCard() {
 
     const res = await startEmailCode(normalized);
     if (opGen !== formOpGenRef.current) return;
+    submittingRef.current = false;
     setSubmitting(false);
 
     if (res.ok) {
@@ -227,15 +235,25 @@ export function EmailLoginCard() {
   };
 
   const handleResendCode = async () => {
-    if (resending || submitting || cooldownSeconds > 0) return;
+    if (
+      resending ||
+      submitting ||
+      resendingRef.current ||
+      submittingRef.current ||
+      cooldownSeconds > 0
+    ) {
+      return;
+    }
     const normalized = normalizeEmail(email);
     if (!isValidEmail(normalized)) return;
 
     const opGen = ++formOpGenRef.current;
+    resendingRef.current = true;
     setResending(true);
     setCodeError(null);
     const res = await startEmailCode(normalized);
     if (opGen !== formOpGenRef.current) return;
+    resendingRef.current = false;
     setResending(false);
 
     if (res.ok) {
@@ -268,7 +286,9 @@ export function EmailLoginCard() {
 
   const handleVerifyCode = async (e: FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || resending || submittingRef.current || resendingRef.current) {
+      return;
+    }
 
     const sanitized = sanitizeEmailCode(code);
     setCode(sanitized);
@@ -279,11 +299,13 @@ export function EmailLoginCard() {
     }
 
     const opGen = ++formOpGenRef.current;
+    submittingRef.current = true;
     setCodeError(null);
     setSubmitting(true);
 
     const res = await verifyEmailCode(email, challengeId, sanitized);
     if (opGen !== formOpGenRef.current) return;
+    submittingRef.current = false;
     setSubmitting(false);
 
     if (res.ok) {
@@ -309,6 +331,8 @@ export function EmailLoginCard() {
 
   const handleChangeEmail = () => {
     formOpGenRef.current += 1;
+    submittingRef.current = false;
+    resendingRef.current = false;
     setSubmitting(false);
     setResending(false);
     void cancelPendingSignIn();
@@ -420,7 +444,7 @@ export function EmailLoginCard() {
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || resending}
               className="flex items-center justify-center gap-2 w-full min-h-[40px] px-4 py-2 rounded-xl text-sm font-medium bg-m3-primary text-m3-on-primary hover:opacity-95 transition-opacity disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-m3-primary"
             >
               {submitting && (
@@ -499,7 +523,7 @@ export function EmailLoginCard() {
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || resending}
               className="flex items-center justify-center gap-2 w-full min-h-[40px] px-4 py-2 rounded-xl text-sm font-medium bg-m3-primary text-m3-on-primary hover:opacity-95 transition-opacity disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-m3-primary"
             >
               {submitting && (

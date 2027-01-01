@@ -223,6 +223,28 @@ export function shouldApplySettingsRevision(
   return incomingRevision >= currentRevision;
 }
 
+/**
+ * Determines whether a `CLOUD_SESSION_CHANGED` snapshot should invalidate an
+ * in-flight or persisted email-code sign-in attempt.
+ *
+ * Invalidates when sign-in completes (`Ready` / `SignedInNoPlan`) or when an
+ * active signed-in session transitions into `Revoked`. Cooldown broadcasts
+ * emitted while already `Revoked` (or `LoggedOut`) must NOT cancel a fresh
+ * sign-in started on the revocation screen.
+ */
+export function shouldInvalidatePendingSignInOnSessionChange(
+  prevStatus: CloudSessionSnapshot["status"],
+  nextStatus: CloudSessionSnapshot["status"],
+): boolean {
+  if (nextStatus === "Ready" || nextStatus === "SignedInNoPlan") {
+    return true;
+  }
+  return (
+    nextStatus === "Revoked" &&
+    (prevStatus === "Ready" || prevStatus === "SignedInNoPlan")
+  );
+}
+
 export async function requestCloudSignOut(): Promise<
   CloudResult<CloudSessionSnapshot>
 > {
@@ -326,6 +348,14 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
 
   const signInRequestGenRef = useRef<number>(0);
   const settingsRevisionRef = useRef<number>(-1);
+  const sessionStatusRef = useRef<CloudSessionSnapshot["status"]>(
+    INITIAL_SESSION.status,
+  );
+
+  const applySessionSnapshot = useCallback((next: CloudSessionSnapshot) => {
+    sessionStatusRef.current = next.status;
+    setSession(next);
+  }, []);
 
   const applySettingsSnapshot = useCallback(
     (nextSettings: CloudSyncSettings, revision?: number) => {
@@ -362,7 +392,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
       ]);
       const nextSession = sessionRes?.session;
       if (nextSession) {
-        setSession(nextSession);
+        applySessionSnapshot(nextSession);
       }
       if (
         nextSession &&
@@ -392,7 +422,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, [applySettingsSnapshot, updatePendingEmailSignIn]);
+  }, [applySessionSnapshot, applySettingsSnapshot, updatePendingEmailSignIn]);
 
   useEffect(() => {
     let active = true;
@@ -404,11 +434,13 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
         case "CLOUD_SESSION_CHANGED": {
           const next = message.session as CloudSessionSnapshot | undefined;
           if (next) {
-            setSession(next);
+            const prevStatus = sessionStatusRef.current;
+            applySessionSnapshot(next);
             if (
-              next.status === "Ready" ||
-              next.status === "SignedInNoPlan" ||
-              next.status === "Revoked"
+              shouldInvalidatePendingSignInOnSessionChange(
+                prevStatus,
+                next.status,
+              )
             ) {
               signInRequestGenRef.current += 1;
               updatePendingEmailSignIn(null);
@@ -476,7 +508,12 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
       active = false;
       chrome.runtime.onMessage.removeListener(listener);
     };
-  }, [applySettingsSnapshot, hydrateStatus, updatePendingEmailSignIn]);
+  }, [
+    applySessionSnapshot,
+    applySettingsSnapshot,
+    hydrateStatus,
+    updatePendingEmailSignIn,
+  ]);
 
   const startEmailCode = useCallback(
     async (email: string): Promise<CloudResult<EmailCodeStartResponse>> => {
@@ -532,7 +569,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
         }
         if (res?.ok) {
           updatePendingEmailSignIn(null);
-          setSession(res.value);
+          applySessionSnapshot(res.value);
           void hydrateStatus();
         }
         return (
@@ -546,7 +583,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
         });
       }
     },
-    [hydrateStatus, updatePendingEmailSignIn],
+    [applySessionSnapshot, hydrateStatus, updatePendingEmailSignIn],
   );
 
   const cancelPendingSignIn = useCallback(async () => {
@@ -564,7 +601,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
     if (res.ok) {
       signInRequestGenRef.current += 1;
       updatePendingEmailSignIn(null);
-      setSession(res.value);
+      applySessionSnapshot(res.value);
       setDevices([]);
       setLinkState("disconnected");
       setLastNotice(null);
@@ -574,7 +611,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
     }
     await hydrateStatus();
     return res;
-  }, [hydrateStatus, updatePendingEmailSignIn]);
+  }, [applySessionSnapshot, hydrateStatus, updatePendingEmailSignIn]);
 
   const dismissRevoked = useCallback(async (): Promise<
     CloudResult<CloudSessionSnapshot>
@@ -584,7 +621,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
         type: "CLOUD_DISMISS_REVOKED",
       })) as { session?: CloudSessionSnapshot; error?: string } | undefined;
       if (res && !res.error && res.session) {
-        setSession(res.session);
+        applySessionSnapshot(res.session);
         return cloudOk(res.session);
       }
       await hydrateStatus();
@@ -599,7 +636,7 @@ export function CloudStateProvider({ children }: { children: ReactNode }) {
         message: err instanceof Error ? err.message : "Failed to dismiss notice",
       });
     }
-  }, [hydrateStatus]);
+  }, [applySessionSnapshot, hydrateStatus]);
 
   const refreshAccount = useCallback(async (): Promise<
     CloudResult<CloudAccount>
