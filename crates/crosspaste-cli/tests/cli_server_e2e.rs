@@ -1694,9 +1694,10 @@ fn cli_binary_native_messaging_host_streams_state_consumes_extension_status_and_
     use std::time::Instant;
 
     use crosspaste_app::native_messaging::{
-        EXTENSION_STATUS_FILE_NAME, EXTENSION_STATUS_TYPE, ExtensionStatusFrame,
+        EXTENSION_STATUS_DIR_NAME, EXTENSION_STATUS_TYPE, ExtensionStatusFrame,
         HOST_STATUS_RUNNING, NativeHostStatusMessage, STATE_FILE_NAME,
-        read_extension_status_report, read_native_message, write_native_message,
+        extension_status_report_path, read_extension_status_report, read_native_message,
+        write_native_message,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -1744,13 +1745,14 @@ fn cli_binary_native_messaging_host_streams_state_consumes_extension_status_and_
     };
     write_native_message(&mut child_stdin, &inbound).unwrap();
 
-    let report_path = dir.path().join(EXTENSION_STATUS_FILE_NAME);
+    let report_path =
+        extension_status_report_path(&dir.path().join(EXTENSION_STATUS_DIR_NAME), child.id());
     let deadline = Instant::now() + Duration::from_secs(3);
     while read_extension_status_report(&report_path).is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
     let report = read_extension_status_report(&report_path)
-        .expect("bridge must persist native-host-extension-status.json");
+        .expect("bridge must persist per-PID extension status report");
     assert_eq!(report.bridge_pid, child.id());
     assert_eq!(
         report.extension_id.as_deref(),

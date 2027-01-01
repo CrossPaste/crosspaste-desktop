@@ -171,7 +171,7 @@ impl ServiceHostOptions {
         Self {
             apply_launch_at_login: mode == LaunchMode::Gui && !auto_start_sync_disabled_by_env(),
             register_native_messaging_host: mode == LaunchMode::Gui
-                && !crate::native_messaging::native_messaging_registration_disabled_by_env(),
+                && crate::native_messaging::should_register_native_messaging_host_for_env(),
             pasteboard: None,
             allow_storage_migration: !cfg!(debug_assertions),
         }

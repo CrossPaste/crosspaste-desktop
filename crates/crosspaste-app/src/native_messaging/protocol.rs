@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,11 +23,17 @@ pub const STATE_FILE_NAME: &str = "native-host-state.json";
 /// `cli-endpoint.dev.json`) so a Chrome-launched bridge discovers a debug `.dev-data` app.
 pub const DEV_STATE_FILE_NAME: &str = "native-host-state.dev.json";
 
-/// Restricted-permission status file written by the bridge when the extension sends
-/// `{ "type": "extension_status", ... }` frames.
-pub const EXTENSION_STATUS_FILE_NAME: &str = "native-host-extension-status.json";
+/// Per-bridge-process status directory where each connected bridge writes `<bridge_pid>.json`
+/// when the extension sends `{ "type": "extension_status", ... }` frames, avoiding collisions
+/// across multiple browsers or profiles.
+pub const EXTENSION_STATUS_DIR_NAME: &str = "native-host-extension-status";
 /// Dev-build counterpart alongside [`DEV_STATE_FILE_NAME`].
-pub const DEV_EXTENSION_STATUS_FILE_NAME: &str = "native-host-extension-status.dev.json";
+pub const DEV_EXTENSION_STATUS_DIR_NAME: &str = "native-host-extension-status.dev";
+
+/// Builds the per-bridge report file path (`<dir>/<bridge_pid>.json`).
+pub fn extension_status_report_path(report_dir: &Path, bridge_pid: u32) -> PathBuf {
+    report_dir.join(format!("{bridge_pid}.json"))
+}
 
 /// Official Chrome Web Store extension IDs allowed to connect to `com.crosspaste.desktop`
 /// (ported from legacy Kotlin `native-messaging.properties`).

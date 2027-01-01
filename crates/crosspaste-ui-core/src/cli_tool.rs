@@ -93,12 +93,14 @@ pub fn classify_osascript_result(exit_code: i32, stderr: &str) -> CliInstallResu
 }
 
 use crosspaste_app::cli::is_same_file;
+#[cfg(all(test, unix))]
+use crosspaste_app::cli::is_usable_cli_candidate;
 pub use crosspaste_app::cli::{
     is_msix_payload_path, resolve_default_cli_binary, resolve_installable_cli_binary,
 };
 #[cfg(test)]
 use crosspaste_app::cli::{
-    is_usable_cli_candidate, resolve_appimage_cli_binary, resolve_cli_binary_from_exe,
+    resolve_appimage_cli_binary, resolve_cli_binary_from_exe,
     resolve_cli_binary_from_exe_with_names,
 };
 

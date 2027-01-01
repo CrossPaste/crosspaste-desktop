@@ -17,11 +17,11 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use crosspaste_app::native_messaging::{
-    DEV_EXTENSION_STATUS_FILE_NAME, DEV_STATE_FILE_NAME, EXTENSION_STATUS_FILE_NAME,
+    DEV_EXTENSION_STATUS_DIR_NAME, DEV_STATE_FILE_NAME, EXTENSION_STATUS_DIR_NAME,
     ExtensionStatusFrame, ExtensionStatusReport, NativeHostState, NativeHostStatusMessage,
-    STATE_FILE_NAME, is_process_alive, normalize_extension_id, parse_chrome_origin_extension_id,
-    read_extension_status_report, read_native_host_state, read_native_message,
-    write_native_message, write_restricted_json_atomic,
+    STATE_FILE_NAME, extension_status_report_path, is_process_alive, normalize_extension_id,
+    parse_chrome_origin_extension_id, read_extension_status_report, read_native_host_state,
+    read_native_message, write_native_message, write_restricted_json_atomic,
 };
 use crosspaste_app::paths::{installed_default_user_dir, user_data_dir_override};
 use crosspaste_core::time::now_epoch_millis;
@@ -81,37 +81,37 @@ fn extract_caller_extension_id(browser_args: &[String]) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StateCandidate {
     state_path: PathBuf,
-    report_path: PathBuf,
+    report_dir: PathBuf,
 }
 
-fn companion_report_path(state_path: &Path) -> PathBuf {
-    let report_name = if state_path
+fn companion_report_dir(state_path: &Path) -> PathBuf {
+    let report_dir_name = if state_path
         .file_name()
         .is_some_and(|name| name == DEV_STATE_FILE_NAME)
     {
-        DEV_EXTENSION_STATUS_FILE_NAME
+        DEV_EXTENSION_STATUS_DIR_NAME
     } else {
-        EXTENSION_STATUS_FILE_NAME
+        EXTENSION_STATUS_DIR_NAME
     };
     state_path
         .parent()
-        .map(|parent| parent.join(report_name))
-        .unwrap_or_else(|| PathBuf::from(report_name))
+        .map(|parent| parent.join(report_dir_name))
+        .unwrap_or_else(|| PathBuf::from(report_dir_name))
 }
 
 fn resolve_state_candidates(explicit_state_file: Option<&Path>) -> Vec<StateCandidate> {
     if let Some(explicit) = explicit_state_file {
         return vec![StateCandidate {
             state_path: explicit.to_path_buf(),
-            report_path: companion_report_path(explicit),
+            report_dir: companion_report_dir(explicit),
         }];
     }
     if let Some(override_dir) = user_data_dir_override() {
         let state_path = override_dir.join(STATE_FILE_NAME);
-        let report_path = override_dir.join(EXTENSION_STATUS_FILE_NAME);
+        let report_dir = override_dir.join(EXTENSION_STATUS_DIR_NAME);
         return vec![StateCandidate {
             state_path,
-            report_path,
+            report_dir,
         }];
     }
     let Ok(default_dir) = installed_default_user_dir() else {
@@ -120,11 +120,11 @@ fn resolve_state_candidates(explicit_state_file: Option<&Path>) -> Vec<StateCand
     vec![
         StateCandidate {
             state_path: default_dir.join(STATE_FILE_NAME),
-            report_path: default_dir.join(EXTENSION_STATUS_FILE_NAME),
+            report_dir: default_dir.join(EXTENSION_STATUS_DIR_NAME),
         },
         StateCandidate {
             state_path: default_dir.join(DEV_STATE_FILE_NAME),
-            report_path: default_dir.join(DEV_EXTENSION_STATUS_FILE_NAME),
+            report_dir: default_dir.join(DEV_EXTENSION_STATUS_DIR_NAME),
         },
     ]
 }
@@ -210,8 +210,9 @@ fn run_bridge_io<R, W, FAlive>(
 
     let stdin_shutdown = Arc::clone(&shutdown);
     let stdin_wrote_report = Arc::clone(&wrote_report);
-    let report_path = active.report_path.clone();
     let bridge_pid = config.bridge_pid;
+    let report_path = extension_status_report_path(&active.report_dir, bridge_pid);
+    let stdin_report_path = report_path.clone();
 
     // Dedicated stdin reader thread handles Chrome disconnect (EOF) and extension status frames
     // asynchronously from the outbound state heartbeat loop.
@@ -221,7 +222,7 @@ fn run_bridge_io<R, W, FAlive>(
                 Ok(Some(payload)) => {
                     handle_inbound_frame(
                         &payload,
-                        &report_path,
+                        &stdin_report_path,
                         bridge_pid,
                         caller_extension_id.as_deref(),
                         &stdin_wrote_report,
@@ -269,7 +270,7 @@ fn run_bridge_io<R, W, FAlive>(
 
     shutdown.store(true, Ordering::Release);
     if wrote_report.load(Ordering::Acquire) {
-        cleanup_own_extension_report(&active.report_path, bridge_pid);
+        cleanup_own_extension_report(&report_path, bridge_pid);
     }
 }
 
@@ -475,7 +476,8 @@ mod tests {
     fn bridge_pushes_initial_and_updated_state_consumes_extension_status_and_exits_on_pid_death() {
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join(STATE_FILE_NAME);
-        let report_path = dir.path().join(EXTENSION_STATUS_FILE_NAME);
+        let report_dir = dir.path().join(EXTENSION_STATUS_DIR_NAME);
+        let report_path = extension_status_report_path(&report_dir, 7777);
 
         let initial = NativeHostState {
             pid: 4242,

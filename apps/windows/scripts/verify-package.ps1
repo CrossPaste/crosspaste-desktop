@@ -134,6 +134,7 @@ function Invoke-RuntimeSmoke {
         $psi.WorkingDirectory = $InstallRoot
         $psi.UseShellExecute = $false
         $psi.Environment["CROSSPASTE_USER_DATA_DIR"] = $tempDataDir
+        $psi.Environment["CROSSPASTE_DISABLE_NATIVE_MESSAGING_HOST_REGISTRATION"] = "1"
 
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $proc = [System.Diagnostics.Process]::Start($psi)

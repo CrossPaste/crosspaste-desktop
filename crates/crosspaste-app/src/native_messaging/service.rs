@@ -22,8 +22,8 @@ use crate::persist::OneFilePersist;
 use crate::pid_file::PID_FILE_NAME;
 
 use super::protocol::{
-    DEV_CHROME_EXTENSION_IDS_ENV, DEV_EXTENSION_STATUS_FILE_NAME, DEV_STATE_FILE_NAME,
-    DISABLE_NATIVE_MESSAGING_REGISTRATION_ENV, EXTENSION_STATUS_FILE_NAME, ExtensionConflictEvent,
+    DEV_CHROME_EXTENSION_IDS_ENV, DEV_EXTENSION_STATUS_DIR_NAME, DEV_STATE_FILE_NAME,
+    DISABLE_NATIVE_MESSAGING_REGISTRATION_ENV, EXTENSION_STATUS_DIR_NAME, ExtensionConflictEvent,
     HOST_NAME, MANIFEST_FILE_NAME, NativeHostState, STATE_FILE_NAME, build_manifest_json,
     evaluate_extension_conflict, read_extension_status_report, resolve_allowed_extension_ids,
     write_restricted_json_atomic,
@@ -96,6 +96,40 @@ pub fn native_messaging_registration_disabled_by_env() -> bool {
             .ok()
             .as_deref(),
     )
+}
+
+/// Evaluates whether a GUI instance should register host-global browser Native Messaging
+/// manifests / Windows HKCU registry keys under the current process environment.
+///
+/// Registration is skipped when:
+/// - [`DISABLE_NATIVE_MESSAGING_REGISTRATION_ENV`] is truthy (`1`/`true`/`yes`), or
+/// - [`paths::USER_DATA_DIR_ENV`] isolates the instance into a temporary/custom data directory
+///   without an explicit [`DEV_CHROME_EXTENSION_IDS_ENV`] opt-in (preventing packaging smoke
+///   tests and isolated instances from overwriting the host user's real browser registration).
+pub fn should_register_native_messaging_host_for_env() -> bool {
+    should_register_native_messaging_host_with(
+        std::env::var(DISABLE_NATIVE_MESSAGING_REGISTRATION_ENV)
+            .ok()
+            .as_deref(),
+        paths::user_data_dir_override().is_some(),
+        std::env::var(DEV_CHROME_EXTENSION_IDS_ENV).ok().as_deref(),
+    )
+}
+
+pub(crate) fn should_register_native_messaging_host_with(
+    disable_env: Option<&str>,
+    has_user_data_dir_override: bool,
+    dev_extension_ids_env: Option<&str>,
+) -> bool {
+    if parse_truthy_env(disable_env) {
+        return false;
+    }
+    if has_user_data_dir_override
+        && !dev_extension_ids_env.is_some_and(|raw| !raw.trim().is_empty())
+    {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn parse_truthy_env(raw: Option<&str>) -> bool {
@@ -200,8 +234,9 @@ pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> String {
 /// Outcome of a [`register_host_for_platform`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrationReport {
-    pub host_executable_path: PathBuf,
+    pub host_executable_path: Option<PathBuf>,
     pub used_fallback_script: bool,
+    pub skipped_msix_virtualized: bool,
     pub written_manifests: Vec<PathBuf>,
     pub written_registry_keys: Vec<String>,
 }
@@ -264,18 +299,39 @@ fn write_executable_script(path: &Path, bytes: &[u8], is_windows: bool) -> io::R
 }
 
 /// Registers `com.crosspaste.desktop` manifests (and HKCU keys on Windows) using injectable
-/// directories, CLI target, dev extension IDs, and registry writer for deterministic testing.
+/// directories, CLI target, MSIX packaging flag, dev extension IDs, and registry writer for
+/// deterministic testing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn register_host_for_platform<FReg>(
     platform: NativeMessagingPlatform,
     home_dir: &Path,
     user_dir: &Path,
     cli_target: Option<NativeMessagingCliTarget>,
+    msix_packaged: bool,
     dev_extension_ids_env: Option<&str>,
     mut write_windows_registry: FReg,
 ) -> io::Result<RegistrationReport>
 where
     FReg: FnMut(&str, &str) -> io::Result<()>,
 {
+    if platform == NativeMessagingPlatform::Windows && msix_packaged {
+        // Microsoft Store MSIX packages virtualize HKCU writes into a private container hive
+        // invisible to external browsers unless the Store-restricted `unvirtualizedResources`
+        // capability is declared. Skip virtualized HKCU writes explicitly rather than reporting a
+        // false registration success.
+        warn!(
+            host = HOST_NAME,
+            "Skipping Windows HKCU Native Messaging Host registration for Microsoft Store (MSIX) build: MSIX virtualizes HKCU registry writes away from external browsers without the restricted unvirtualizedResources capability"
+        );
+        return Ok(RegistrationReport {
+            host_executable_path: None,
+            used_fallback_script: false,
+            skipped_msix_virtualized: true,
+            written_manifests: Vec::new(),
+            written_registry_keys: Vec::new(),
+        });
+    }
+
     let (host_executable_path, used_fallback_script) =
         prepare_host_executable(platform, user_dir, cli_target)?;
     let extension_ids = resolve_allowed_extension_ids(dev_extension_ids_env);
@@ -347,11 +403,23 @@ where
     }
 
     Ok(RegistrationReport {
-        host_executable_path,
+        host_executable_path: Some(host_executable_path),
         used_fallback_script,
+        skipped_msix_virtualized: false,
         written_manifests,
         written_registry_keys,
     })
+}
+
+fn current_os_is_msix_packaged() -> bool {
+    #[cfg(windows)]
+    {
+        crosspaste_platform::windows_env::has_package_identity()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn write_current_os_windows_registry(key_path: &str, manifest_path: &str) -> io::Result<()> {
@@ -376,6 +444,7 @@ pub struct NativeMessagingHostService {
     dev_pointer_dir: Option<PathBuf>,
     cloud_session: Arc<CloudSession>,
     config_manager: Arc<ConfigManager>,
+    poll_interval: Duration,
     conflict_tx: watch::Sender<Option<ExtensionConflictEvent>>,
     state_written: Mutex<bool>,
     observer_task: Mutex<Option<JoinHandle<()>>>,
@@ -389,12 +458,29 @@ impl NativeMessagingHostService {
         cloud_session: Arc<CloudSession>,
         config_manager: Arc<ConfigManager>,
     ) -> Arc<Self> {
+        Self::with_poll_interval(
+            user_dir,
+            dev_pointer_dir,
+            cloud_session,
+            config_manager,
+            EXTENSION_CONFLICT_POLL_INTERVAL,
+        )
+    }
+
+    pub(crate) fn with_poll_interval(
+        user_dir: PathBuf,
+        dev_pointer_dir: Option<PathBuf>,
+        cloud_session: Arc<CloudSession>,
+        config_manager: Arc<ConfigManager>,
+        poll_interval: Duration,
+    ) -> Arc<Self> {
         let (conflict_tx, _) = watch::channel(None);
         Arc::new(Self {
             user_dir,
             dev_pointer_dir,
             cloud_session,
             config_manager,
+            poll_interval,
             conflict_tx,
             state_written: Mutex::new(false),
             observer_task: Mutex::new(None),
@@ -412,10 +498,10 @@ impl NativeMessagingHostService {
             .map(|dir| dir.join(DEV_STATE_FILE_NAME))
     }
 
-    pub fn extension_status_paths(&self) -> Vec<PathBuf> {
-        let mut out = vec![self.user_dir.join(EXTENSION_STATUS_FILE_NAME)];
+    pub fn extension_status_dirs(&self) -> Vec<PathBuf> {
+        let mut out = vec![self.user_dir.join(EXTENSION_STATUS_DIR_NAME)];
         if let Some(dev_dir) = &self.dev_pointer_dir {
-            out.push(dev_dir.join(DEV_EXTENSION_STATUS_FILE_NAME));
+            out.push(dev_dir.join(DEV_EXTENSION_STATUS_DIR_NAME));
         }
         out
     }
@@ -441,7 +527,7 @@ impl NativeMessagingHostService {
     /// (on GUI launch), and starts reactive state + conflict observation.
     pub fn start(self: &Arc<Self>, register_manifests: bool) {
         let initial = self.current_state();
-        self.write_state_files(&initial);
+        let initial_written = self.write_state_files(&initial).then_some(initial);
 
         if register_manifests {
             let user_dir = self.user_dir.clone();
@@ -460,7 +546,7 @@ impl NativeMessagingHostService {
         }
         let this = Arc::clone(self);
         *obs_slot = Some(tokio::spawn(async move {
-            this.run_observer_loop(initial).await;
+            this.run_observer_loop(initial_written).await;
         }));
     }
 
@@ -479,26 +565,34 @@ impl NativeMessagingHostService {
         self.conflict_tx.send_replace(None);
     }
 
-    fn write_state_files(&self, state: &NativeHostState) {
+    /// Atomically publishes `state` to the primary state file (and dev pointer mirror if active).
+    /// Returns `true` only when every target file wrote cleanly so failed writes are retried.
+    fn write_state_files(&self, state: &NativeHostState) -> bool {
         let primary = self.state_file_path();
+        let mut all_ok = true;
         if let Err(error) = write_restricted_json_atomic(&primary, state) {
+            all_ok = false;
             warn!(
                 path = %primary.display(),
                 %error,
-                "Failed to write native-host-state.json"
+                "Failed to write native-host-state.json; will retry"
             );
         } else {
             *lock(&self.state_written) = true;
         }
-        if let Some(dev_path) = self.dev_state_file_path()
-            && let Err(error) = write_restricted_json_atomic(&dev_path, state)
-        {
-            warn!(
-                path = %dev_path.display(),
-                %error,
-                "Failed to write dev native-host-state mirror"
-            );
+        if let Some(dev_path) = self.dev_state_file_path() {
+            if let Err(error) = write_restricted_json_atomic(&dev_path, state) {
+                all_ok = false;
+                warn!(
+                    path = %dev_path.display(),
+                    %error,
+                    "Failed to write dev native-host-state mirror; will retry"
+                );
+            } else {
+                *lock(&self.state_written) = true;
+            }
         }
+        all_ok
     }
 
     fn remove_state_files(&self) {
@@ -515,24 +609,23 @@ impl NativeMessagingHostService {
         }
     }
 
-    async fn run_observer_loop(self: Arc<Self>, mut last_written: NativeHostState) {
+    async fn run_observer_loop(self: Arc<Self>, mut last_written: Option<NativeHostState>) {
         let mut session_rx = self.cloud_session.subscribe();
         let mut config_rx = self.config_manager.subscribe();
-        let mut conflict_tick = tokio::time::interval(EXTENSION_CONFLICT_POLL_INTERVAL);
-        conflict_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut poll_tick = tokio::time::interval(self.poll_interval);
+        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            let next_state = {
+            let live_state = {
                 let snapshot = session_rx.borrow_and_update().clone();
                 let cfg_enabled = config_rx.borrow_and_update().1.sync.enable_cloud_sync;
                 NativeHostState::from_runtime(std::process::id(), &snapshot, cfg_enabled)
             };
-            if next_state != last_written {
-                self.write_state_files(&next_state);
-                last_written = next_state.clone();
+            if last_written.as_ref() != Some(&live_state) && self.write_state_files(&live_state) {
+                last_written = Some(live_state.clone());
             }
 
-            self.refresh_extension_conflict(&last_written);
+            self.refresh_extension_conflict(&live_state);
 
             tokio::select! {
                 res = session_rx.changed() => {
@@ -545,25 +638,54 @@ impl NativeMessagingHostService {
                         break;
                     }
                 }
-                _ = conflict_tick.tick() => {}
+                _ = poll_tick.tick() => {}
             }
         }
     }
 
     pub(crate) fn refresh_extension_conflict(&self, desktop_state: &NativeHostState) {
-        let mut detected: Option<ExtensionConflictEvent> = None;
-        for path in self.extension_status_paths() {
-            let Some(report) = read_extension_status_report(&path) else {
+        self.refresh_extension_conflict_with(desktop_state, is_process_alive);
+    }
+
+    pub(crate) fn refresh_extension_conflict_with<FAlive>(
+        &self,
+        desktop_state: &NativeHostState,
+        is_alive: FAlive,
+    ) where
+        FAlive: Fn(u32) -> bool,
+    {
+        let mut active_conflicts: Vec<ExtensionConflictEvent> = Vec::new();
+        for dir in self.extension_status_dirs() {
+            let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
-            if !is_process_alive(report.bridge_pid) {
-                continue;
-            }
-            if let Some(event) = evaluate_extension_conflict(desktop_state, &report) {
-                detected = Some(event);
-                break;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(report) = read_extension_status_report(&path) else {
+                    continue;
+                };
+                if !is_alive(report.bridge_pid) {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                if let Some(event) = evaluate_extension_conflict(desktop_state, &report) {
+                    active_conflicts.push(event);
+                }
             }
         }
+
+        // Deterministic aggregation across multiple simultaneous browser connections: prefer
+        // lexicographically stable identity, breaking ties by most recent report timestamp.
+        active_conflicts.sort_by(|a, b| {
+            a.extension_id
+                .cmp(&b.extension_id)
+                .then_with(|| a.account_fingerprint.cmp(&b.account_fingerprint))
+                .then_with(|| b.reported_at_ms.cmp(&a.reported_at_ms))
+        });
+        let detected = active_conflicts.into_iter().next();
 
         let previous = self.conflict_tx.borrow().clone();
         if previous != detected {
@@ -619,20 +741,29 @@ fn register_current_platform(user_dir: &Path) {
             return;
         }
     };
-    let cli_target = resolve_native_messaging_cli_target();
+    let msix_packaged = current_os_is_msix_packaged();
+    let cli_target = (!msix_packaged)
+        .then(resolve_native_messaging_cli_target)
+        .flatten();
     let dev_env = std::env::var(DEV_CHROME_EXTENSION_IDS_ENV).ok();
     match register_host_for_platform(
         platform,
         &home,
         user_dir,
         cli_target,
+        msix_packaged,
         dev_env.as_deref(),
         write_current_os_windows_registry,
     ) {
+        Ok(report) if report.skipped_msix_virtualized => {}
         Ok(report) => {
             info!(
                 host = HOST_NAME,
-                executable = %report.host_executable_path.display(),
+                executable = %report
+                    .host_executable_path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
                 fallback = report.used_fallback_script,
                 manifests = report.written_manifests.len(),
                 registry_keys = report.written_registry_keys.len(),

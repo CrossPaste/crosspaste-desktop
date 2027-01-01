@@ -73,9 +73,6 @@ pub enum NativeMessagingCliTarget {
 /// - Respects `CROSSPASTE_CLI_BINARY` when explicitly configured.
 /// - On Linux AppImage, resolves the persistent outer `$APPIMAGE` so the host remains valid after
 ///   the ephemeral `/tmp/.mount_*` directory unmounts.
-/// - On Windows MSIX (`\WindowsApps\`), prefers the user-accessible Execution Alias under
-///   `%LOCALAPPDATA%\Microsoft\WindowsApps\crosspaste-cli.exe` so Chrome can execute it cleanly
-///   across Store updates, falling back to the resolved binary path.
 /// - On Windows dev builds, accepts both `crosspaste-cli.exe` and `crosspaste.exe`.
 pub fn resolve_native_messaging_cli_target() -> Option<NativeMessagingCliTarget> {
     if let Ok(explicit) = std::env::var("CROSSPASTE_CLI_BINARY") {
@@ -102,30 +99,7 @@ pub fn resolve_native_messaging_cli_target() -> Option<NativeMessagingCliTarget>
     };
 
     let resolved = resolve_cli_binary_from_exe_with_names(current_exe.as_deref(), cli_names)?;
-
-    #[cfg(windows)]
-    if is_msix_payload_path(&resolved.to_string_lossy())
-        && let Some(alias) = resolve_windows_msix_execution_alias()
-    {
-        return Some(NativeMessagingCliTarget::DirectBinary(alias));
-    }
-
     Some(NativeMessagingCliTarget::DirectBinary(resolved))
-}
-
-#[cfg(any(windows, test))]
-pub fn resolve_windows_msix_execution_alias_in(local_app_data: Option<&OsStr>) -> Option<PathBuf> {
-    let base = local_app_data.filter(|v| !v.is_empty())?;
-    let alias = PathBuf::from(base)
-        .join("Microsoft")
-        .join("WindowsApps")
-        .join("crosspaste-cli.exe");
-    alias.is_file().then_some(alias)
-}
-
-#[cfg(windows)]
-fn resolve_windows_msix_execution_alias() -> Option<PathBuf> {
-    resolve_windows_msix_execution_alias_in(std::env::var_os("LOCALAPPDATA").as_deref())
 }
 
 /// When running inside a Linux AppImage, resolves the persistent outer `$APPIMAGE` path so

@@ -263,13 +263,18 @@ fn register_macos_writes_only_existing_browser_parents_with_direct_cli_binary() 
         &home,
         &user_dir,
         Some(NativeMessagingCliTarget::DirectBinary(cli_bin.clone())),
+        false,
         Some("abcdefghijklmnopabcdefghijklmnop"),
         |_, _| panic!("macOS must not touch Windows registry"),
     )
     .unwrap();
 
     assert!(!report.used_fallback_script);
-    assert_eq!(report.host_executable_path, cli_bin);
+    assert!(!report.skipped_msix_virtualized);
+    assert_eq!(
+        report.host_executable_path.as_deref(),
+        Some(cli_bin.as_path())
+    );
     assert_eq!(report.written_manifests.len(), 2);
     assert!(
         chrome_parent
@@ -320,19 +325,18 @@ fn register_linux_writes_only_existing_browser_parents_and_wraps_appimage() {
         &home,
         &user_dir,
         Some(NativeMessagingCliTarget::LinuxAppImage(appimage)),
+        false,
         None,
         |_, _| panic!("Linux must not touch Windows registry"),
     )
     .unwrap();
 
     assert!(!report.used_fallback_script);
+    assert!(!report.skipped_msix_virtualized);
     assert_eq!(report.written_manifests.len(), 2);
-    assert!(
-        report
-            .host_executable_path
-            .ends_with("native-messaging-host.sh")
-    );
-    let wrapper = fs::read_to_string(&report.host_executable_path).unwrap();
+    let wrapper_path = report.host_executable_path.as_ref().unwrap();
+    assert!(wrapper_path.ends_with("native-messaging-host.sh"));
+    let wrapper = fs::read_to_string(wrapper_path).unwrap();
     assert!(wrapper.contains("--cli native-messaging-host \"$@\""));
     assert!(wrapper.contains(r"3.0'\''s.AppImage"));
     assert!(!home.join(".config/chromium").exists());
@@ -353,6 +357,7 @@ fn register_windows_writes_user_dir_manifest_and_all_four_hkcu_keys() {
         &home,
         &user_dir,
         Some(NativeMessagingCliTarget::DirectBinary(fake_cli)),
+        false,
         None,
         |key, value| {
             recorded_keys.insert(key.to_owned(), value.to_owned());
@@ -362,9 +367,12 @@ fn register_windows_writes_user_dir_manifest_and_all_four_hkcu_keys() {
     .unwrap();
 
     assert!(!report.used_fallback_script);
+    assert!(!report.skipped_msix_virtualized);
     assert_eq!(
         report.host_executable_path,
-        PathBuf::from(r"C:\Program Files\CrossPaste\bin\crosspaste-cli.exe")
+        Some(PathBuf::from(
+            r"C:\Program Files\CrossPaste\bin\crosspaste-cli.exe"
+        ))
     );
     assert_eq!(
         report.written_manifests,
@@ -399,35 +407,80 @@ fn missing_cli_binary_degrades_safely_to_fallback_bridge_script() {
         &home,
         &user_dir,
         None,
+        false,
         None,
         |_, _| Ok(()),
     )
     .unwrap();
     assert!(unix_report.used_fallback_script);
-    assert!(
-        unix_report
-            .host_executable_path
-            .ends_with("native-messaging-host.sh")
-    );
-    assert!(unix_report.host_executable_path.is_file());
+    let unix_script = unix_report.host_executable_path.as_ref().unwrap();
+    assert!(unix_script.ends_with("native-messaging-host.sh"));
+    assert!(unix_script.is_file());
 
     let win_report = register_host_for_platform(
         NativeMessagingPlatform::Windows,
         &home,
         &user_dir,
         None,
+        false,
         None,
         |_, _| Ok(()),
     )
     .unwrap();
     assert!(win_report.used_fallback_script);
-    assert!(
-        win_report
-            .host_executable_path
-            .ends_with("native-messaging-host.bat")
-    );
-    let bat = fs::read_to_string(&win_report.host_executable_path).unwrap();
+    let win_script = win_report.host_executable_path.as_ref().unwrap();
+    assert!(win_script.ends_with("native-messaging-host.bat"));
+    let bat = fs::read_to_string(win_script).unwrap();
     assert!(bat.contains("%~dp0crosspaste.pid"));
+}
+
+#[test]
+fn register_windows_msix_skips_virtualized_hkcu_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let user_dir = temp.path().join("user");
+    fs::create_dir_all(&user_dir).unwrap();
+
+    let report = register_host_for_platform(
+        NativeMessagingPlatform::Windows,
+        &home,
+        &user_dir,
+        None,
+        true,
+        None,
+        |_, _| panic!("MSIX build must not write virtualized HKCU registry keys"),
+    )
+    .unwrap();
+
+    assert!(report.skipped_msix_virtualized);
+    assert_eq!(report.host_executable_path, None);
+    assert!(report.written_manifests.is_empty());
+    assert!(report.written_registry_keys.is_empty());
+    assert!(!user_dir.join(MANIFEST_FILE_NAME).exists());
+}
+
+#[test]
+fn registration_env_gating_protects_isolated_user_data_dirs_and_honors_disable_flag() {
+    // Normal GUI run registers by default.
+    assert!(should_register_native_messaging_host_with(
+        None, false, None
+    ));
+    // Explicit disable flag always disables registration, even with dev extension IDs.
+    assert!(!should_register_native_messaging_host_with(
+        Some("1"),
+        false,
+        Some("abcdefghijklmnopabcdefghijklmnop")
+    ));
+    // Isolated CROSSPASTE_USER_DATA_DIR (e.g. packaging smoke tests) skips host-global writes.
+    assert!(!should_register_native_messaging_host_with(
+        None, true, None
+    ));
+    // Explicit dev extension ID opt-in still permits dev testing with a custom data dir.
+    assert!(should_register_native_messaging_host_with(
+        None,
+        true,
+        Some("abcdefghijklmnopabcdefghijklmnop")
+    ));
 }
 
 #[test]
@@ -531,35 +584,115 @@ async fn service_writes_restricted_state_reacts_to_config_and_cleans_up_on_stop(
     assert!(!state.cloud_sync_enabled);
     assert_eq!(state.account_fingerprint, None);
 
-    // Dead bridge PID in extension report is ignored; live bridge PID triggers conflict when
-    // desktop cloud sync is active.
+    // Multiple simultaneous browser connections store per-PID reports so a second connection
+    // pausing or disconnecting never masks an active conflict on the first connection.
     let active_desktop = NativeHostState {
         cloud_signed_in: true,
         cloud_sync_enabled: true,
         account_fingerprint: Some("0123456789abcdef".to_owned()),
         ..state.clone()
     };
-    let report = ExtensionStatusReport {
-        bridge_pid: std::process::id(),
+    let report_dir = dir.path().join(EXTENSION_STATUS_DIR_NAME);
+    let bridge_a_pid = 10_001u32;
+    let bridge_b_pid = 10_002u32;
+    let report_a_path = extension_status_report_path(&report_dir, bridge_a_pid);
+    let report_b_path = extension_status_report_path(&report_dir, bridge_b_pid);
+
+    let report_a = ExtensionStatusReport {
+        bridge_pid: bridge_a_pid,
         extension_id: Some("aajpcfbdbnaidaaljamjpmmjcfebhmlh".to_owned()),
         cloud_sync_enabled: true,
         cloud_signed_in: Some(true),
         account_fingerprint: Some("0123456789abcdef".to_owned()),
         reported_at_ms: 1_760_000_000_000,
     };
-    write_restricted_json_atomic(&dir.path().join(EXTENSION_STATUS_FILE_NAME), &report).unwrap();
-    service.refresh_extension_conflict(&active_desktop);
+    let report_b_disabled = ExtensionStatusReport {
+        bridge_pid: bridge_b_pid,
+        extension_id: Some("nhgceglolckclkadihbcjgnbdlfbkkal".to_owned()),
+        cloud_sync_enabled: false,
+        cloud_signed_in: Some(true),
+        account_fingerprint: Some("0123456789abcdef".to_owned()),
+        reported_at_ms: 1_760_000_001_000,
+    };
+    write_restricted_json_atomic(&report_a_path, &report_a).unwrap();
+    write_restricted_json_atomic(&report_b_path, &report_b_disabled).unwrap();
+
+    // Bridge B has sync disabled, but Bridge A is alive & enabled -> conflict stays active.
+    service.refresh_extension_conflict_with(&active_desktop, |pid| {
+        pid == bridge_a_pid || pid == bridge_b_pid
+    });
+    assert_eq!(
+        service
+            .current_extension_conflict()
+            .and_then(|e| e.extension_id)
+            .as_deref(),
+        Some("aajpcfbdbnaidaaljamjpmmjcfebhmlh")
+    );
+
+    // Bridge B exits and removes its own report -> Bridge A conflict remains active.
+    fs::remove_file(&report_b_path).unwrap();
+    service.refresh_extension_conflict_with(&active_desktop, |pid| pid == bridge_a_pid);
     assert!(service.current_extension_conflict().is_some());
 
-    // Dead PID clears conflict.
-    let dead_report = ExtensionStatusReport {
-        bridge_pid: 0,
-        ..report
-    };
-    write_restricted_json_atomic(&dir.path().join(EXTENSION_STATUS_FILE_NAME), &dead_report)
-        .unwrap();
-    service.refresh_extension_conflict(&active_desktop);
+    // Bridge A dies -> stale per-PID file is pruned and conflict clears.
+    service.refresh_extension_conflict_with(&active_desktop, |_| false);
     assert!(service.current_extension_conflict().is_none());
+    assert!(!report_a_path.exists());
+
+    service.stop().await;
+    assert!(!state_path.exists());
+}
+
+#[tokio::test]
+async fn service_retries_failed_state_file_write_on_next_observer_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join(STATE_FILE_NAME);
+    // Block initial write by placing a directory at the target file path.
+    fs::create_dir(&state_path).unwrap();
+
+    let config_manager = Arc::new(ConfigManager::for_user_dir(
+        dir.path(),
+        AppConfig::default(),
+    ));
+    let state_manager = Arc::new(StateManager::for_user_dir(
+        dir.path(),
+        crate::state::AppState::default(),
+    ));
+    let cloud_client: Arc<dyn CloudAccountClient> = Arc::new(
+        crate::account::HttpCloudAccountClient::new(config_manager.clone()),
+    );
+    let cloud_session = CloudSession::new(
+        create_app_info("inst-retry-test".into()),
+        cloud_client,
+        CloudDeviceKey::new(Arc::new(SecureKeyPair::generate())),
+        Arc::new(StateCloudSessionStore::new(state_manager)),
+        Arc::new(InMemoryCloudContentKeyStore::default()),
+    );
+
+    let service = NativeMessagingHostService::with_poll_interval(
+        dir.path().to_path_buf(),
+        None,
+        cloud_session,
+        config_manager,
+        std::time::Duration::from_millis(25),
+    );
+    service.start(false);
+    // Initial write failed because `state_path` is a directory.
+    assert!(state_path.is_dir());
+
+    // Clear the transient filesystem fault -> observer tick must automatically retry and succeed
+    // without requiring any session or config change.
+    fs::remove_dir(&state_path).unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while read_native_host_state(&state_path).is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let recovered = read_native_host_state(&state_path).expect(
+        "observer loop must retry and publish native-host-state.json after transient failure",
+    );
+    assert_eq!(recovered.pid, std::process::id());
+    assert_eq!(recovered.status, HOST_STATUS_RUNNING);
 
     service.stop().await;
     assert!(!state_path.exists());
