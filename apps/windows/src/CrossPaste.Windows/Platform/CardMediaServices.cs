@@ -853,7 +853,7 @@ internal static class CardMediaServices
         {
             try
             {
-                var webpProps = await frame.BitmapProperties.GetPropertiesAsync([query]);
+                var webpProps = await frame.BitmapProperties.GetPropertiesAsync(new[] { query });
                 if (webpProps.TryGetValue(query, out var durProp) && durProp.Value is not null)
                 {
                     var ms = Convert.ToInt32(durProp.Value);
@@ -868,7 +868,7 @@ internal static class CardMediaServices
 
         try
         {
-            var gifProps = await frame.BitmapProperties.GetPropertiesAsync(["/grctlext/Delay"]);
+            var gifProps = await frame.BitmapProperties.GetPropertiesAsync(new[] { "/grctlext/Delay" });
             if (gifProps.TryGetValue("/grctlext/Delay", out var delayProp) && delayProp.Value is not null)
             {
                 var centiseconds = Convert.ToInt32(delayProp.Value);
@@ -889,12 +889,13 @@ internal static class CardMediaServices
         try
         {
             var props = await frame.BitmapProperties.GetPropertiesAsync(
-            [
-                "/anmf/FrameOffsetX",
-                "/anmf/FrameOffsetY",
-                "/anmf/DisposalMethod",
-                "/anmf/AlphaBlending",
-            ]);
+                new[]
+                {
+                    "/anmf/FrameOffsetX",
+                    "/anmf/FrameOffsetY",
+                    "/anmf/DisposalMethod",
+                    "/anmf/AlphaBlending",
+                });
             var offX = props.TryGetValue("/anmf/FrameOffsetX", out var xProp) && xProp.Value is not null
                 ? Convert.ToInt32(xProp.Value)
                 : 0;
@@ -1546,7 +1547,7 @@ internal static class CardMediaServices
         const int WincodecErrUnsupportedOperation = unchecked((int)0x88982F81);
         try
         {
-            var props = await decoder.BitmapProperties.GetPropertiesAsync(["System.Photo.Orientation"]);
+            var props = await decoder.BitmapProperties.GetPropertiesAsync(new[] { "System.Photo.Orientation" });
             if (!props.TryGetValue("System.Photo.Orientation", out var typed) || typed.Value is null)
             {
                 return true;
