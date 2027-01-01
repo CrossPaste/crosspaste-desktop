@@ -121,8 +121,14 @@ function FileDetailContent({
   );
 }
 
-function ImageDetailContent({ item }: { item: ImagesPasteItem }) {
-  const imageUrl = useImageItemUrl(item);
+function ImageDetailContent({
+  item,
+  thumbnailDataUrl,
+}: {
+  item: ImagesPasteItem;
+  thumbnailDataUrl?: string;
+}) {
+  const imageUrl = useImageItemUrl(item, thumbnailDataUrl);
   if (imageUrl) {
     return (
       <div className="flex-1 min-h-0 rounded-[14px] bg-m3-surface-container flex items-center justify-center overflow-hidden">
@@ -222,9 +228,12 @@ export function PasteDetailView({ data, onBack, onCopy, onDownload, onDelete }: 
   const colorClass = TYPE_COLORS[data.pasteType] ?? "bg-m3-surface text-m3-on-surface-variant";
   const canCopy = canCopyPasteData(data);
   const { availableFiles, checked } = useAvailableFiles(data);
+  const hasCloudBlobs =
+    Boolean(data.pasteUuid) &&
+    (data.cloudBlobs?.some((b) => b.kind !== "payload") ?? false);
   const isDownloadable =
     (typeValue === PasteType.FILE || typeValue === PasteType.IMAGE) &&
-    availableFiles.length > 0;
+    (availableFiles.length > 0 || hasCloudBlobs);
 
   const handleCopy = useCallback(
     (e: React.MouseEvent) => {
@@ -295,7 +304,10 @@ export function PasteDetailView({ data, onBack, onCopy, onDownload, onDelete }: 
         ) : typeValue === PasteType.COLOR ? (
           <ColorDetailContent item={displayItem as ColorPasteItem} />
         ) : typeValue === PasteType.IMAGE ? (
-          <ImageDetailContent item={displayItem as ImagesPasteItem} />
+          <ImageDetailContent
+            item={displayItem as ImagesPasteItem}
+            thumbnailDataUrl={data.thumbnailDataUrl}
+          />
         ) : typeValue === PasteType.FILE ? (
           <FileDetailContent
             item={displayItem as FilesPasteItem}

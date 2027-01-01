@@ -23,7 +23,7 @@ import { useAvailableFiles } from "@/shared/hooks/use-available-files";
 import { useCopyWithNotification } from "@/shared/hooks/use-copy-with-notification";
 import { canCopyPasteData } from "@/shared/clipboard/clipboard-writer";
 import { downloadPasteFiles } from "@/shared/clipboard/file-download";
-import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
+import { getMaxStoredPasteSize } from "@/shared/paste/limits";
 import { applyImageDragData, getDragText, setRoundedDragImage } from "@/shared/paste/paste-drag";
 
 interface Props {
@@ -227,12 +227,17 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
   const { availableFiles } = useAvailableFiles(data);
   const isDownloadable =
     (data.pasteType === PasteTypeInt.FILE || data.pasteType === PasteTypeInt.IMAGE) &&
-    availableFiles.length > 0;
+    (availableFiles.length > 0 || (data.cloudBlobs?.some((b) => b.kind !== "payload") ?? false));
   const canCopy = canCopyPasteData(data);
   const dragText = getDragText(data);
 
   const imageItem = displayItem?.type === PasteType.IMAGE ? (displayItem as ImagesPasteItem) : undefined;
-  const dragImageUrl = useImageUrl(imageItem?.hash, imageItem?.relativePathList?.[0], imageItem?.dataUrl);
+  const dragImageUrl = useImageUrl(
+    imageItem?.hash,
+    imageItem?.relativePathList?.[0],
+    imageItem?.dataUrl,
+    data.thumbnailDataUrl,
+  );
   const dragImageFileName = imageItem?.relativePathList?.[0];
 
   const handleDownload = useCallback(
@@ -303,7 +308,7 @@ export function PasteCard({ data, onClick, onDelete }: Props) {
   }, [contextMenu]);
 
   if (!displayItem) return null;
-  if (data.size > MAX_ITEM_SIZE) return null;
+  if (data.size > getMaxStoredPasteSize(data)) return null;
 
   return (
     <>

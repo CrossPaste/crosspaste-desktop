@@ -20,9 +20,17 @@ export async function downloadPasteFiles(
   const allNames = fileItem.relativePathList ?? [];
   if (!hash || allNames.length === 0) return false;
 
+  const hasCloudBlobs =
+    Boolean(data.pasteUuid) &&
+    (data.cloudBlobs?.some((b) => b.kind !== "payload") ?? false);
+
   let targetNames: string[];
-  if (availableFileNames !== undefined) {
+  if (availableFileNames !== undefined && availableFileNames.length > 0) {
     targetNames = [...availableFileNames];
+  } else if (hasCloudBlobs) {
+    targetNames = [...allNames];
+  } else if (availableFileNames !== undefined) {
+    targetNames = [];
   } else if (chrome?.runtime?.id === "marketing-mode") {
     targetNames = [...allNames];
   } else {
@@ -42,6 +50,7 @@ export async function downloadPasteFiles(
         type: "DOWNLOAD_FILE",
         hash,
         fileName,
+        ...(data.pasteUuid ? { pasteUuid: data.pasteUuid } : {}),
       })) as { success: boolean; error?: string };
       if (result.success) {
         anyDownloaded = true;

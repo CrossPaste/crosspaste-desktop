@@ -1,11 +1,15 @@
 /**
- * Offscreen document for clipboard reading.
+ * Offscreen document for clipboard reading and writing.
  *
- * Uses a contenteditable div + paste event to read all clipboard formats:
- * text/plain, text/html, and image/* (as base64 data URL).
+ * Uses a contenteditable div + paste event (`document.execCommand("paste")`) to read
+ * all clipboard formats (text/plain, text/html, text/rtf, image/*, files) and a one-shot
+ * copy event (`document.execCommand("copy")`) to write remote clipboard items reliably
+ * even when the offscreen document does not hold window focus.
  */
 
+import type { OffscreenClipboardWritePayload } from "@/shared/cloud/clipboard-echo-guard";
 import { MAX_ITEM_SIZE, MAX_OFFSCREEN_FILE_SIZE } from "@/shared/paste/limits";
+import { BlobStore } from "@/shared/storage/blob-store";
 import { getHtmlBackgroundColor } from "@/shared/utils/html-color";
 
 const div = document.getElementById("clipboard-area") as HTMLDivElement;
@@ -28,7 +32,14 @@ interface ClipboardResult {
 
 function readClipboard(): Promise<ClipboardResult> {
   return new Promise((resolve) => {
-    const result: ClipboardResult = { text: null, html: null, htmlBackgroundColor: null, rtf: null, imageDataUrl: null, files: null };
+    const result: ClipboardResult = {
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+    };
     let settled = false;
 
     const settle = () => {
@@ -123,10 +134,119 @@ function readClipboard(): Promise<ClipboardResult> {
   });
 }
 
+async function writeClipboard(
+  payload: OffscreenClipboardWritePayload,
+): Promise<{ success: boolean; error?: string }> {
+  // Image writes require ClipboardItem via Async Clipboard API when permitted.
+  if (payload.imageDataUrl && !payload.text && !payload.html && !payload.rtf) {
+    try {
+      const res = await fetch(payload.imageDataUrl);
+      const blob = await res.blob();
+      await navigator.clipboard.write([
+        new ClipboardItem({ [blob.type || "image/png"]: blob }),
+      ]);
+      return { success: true };
+    } catch (err) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  // Text / URL / HTML / RTF / Color writes use a one-shot copy listener with execCommand("copy"),
+  // which succeeds in unfocused MV3 offscreen documents granted `clipboardWrite`.
+  let wrote = false;
+  const handleCopy = (e: ClipboardEvent) => {
+    e.preventDefault();
+    const dt = e.clipboardData;
+    if (!dt) return;
+    if (payload.text !== null) {
+      dt.setData("text/plain", payload.text);
+      wrote = true;
+    }
+    if (payload.html !== null) {
+      dt.setData("text/html", payload.html);
+      wrote = true;
+    }
+    if (payload.rtf !== null) {
+      dt.setData("text/rtf", payload.rtf);
+      wrote = true;
+    }
+  };
+
+  document.addEventListener("copy", handleCopy, true);
+  try {
+    div.textContent = payload.text ?? " ";
+    div.focus();
+    const range = document.createRange();
+    range.selectNodeContents(div);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    const ok = document.execCommand("copy");
+    selection?.removeAllRanges();
+    div.textContent = "";
+    return { success: ok && wrote };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    document.removeEventListener("copy", handleCopy, true);
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "READ_CLIPBOARD") {
-    readClipboard().then(sendResponse);
+    void (async () => {
+      sendResponse(await readClipboard());
+    })();
     return true;
+  }
+  if (message.type === "WRITE_CLIPBOARD") {
+    void (async () => {
+      const payload = message.payload as OffscreenClipboardWritePayload | undefined;
+      if (!payload) {
+        sendResponse({ success: false, error: "Missing clipboard payload" });
+        return;
+      }
+      sendResponse(await writeClipboard(payload));
+    })();
+    return true;
+  }
+  if (message.type === "CREATE_BLOB_URL_FROM_STORE") {
+    void (async () => {
+      try {
+        const hash = typeof message.hash === "string" ? message.hash : "";
+        const fileName = typeof message.fileName === "string" ? message.fileName : "";
+        const mimeType =
+          typeof message.mimeType === "string" && message.mimeType.length > 0
+            ? message.mimeType
+            : "application/octet-stream";
+        const buf = await BlobStore.get(hash, fileName);
+        if (!buf) {
+          sendResponse({ url: null, error: "Blob not found" });
+          return;
+        }
+        const url = URL.createObjectURL(new Blob([buf], { type: mimeType }));
+        sendResponse({ url });
+      } catch (err) {
+        sendResponse({
+          url: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
+  }
+  if (message.type === "REVOKE_BLOB_URL") {
+    if (typeof message.url === "string" && message.url.startsWith("blob:")) {
+      URL.revokeObjectURL(message.url);
+    }
+    sendResponse({ ok: true });
+    return false;
   }
   return false;
 });

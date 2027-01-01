@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { PasteTypeInt } from "@/shared/models/paste-item";
+import { PasteState } from "@/shared/models/paste-data";
+import { PasteType, PasteTypeInt } from "@/shared/models/paste-item";
 import { MAX_ITEM_SIZE } from "@/shared/paste/limits";
 
 const getItemsMock = vi.fn();
@@ -109,6 +110,12 @@ function setupChromeStub(
     },
     downloads: {
       download: vi.fn(async () => 1),
+    },
+    alarms: {
+      create: vi.fn(async () => {}),
+      get: vi.fn(async () => undefined),
+      clear: vi.fn(async () => true),
+      onAlarm: { addListener: vi.fn() },
     },
   });
 
@@ -341,5 +348,135 @@ describe("service-worker message handling and clipboard polling", () => {
 
     expect(blobReplaceAllMock).not.toHaveBeenCalled();
     expect(createPasteDataMock).not.toHaveBeenCalled();
+  });
+
+  it("writes remote cloud text and Chrome-sanitized HTML to system clipboard with zero echo-loop recapture or re-upload", async () => {
+    const { CrossPasteHash } = await import("@/shared/core");
+    const sessionStore: Record<string, unknown> = {};
+    let clipboardSnapshot: Record<string, unknown> = {
+      text: null,
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+    };
+
+    setupChromeStub(
+      { local_app_instance_id: "inst-1" },
+      sessionStore,
+      async (msg) => {
+        if (msg.type === "WRITE_CLIPBOARD") {
+          const p = msg.payload as {
+            text: string | null;
+            html: string | null;
+            rtf: string | null;
+          };
+          // Simulate Chrome's HTML clipboard sanitizer injecting <meta> + fragment comments.
+          clipboardSnapshot = {
+            text: p.text,
+            html: p.html
+              ? `<meta charset="utf-8"><!--StartFragment-->${p.html}<!--EndFragment-->`
+              : null,
+            htmlBackgroundColor: null,
+            rtf: p.rtf,
+            imageDataUrl: null,
+            files: null,
+          };
+          return { success: true };
+        }
+        if (msg.type === "READ_CLIPBOARD") {
+          return clipboardSnapshot;
+        }
+        return {};
+      },
+    );
+
+    const mod = await import("../service-worker");
+    const onLocalSpy = vi.spyOn(
+      mod.getCloudSyncEngine(),
+      "onLocalPasteCaptured",
+    );
+
+    // 1. Remote HTML arrives from peer device -> written to clipboard via offscreen.ts.
+    const remoteHtml = "<b>from macOS</b>";
+    const remoteHtmlHash = CrossPasteHash.hashText(remoteHtml);
+    const wrote = await mod.writeRemotePasteToClipboard({
+      id: 1000,
+      appInstanceId: "inst-mac-1",
+      originDeviceId: "dev-mac-1",
+      pasteUuid: "01950000-0000-7000-8000-000000000101",
+      remote: true,
+      favorite: false,
+      pasteAppearItem: {
+        type: PasteType.HTML,
+        identifiers: ["text/html"],
+        hash: remoteHtmlHash,
+        size: remoteHtml.length,
+        html: remoteHtml,
+      },
+      pasteCollection: { pasteItems: [] },
+      pasteType: PasteTypeInt.HTML,
+      source: "Safari",
+      size: remoteHtml.length,
+      hash: remoteHtmlHash,
+      pasteState: PasteState.LOADED,
+      receivedAt: 1000,
+    });
+    expect(wrote).toBe(true);
+
+    // Polling multiple times right after remote write MUST produce ZERO re-captures and ZERO re-uploads.
+    await mod.pollClipboard();
+    await mod.pollClipboard();
+    expect(createPasteDataMock).not.toHaveBeenCalled();
+    expect(onLocalSpy).not.toHaveBeenCalled();
+
+    // Even if Chrome further re-wraps HTML on a subsequent read while the suppression window is open,
+    // comparable visible plain text still suppresses the echo!
+    const remoteHtml2 = "<i>second remote</i>";
+    await mod.writeRemotePasteToClipboard({
+      id: 2000,
+      appInstanceId: "inst-mac-1",
+      originDeviceId: "dev-mac-1",
+      pasteUuid: "01950000-0000-7000-8000-000000000102",
+      remote: true,
+      favorite: false,
+      pasteAppearItem: {
+        type: PasteType.HTML,
+        identifiers: ["text/html"],
+        hash: CrossPasteHash.hashText(remoteHtml2),
+        size: remoteHtml2.length,
+        html: remoteHtml2,
+      },
+      pasteCollection: { pasteItems: [] },
+      pasteType: PasteTypeInt.HTML,
+      source: "Safari",
+      size: remoteHtml2.length,
+      hash: CrossPasteHash.hashText(remoteHtml2),
+      pasteState: PasteState.LOADED,
+      receivedAt: 2000,
+    });
+    // Mutate HTML markup again to a differently wrapped sanitized form with identical visible text.
+    clipboardSnapshot = {
+      ...clipboardSnapshot,
+      html: `<html><body><span>${remoteHtml2}</span></body></html>`,
+    };
+    await mod.pollClipboard();
+    expect(createPasteDataMock).not.toHaveBeenCalled();
+    expect(onLocalSpy).not.toHaveBeenCalled();
+
+    // 2. Immediately afterward, a genuine NEW local user copy IS captured and enqueued for upload.
+    clipboardSnapshot = {
+      text: "brand new user copy",
+      html: null,
+      htmlBackgroundColor: null,
+      rtf: null,
+      imageDataUrl: null,
+      files: null,
+    };
+    await mod.pollClipboard();
+    expect(createPasteDataMock).toHaveBeenCalledTimes(1);
+    expect(createPasteDataMock.mock.calls[0][0].remote).toBe(false);
+    expect(onLocalSpy).toHaveBeenCalledTimes(1);
   });
 });

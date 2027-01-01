@@ -8,12 +8,25 @@ import {
 } from "@/shared/paste/clipboard-signature";
 import { collectPasteItems } from "@/shared/paste/paste-collector";
 import { ingestPaste } from "@/shared/paste/paste-ingestion";
+import type { PasteData } from "@/shared/models/paste-data";
 import { PasteTypeInt } from "@/shared/models/paste-item";
 import {
   ensureLocalAppInstanceId,
   retireLegacySyncState,
 } from "@/shared/storage/sync-retirement";
-import { CloudSession } from "@/shared/cloud";
+import {
+  CLOUD_SYNC_WATCHDOG_ALARM,
+  CloudSession,
+  CloudSyncEngine,
+  buildRemoteSuppressionRecord,
+  clearRemoteClipboardSuppression,
+  extractOffscreenWritePayload,
+  generateUuidV7,
+  getRemoteClipboardSuppression,
+  matchesRemoteSuppression,
+  setRemoteClipboardSuppression,
+  type CloudSyncSettings,
+} from "@/shared/cloud";
 import { initNativeHost, isDesktopConnected } from "./native-host";
 
 // ─── Clipboard monitoring ───────────────────────────────────────────────
@@ -32,6 +45,18 @@ const STORAGE_KEY_LOCAL_COPY_TYPE = "clipboard_localCopyType";
 const STORAGE_KEY_LOCAL_COPY_PLAIN_TEXT = "clipboard_localCopyPlainText";
 const LOCAL_COPY_SUPPRESS_MS = 2000;
 
+/** Serializes clipboard reads (`pollClipboard`) and remote writes (`writeRemotePasteToClipboard`). */
+let clipboardOpQueue: Promise<void> = Promise.resolve();
+
+function withClipboardLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = clipboardOpQueue.then(fn, fn);
+  clipboardOpQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
 async function ensureOffscreen(): Promise<void> {
   if (offscreenReady) return;
 
@@ -47,7 +72,7 @@ async function ensureOffscreen(): Promise<void> {
   await chrome.offscreen.createDocument({
     url: "src/offscreen/offscreen.html",
     reasons: [chrome.offscreen.Reason.CLIPBOARD],
-    justification: "Read system clipboard to record local clipboard history",
+    justification: "Read and write system clipboard for clipboard history and cloud sync",
   });
   offscreenReady = true;
 }
@@ -107,8 +132,12 @@ function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
   return bytes.buffer;
 }
 
-// MV3 service workers don't expose URL.createObjectURL or the Blob URL scheme,
-// so chrome.downloads.download has to be fed a data URL instead.
+// Chromium caps URL length at 2 MiB (`kMaxURLChars`), so files > 1 MiB must be
+// served via a zero-copy `blob:` URL created by `offscreen.ts` directly from `BlobStore`
+// rather than an oversized base64 `data:` URL.
+const DATA_URL_DOWNLOAD_MAX_BYTES = 1 * 1024 * 1024;
+const activeDownloadBlobUrls = new Map<number, string>();
+
 function arrayBufferToDataUrl(
   buffer: ArrayBuffer,
   mime = "application/octet-stream",
@@ -123,6 +152,73 @@ function arrayBufferToDataUrl(
     );
   }
   return `data:${mime};base64,${btoa(binary)}`;
+}
+
+async function revokeOffscreenBlobUrl(url: string): Promise<void> {
+  await chrome.runtime
+    .sendMessage({ type: "REVOKE_BLOB_URL", url })
+    .catch(() => {});
+}
+
+async function triggerBlobDownload(params: {
+  hash: string;
+  storeFileName: string;
+  fileName: string;
+  data: ArrayBuffer;
+  mimeType?: string;
+}): Promise<boolean> {
+  const mime = params.mimeType || "application/octet-stream";
+  let url: string | null = null;
+  let isBlobUrl = false;
+
+  if (params.data.byteLength > DATA_URL_DOWNLOAD_MAX_BYTES) {
+    try {
+      await ensureOffscreen();
+      const resp = (await chrome.runtime.sendMessage({
+        type: "CREATE_BLOB_URL_FROM_STORE",
+        hash: params.hash,
+        fileName: params.storeFileName,
+        mimeType: mime,
+      })) as { url?: string | null } | undefined;
+      if (resp?.url && resp.url.startsWith("blob:")) {
+        url = resp.url;
+        isBlobUrl = true;
+      }
+    } catch {
+      // Fall back to data URL if offscreen document is unavailable.
+    }
+  }
+
+  if (!url) {
+    url = arrayBufferToDataUrl(params.data, mime);
+  }
+
+  try {
+    const downloadId = await chrome.downloads.download({
+      url,
+      filename: params.fileName,
+      saveAs: true,
+    });
+    if (isBlobUrl) {
+      if (typeof downloadId === "number") {
+        activeDownloadBlobUrls.set(downloadId, url);
+      }
+      // Safety net cleanup in case downloads.onChanged isn't delivered.
+      const blobUrlToRevoke = url;
+      setTimeout(() => {
+        if (typeof downloadId === "number") {
+          activeDownloadBlobUrls.delete(downloadId);
+        }
+        void revokeOffscreenBlobUrl(blobUrlToRevoke);
+      }, 10 * 60 * 1000);
+    }
+    return true;
+  } catch (err) {
+    if (isBlobUrl) {
+      await revokeOffscreenBlobUrl(url);
+    }
+    throw err;
+  }
 }
 
 /** Store file blobs grouped by their hash, replacing stale filenames under the same hash. */
@@ -172,64 +268,151 @@ function matchesSanitizedLocalCopy(
   return true;
 }
 
-export async function pollClipboard(): Promise<void> {
-  try {
-    const collected = await readCollectedClipboard();
-    if (!collected) return;
+/**
+ * Writes a remote cloud item into the system clipboard via `offscreen.ts` while
+ * enforcing strict zero-loop echo suppression (pre-write suppression record + immediate
+ * post-write sanitized readback under `withClipboardLock`).
+ */
+export async function writeRemotePasteToClipboard(
+  paste: PasteData,
+): Promise<boolean> {
+  const payload = extractOffscreenWritePayload(paste);
+  if (!payload) return false;
 
-    const signature = computeClipboardSignature(collected);
-    const lastSignature = await getLastSignature();
-    const suppression = await getLocalCopySuppression();
+  return withClipboardLock(async () => {
+    const now = Date.now();
+    const suppression = buildRemoteSuppressionRecord(paste, now);
+    await setLastSignature(suppression.signature);
+    await setRemoteClipboardSuppression(suppression);
 
-    if (signature === lastSignature) {
-      // Verbatim match consumes any pending local-copy suppression immediately
-      // so a quick subsequent copy by the user is never swallowed.
-      if (suppression.until > 0) {
-        await clearLocalCopySuppression();
+    try {
+      await ensureOffscreen();
+      const writeResult = (await chrome.runtime.sendMessage({
+        type: "WRITE_CLIPBOARD",
+        payload,
+      })) as { success?: boolean } | undefined;
+
+      if (!writeResult?.success) {
+        await clearRemoteClipboardSuppression();
+        return false;
       }
-      return;
-    }
 
-    if (suppression.until > 0) {
-      await clearLocalCopySuppression();
-      if (
-        Date.now() < suppression.until &&
-        matchesSanitizedLocalCopy(collected, suppression)
-      ) {
-        await setLastSignature(signature);
+      // Immediately read back Chrome's post-sanitization representation before releasing
+      // the clipboard lock so subsequent pollClipboard() ticks see an exact signature match.
+      try {
+        const readBack = await readCollectedClipboard();
+        if (readBack) {
+          const sanitizedSignature = computeClipboardSignature(readBack);
+          await setLastSignature(sanitizedSignature);
+          await setRemoteClipboardSuppression({
+            ...suppression,
+            sanitizedSignature,
+            sanitizedHash: readBack.hash,
+          });
+        }
+      } catch {
+        // Keep the pre-recorded bounded suppression window active if readback momentarily fails.
+      }
+      return true;
+    } catch (e) {
+      console.error("[writeRemotePasteToClipboard] error:", e);
+      offscreenReady = false;
+      await clearRemoteClipboardSuppression();
+      return false;
+    }
+  });
+}
+
+export async function pollClipboard(): Promise<void> {
+  await withClipboardLock(async () => {
+    try {
+      const collected = await readCollectedClipboard();
+      if (!collected) return;
+
+      const signature = computeClipboardSignature(collected);
+      const [lastSignature, suppression, remoteSuppression] = await Promise.all([
+        getLastSignature(),
+        getLocalCopySuppression(),
+        getRemoteClipboardSuppression(),
+      ]);
+
+      if (signature === lastSignature) {
+        // Verbatim match consumes any pending local-copy suppression immediately
+        // so a quick subsequent copy by the user is never swallowed.
+        if (suppression.until > 0) {
+          await clearLocalCopySuppression();
+        }
         return;
       }
+
+      const now = Date.now();
+      if (remoteSuppression) {
+        if (matchesRemoteSuppression(collected, signature, remoteSuppression, now)) {
+          await setLastSignature(signature);
+          await clearRemoteClipboardSuppression();
+          return;
+        }
+        if (now >= remoteSuppression.until) {
+          await clearRemoteClipboardSuppression();
+        } else {
+          // User genuinely copied distinct content while the remote suppression window
+          // was open — clear the window immediately and ingest the new local copy.
+          await clearRemoteClipboardSuppression();
+        }
+      }
+
+      if (suppression.until > 0) {
+        await clearLocalCopySuppression();
+        if (
+          now < suppression.until &&
+          matchesSanitizedLocalCopy(collected, suppression)
+        ) {
+          await setLastSignature(signature);
+          return;
+        }
+      }
+
+      await setLastSignature(signature);
+
+      // Reject oversized items before writing any blobs to IndexedDB.
+      if (collected.size > MAX_ITEM_SIZE) {
+        return;
+      }
+
+      const appInstanceId = await ensureLocalAppInstanceId();
+      const pasteUuid = generateUuidV7(now);
+      const pasteData: PasteData = {
+        id: now,
+        appInstanceId,
+        originAppInstanceId: appInstanceId,
+        pasteUuid,
+        remote: false,
+        favorite: false,
+        pasteAppearItem: collected.pasteAppearItem,
+        pasteCollection: collected.pasteCollection,
+        pasteType: collected.pasteType,
+        source: "Chrome",
+        size: collected.size,
+        hash: collected.hash,
+        pasteState: 1, // LOADED
+        receivedAt: now,
+      };
+
+      const storedId = await ingestPaste(pasteData, broadcastToSidePanel, () =>
+        storeFileBlobs(collected),
+      );
+      if (storedId !== null) {
+        void getCloudSyncEngine()
+          .onLocalPasteCaptured({ ...pasteData, _id: storedId })
+          .catch((err) => {
+            console.error("[CloudOutbox] enqueueLocalPaste error:", err);
+          });
+      }
+    } catch (e) {
+      console.error("[pollClipboard] error:", e);
+      offscreenReady = false;
     }
-
-    await setLastSignature(signature);
-
-    // Reject oversized items before writing any blobs to IndexedDB.
-    if (collected.size > MAX_ITEM_SIZE) {
-      return;
-    }
-
-    const appInstanceId = await ensureLocalAppInstanceId();
-    const pasteData = {
-      id: Date.now(),
-      appInstanceId,
-      favorite: false,
-      pasteAppearItem: collected.pasteAppearItem,
-      pasteCollection: collected.pasteCollection,
-      pasteType: collected.pasteType,
-      source: "Chrome",
-      size: collected.size,
-      hash: collected.hash,
-      pasteState: 1, // LOADED
-      receivedAt: Date.now(),
-    };
-
-    await ingestPaste(pasteData, broadcastToSidePanel, () =>
-      storeFileBlobs(collected),
-    );
-  } catch (e) {
-    console.error("[pollClipboard] error:", e);
-    offscreenReady = false;
-  }
+  });
 }
 
 let clipboardPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -267,22 +450,57 @@ function resumeFromDesktop(): void {
   broadcastToSidePanel({ type: "DESKTOP_STATUS_CHANGED", connected: false });
 }
 
-// ─── Cloud Session ──────────────────────────────────────────────────────
+// ─── Cloud Session & Pure-Cloud Sync Engine ─────────────────────────────
 
 let cloudSessionInstance: CloudSession | null = null;
+let cloudSyncEngineInstance: CloudSyncEngine | null = null;
 
 export function getCloudSession(): CloudSession {
   if (!cloudSessionInstance) {
     cloudSessionInstance = new CloudSession({
       onSnapshotChanged: (session) => {
         broadcastToSidePanel({ type: "CLOUD_SESSION_CHANGED", session });
+        if (cloudSyncEngineInstance) {
+          void cloudSyncEngineInstance
+            .syncLifecycleFromSession(session)
+            .catch(() => {});
+        }
       },
     });
   }
   return cloudSessionInstance;
 }
 
-// ─── Startup ────────────────────────────────────────────────────────────
+export function getCloudSyncEngine(): CloudSyncEngine {
+  if (!cloudSyncEngineInstance) {
+    cloudSyncEngineInstance = new CloudSyncEngine({
+      session: getCloudSession(),
+      isUploadPaused: () => isDesktopConnected(),
+      writeRemoteToClipboard: async (paste) => {
+        await writeRemotePasteToClipboard(paste);
+      },
+      triggerBrowserDownload: async ({
+        bytes,
+        hash,
+        storeFileName,
+        fileName,
+        mimeType,
+      }) => {
+        return triggerBlobDownload({
+          hash,
+          storeFileName,
+          fileName,
+          data: bytes.buffer,
+          mimeType,
+        });
+      },
+      onBroadcast: broadcastToSidePanel,
+    });
+  }
+  return cloudSyncEngineInstance;
+}
+
+// ─── Startup & MV3 Alarms Watchdog ──────────────────────────────────────
 
 let migrationPromise: Promise<void> | null = null;
 let initialized = false;
@@ -306,7 +524,14 @@ async function initialize(): Promise<void> {
   if (!initPromise) {
     initPromise = (async () => {
       await ensureMigrated();
-      await getCloudSession().restoreOnWakeup().catch(() => {});
+      const snapshot = await getCloudSession()
+        .restoreOnWakeup()
+        .catch(() => null);
+      if (snapshot) {
+        await getCloudSyncEngine()
+          .syncLifecycleFromSession(snapshot)
+          .catch(() => {});
+      }
       await ensureOffscreen();
 
       const desktopRunning = await initNativeHost({
@@ -326,11 +551,32 @@ async function initialize(): Promise<void> {
   await initPromise;
 }
 
+// Register MV3 event listeners synchronously at top level so Chrome replays events on SW wakeup.
 chrome.runtime.onInstalled.addListener(() => {
   void initialize();
 });
 chrome.runtime.onStartup?.addListener(() => {
   void initialize();
+});
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm.name === CLOUD_SYNC_WATCHDOG_ALARM) {
+    void (async () => {
+      await ensureMigrated().catch(() => {});
+      await getCloudSyncEngine().onWatchdogAlarm();
+    })();
+  }
+});
+chrome.downloads?.onChanged?.addListener((delta) => {
+  if (
+    delta.state?.current === "complete" ||
+    delta.state?.current === "interrupted"
+  ) {
+    const url = activeDownloadBlobUrls.get(delta.id);
+    if (url) {
+      activeDownloadBlobUrls.delete(delta.id);
+      void revokeOffscreenBlobUrl(url);
+    }
+  }
 });
 
 // ─── Broadcast ──────────────────────────────────────────────────────────
@@ -344,7 +590,14 @@ function broadcastToSidePanel(message: unknown): void {
 // ─── Message handling ───────────────────────────────────────────────────
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message.type === "READ_CLIPBOARD") return false;
+  if (
+    message.type === "READ_CLIPBOARD" ||
+    message.type === "WRITE_CLIPBOARD" ||
+    message.type === "CREATE_BLOB_URL_FROM_STORE" ||
+    message.type === "REVOKE_BLOB_URL"
+  ) {
+    return false;
+  }
   (async () => {
     try {
       const response = await handleMessage(message);
@@ -417,31 +670,66 @@ async function handleLocalCopyCancelled(): Promise<unknown> {
 }
 
 async function handleDeletePaste(pasteId: number): Promise<unknown> {
-  const candidateHashes = await PasteStore.deleteById(pasteId);
-  if (candidateHashes !== null) {
-    const unreferenced = await PasteStore.filterUnreferencedBlobHashes(candidateHashes);
+  const removed =
+    typeof PasteStore.deleteByIdReturningEntry === "function"
+      ? await PasteStore.deleteByIdReturningEntry(pasteId)
+      : await (async () => {
+          const hashes = await PasteStore.deleteById(pasteId);
+          return hashes !== null
+            ? { entry: null as PasteData | null, candidateBlobHashes: hashes }
+            : null;
+        })();
+
+  if (removed !== null) {
+    const unreferenced = await PasteStore.filterUnreferencedBlobHashes(
+      removed.candidateBlobHashes,
+    );
     for (const h of unreferenced) {
       await BlobStore.deleteForPaste(h);
     }
+    if (removed.entry) {
+      await getCloudSyncEngine()
+        .onUserDeletePaste(removed.entry)
+        .catch(() => {});
+    }
     broadcastToSidePanel({ type: "PASTE_DELETED", pasteId });
   }
-  return { success: candidateHashes !== null };
+  return { success: removed !== null };
 }
 
 async function handleDownloadFile(
   hash: string,
   fileName: string,
+  pasteUuid?: string,
 ): Promise<unknown> {
   const data = await BlobStore.get(hash, fileName);
-  if (!data) return { success: false, error: "File not found" };
-
-  const url = arrayBufferToDataUrl(data);
-  try {
-    await chrome.downloads.download({ url, filename: fileName, saveAs: true });
-    return { success: true };
-  } catch (e) {
-    return { success: false, error: String(e) };
+  if (data) {
+    try {
+      await triggerBlobDownload({
+        hash,
+        storeFileName: fileName,
+        fileName,
+        data,
+      });
+      return { success: true };
+    } catch (e) {
+      return { success: false, error: String(e) };
+    }
   }
+
+  // On-demand R2 download fallback for remote cloud files/images not yet materialized locally.
+  if (pasteUuid) {
+    const result = await getCloudSyncEngine().downloadBlob(pasteUuid, {
+      fileName,
+      triggerBrowserDownload: true,
+    });
+    if (result.ok) {
+      return { success: true };
+    }
+    return { success: false, error: result.message, code: result.code };
+  }
+
+  return { success: false, error: "File not found" };
 }
 
 async function handleMessage(
@@ -473,6 +761,7 @@ async function handleMessage(
       return handleDownloadFile(
         message.hash as string,
         message.fileName as string,
+        typeof message.pasteUuid === "string" ? message.pasteUuid : undefined,
       );
     case "GET_DESKTOP_STATUS":
       return { desktopConnected: isDesktopConnected() };
@@ -502,6 +791,29 @@ async function handleMessage(
     case "CLOUD_REMOVE_DEVICE":
       return getCloudSession().removeDevice(
         typeof message.deviceId === "string" ? message.deviceId : "",
+      );
+    case "CLOUD_GET_SYNC_STATUS":
+      return getCloudSyncEngine().getSyncStatus();
+    case "CLOUD_UPDATE_SYNC_SETTINGS":
+      return {
+        settings: await getCloudSyncEngine().updateSettings(
+          (message.settings as Partial<CloudSyncSettings>) ?? {},
+        ),
+      };
+    case "CLOUD_SYNC_NOW":
+      return getCloudSyncEngine().syncNow();
+    case "CLOUD_RETRY_OUTBOX":
+      return { retried: await getCloudSyncEngine().retryFailedOutbox() };
+    case "CLOUD_DOWNLOAD_BLOB":
+      return getCloudSyncEngine().downloadBlob(
+        typeof message.pasteUuid === "string" ? message.pasteUuid : "",
+        {
+          fileName:
+            typeof message.fileName === "string" ? message.fileName : undefined,
+          blobIdx:
+            typeof message.blobIdx === "number" ? message.blobIdx : undefined,
+          triggerBrowserDownload: Boolean(message.triggerBrowserDownload),
+        },
       );
     default:
       return { error: "Unknown message type" };

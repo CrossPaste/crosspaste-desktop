@@ -11,12 +11,41 @@ const DB_VERSION = 1;
  * Stores ArrayBuffer blobs keyed by "{pasteHash}/{filename}".
  */
 
+let cachedBlobDbPromise: Promise<IDBPDatabase> | null = null;
+let cachedBlobDb: IDBPDatabase | null = null;
+
 async function getDb(): Promise<IDBPDatabase> {
-  return openDB(DB_NAME, DB_VERSION, {
+  if (cachedBlobDbPromise) return cachedBlobDbPromise;
+  const opening = openDB(DB_NAME, DB_VERSION, {
     upgrade(db) {
       db.createObjectStore(STORE_NAME);
     },
+    blocking() {
+      if (cachedBlobDb && typeof cachedBlobDb.close === "function") {
+        cachedBlobDb.close();
+      }
+      cachedBlobDb = null;
+      cachedBlobDbPromise = null;
+    },
+    terminated() {
+      cachedBlobDb = null;
+      cachedBlobDbPromise = null;
+    },
   });
+  cachedBlobDbPromise = opening;
+  try {
+    const db = await opening;
+    if (cachedBlobDbPromise === opening) {
+      cachedBlobDb = db;
+    }
+    return db;
+  } catch (err) {
+    if (cachedBlobDbPromise === opening) {
+      cachedBlobDbPromise = null;
+      cachedBlobDb = null;
+    }
+    throw err;
+  }
 }
 
 function blobKey(pasteHash: string, fileName: string): string {
@@ -123,6 +152,26 @@ export const BlobStore = {
   async clear(): Promise<void> {
     const db = await getDb();
     await db.clear(STORE_NAME);
+  },
+
+  /** Close cached IndexedDB connection (for clean teardown/tests). */
+  async close(): Promise<void> {
+    const pending = cachedBlobDbPromise;
+    const open = cachedBlobDb;
+    cachedBlobDbPromise = null;
+    cachedBlobDb = null;
+    if (open && typeof open.close === "function") {
+      open.close();
+      return;
+    }
+    if (pending) {
+      try {
+        const db = await pending;
+        if (db && typeof db.close === "function") db.close();
+      } catch {
+        // Ignore
+      }
+    }
   },
 
   subscribe(hash: string, cb: () => void): () => void {

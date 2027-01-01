@@ -6,12 +6,24 @@ export function useImageUrl(
   hash: string | undefined,
   fileName: string | undefined,
   dataUrl: string | undefined,
+  fallbackUrl?: string,
 ): string | undefined {
-  const blobData = useBlobData(dataUrl ? undefined : hash, dataUrl ? undefined : fileName);
+  const blobData = useBlobData(
+    dataUrl ? undefined : hash,
+    dataUrl ? undefined : fileName,
+  );
   const objectUrl = useObjectUrl(blobData, fileName);
-  return dataUrl ?? objectUrl;
+  return dataUrl ?? objectUrl ?? fallbackUrl;
 }
 
-export function useImageItemUrl(item: ImagesPasteItem): string | undefined {
-  return useImageUrl(item.hash, item.relativePathList?.[0], item.dataUrl);
+export function useImageItemUrl(
+  item: ImagesPasteItem,
+  fallbackUrl?: string,
+): string | undefined {
+  return useImageUrl(
+    item.hash,
+    item.relativePathList?.[0],
+    item.dataUrl,
+    fallbackUrl,
+  );
 }

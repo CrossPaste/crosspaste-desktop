@@ -211,6 +211,8 @@ export interface CloudFailure {
   readonly code: string | null;
   readonly message: string | null;
   readonly retryAfterSeconds: number | null;
+  /** Missing or size-mismatched R2 blob indexes returned on `POST /v1/items/{id}/complete` 409. */
+  readonly missing?: readonly number[];
 }
 
 export const CloudFailureCode = {
@@ -218,6 +220,8 @@ export const CloudFailureCode = {
   UNAUTHORIZED: "unauthorized",
   NOT_FOUND: "not_found",
   CONFLICT: "conflict",
+  SEQ_CONFLICT: "seq_conflict",
+  ITEM_DELETED: "item_deleted",
   SUBSCRIPTION_REQUIRED: "subscription_required",
   QUOTA_EXCEEDED: "quota_exceeded",
   ITEM_TOO_LARGE: "item_too_large",
@@ -227,6 +231,8 @@ export const CloudFailureCode = {
   SESSION_PERSIST_FAILED: "session_persist_failed",
   BAD_RESPONSE: "bad_response",
   CONTENT_KEY_ID_MISMATCH: "content_key_id_mismatch",
+  PRESIGNED_EXPIRED: "presigned_expired",
+  INTEGRITY_MISMATCH: "blob_integrity_mismatch",
 } as const;
 
 export type CloudResult<T> =
@@ -256,6 +262,7 @@ export function cloudFailed(failure: Partial<CloudFailure>): CloudResult<never> 
       code: failure.code ?? null,
       message: failure.message ?? null,
       retryAfterSeconds: failure.retryAfterSeconds ?? null,
+      ...(failure.missing !== undefined ? { missing: [...failure.missing] } : {}),
     },
   };
 }
@@ -274,6 +281,200 @@ export function isSubscriptionRequiredFailure(failure: CloudFailure): boolean {
     failure.code === CloudFailureCode.SUBSCRIPTION_REQUIRED
   );
 }
+
+export function isItemDeletedFailure(failure: CloudFailure): boolean {
+  return (
+    failure.status === 409 && failure.code === CloudFailureCode.ITEM_DELETED
+  );
+}
+
+export function isQuotaExceededFailure(failure: CloudFailure): boolean {
+  return (
+    failure.code === CloudFailureCode.QUOTA_EXCEEDED ||
+    (failure.status === 413 && failure.code !== CloudFailureCode.ITEM_TOO_LARGE)
+  );
+}
+
+export function isItemTooLargeFailure(failure: CloudFailure): boolean {
+  return failure.code === CloudFailureCode.ITEM_TOO_LARGE;
+}
+
+export function isRetryableCloudFailure(failure: CloudFailure): boolean {
+  if (failure.status === null) return true; // Network / timeout error
+  if (failure.status === 408 || failure.status === 429) return true;
+  if (failure.status >= 500 && failure.status < 600) return true;
+  return false;
+}
+
+// ─── Cloud Sync Wire DTOs (`openapi.yaml` / `sync_models.rs`) ──────────
+
+export type CloudItemKind =
+  | "text"
+  | "url"
+  | "html"
+  | "rtf"
+  | "color"
+  | "image"
+  | "file"
+  | "unknown";
+
+export function normalizeCloudItemKind(raw: unknown): CloudItemKind {
+  if (typeof raw !== "string") return "unknown";
+  switch (raw.trim().toLowerCase()) {
+    case "text":
+      return "text";
+    case "url":
+      return "url";
+    case "html":
+      return "html";
+    case "rtf":
+      return "rtf";
+    case "color":
+      return "color";
+    case "image":
+      return "image";
+    case "file":
+      return "file";
+    default:
+      return "unknown";
+  }
+}
+
+export function pasteTypeIntToCloudItemKind(
+  pasteType: number,
+): Exclude<CloudItemKind, "unknown"> | null {
+  switch (pasteType) {
+    case 0:
+      return "text";
+    case 1:
+      return "url";
+    case 2:
+      return "html";
+    case 3:
+      return "file";
+    case 4:
+      return "image";
+    case 5:
+      return "rtf";
+    case 6:
+      return "color";
+    default:
+      return null;
+  }
+}
+
+export interface CloudBlobDeclaration {
+  readonly idx: number;
+  readonly cipherSize: number;
+}
+
+export interface CloudItemUpsertRequest {
+  readonly kind: Exclude<CloudItemKind, "unknown">;
+  readonly keyId: string;
+  readonly inlineCipher?: string | null;
+  readonly blobs?: readonly CloudBlobDeclaration[] | null;
+  readonly createdAt?: number;
+}
+
+export interface CloudUploadTarget {
+  readonly idx: number;
+  readonly method: "PUT";
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly expiresAt: number;
+}
+
+export type CloudItemUpsertResponse =
+  | {
+      readonly itemId: string;
+      readonly complete: true;
+      readonly seq: number;
+      readonly uploads: readonly CloudUploadTarget[];
+    }
+  | {
+      readonly itemId: string;
+      readonly complete: false;
+      readonly seq: null;
+      readonly uploads: readonly CloudUploadTarget[];
+    };
+
+export interface CloudItem {
+  readonly itemId: string;
+  readonly seq: number;
+  readonly kind: CloudItemKind;
+  readonly originDeviceId: string;
+  readonly originAppInstanceId?: string;
+  readonly keyId: string;
+  readonly cipherSize: number;
+  readonly inlineCipher: string | null;
+  readonly blobCount: number;
+  readonly createdAt: number;
+  readonly deleted: boolean;
+}
+
+export interface CloudItemPage {
+  readonly items: readonly CloudItem[];
+  readonly nextAfter: number;
+  readonly hasMore: boolean;
+}
+
+export interface CloudItemCompleteResponse {
+  readonly seq: number;
+}
+
+export interface CloudDownloadTarget {
+  readonly idx: number;
+  readonly url: string;
+  readonly cipherSize: number;
+  readonly expiresAt: number;
+}
+
+export interface CloudItemDownloadsResponse {
+  readonly blobs: readonly CloudDownloadTarget[];
+}
+
+export interface CloudManifestPatchRequest {
+  readonly expectedSeq: number;
+  readonly keyId: string;
+  readonly inlineCipher: string;
+}
+
+export interface CloudManifestPatchResponse {
+  readonly itemId: string;
+  readonly seq: number;
+}
+
+/** Structured cloud sync notices broadcast to Side Panel UI. */
+export type CloudSyncNotice =
+  | {
+      readonly kind: "subscription_required";
+      readonly pasteUuid: string;
+      readonly message: string | null;
+    }
+  | {
+      readonly kind: "quota_exceeded";
+      readonly pasteUuid: string;
+      readonly message: string | null;
+    }
+  | {
+      readonly kind: "item_too_large";
+      readonly pasteUuid: string;
+      readonly actualBytes: number;
+      readonly maxBytes: number;
+      readonly message: string | null;
+    };
+
+export interface CloudSyncSettings {
+  readonly enableCloudSync: boolean;
+  readonly autoWriteRemoteToClipboard: boolean;
+  readonly autoDownloadOriginalImage: boolean;
+}
+
+export const DEFAULT_CLOUD_SYNC_SETTINGS: CloudSyncSettings = Object.freeze({
+  enableCloudSync: true,
+  autoWriteRemoteToClipboard: false,
+  autoDownloadOriginalImage: false,
+});
 
 /**
  * Persisted MV3 cloud session lifecycle states:
