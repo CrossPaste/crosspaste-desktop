@@ -21,6 +21,7 @@ use super::candidate::{
     CandidateEndpoint, rank_candidate_hosts, should_probe_discovery_hint, verified_host_prefix,
 };
 use super::handshake::CandidatePinRecovery;
+use super::state::PeerDiscoveryCache;
 use super::{Result, SyncResolver, port};
 
 /// Outcome of probing a peer's candidate addresses during discovery, separating a live TLS host
@@ -46,12 +47,12 @@ const MAX_DISCOVERED_PIN_MISMATCH_PER_PEER: usize = HostInfo::MAX_RECENT;
 
 struct DiscoveryProbe<'a> {
     peer: &'a str,
-    in_flight: &'a Mutex<HashSet<String>>,
+    cache: &'a Mutex<PeerDiscoveryCache>,
 }
 
 impl Drop for DiscoveryProbe<'_> {
     fn drop(&mut self) {
-        crate::concurrency::lock(self.in_flight).remove(self.peer);
+        crate::concurrency::lock(self.cache).leave_in_flight(self.peer);
     }
 }
 
@@ -67,12 +68,12 @@ impl SyncResolver {
             return false;
         }
         // Drop overlapping hints for this peer instead of occupying more probe slots.
-        if !crate::concurrency::lock(&self.discovery_in_flight).insert(peer.clone()) {
+        if !crate::concurrency::lock(&self.discovery_cache).try_enter_in_flight(peer) {
             return false;
         }
         let _probe = DiscoveryProbe {
             peer,
-            in_flight: &self.discovery_in_flight,
+            cache: &self.discovery_cache,
         };
         match self.refresh_endpoint(&hint).await {
             Ok(recorded_pin_mismatch) => recorded_pin_mismatch,
@@ -237,9 +238,7 @@ impl SyncResolver {
                                         false
                                     };
                                     if updated {
-                                        self.clear_discovered_pin_mismatches(peer);
-                                        self.clear_provisional_unverified_target(peer);
-                                        self.clear_unverified_observed_spki(peer);
+                                        self.clear_peer_recovery_state(peer);
                                         if let Some(socket) = socket {
                                             self.ws_connector.use_verified_endpoint(peer, socket);
                                         } else {
@@ -323,9 +322,7 @@ impl SyncResolver {
                 false
             };
             if updated {
-                self.clear_discovered_pin_mismatches(peer);
-                self.clear_provisional_unverified_target(peer);
-                self.clear_unverified_observed_spki(peer);
+                self.clear_peer_recovery_state(peer);
                 if let Some(socket) = socket {
                     self.ws_connector.use_verified_endpoint(peer, socket);
                 } else {
@@ -360,13 +357,9 @@ impl SyncResolver {
         peer: &str,
         endpoints: Vec<CandidateEndpoint>,
     ) -> bool {
-        let mut guard = crate::concurrency::lock(&self.discovered_pin_mismatches);
-        let origin = *guard.0.get_or_insert_with(tokio::time::Instant::now);
-        let now = tokio::time::Instant::now().saturating_duration_since(origin);
-        guard.1.record(
+        crate::concurrency::lock(&self.discovery_cache).record_pin_mismatches(
             peer,
             endpoints,
-            now,
             DISCOVERED_PIN_MISMATCH_TTL,
             MAX_DISCOVERED_PIN_MISMATCH_PEERS,
             MAX_DISCOVERED_PIN_MISMATCH_PER_PEER,
@@ -374,22 +367,15 @@ impl SyncResolver {
     }
 
     pub(super) fn discovered_pin_mismatches(&self, peer: &str) -> Vec<CandidateEndpoint> {
-        let mut guard = crate::concurrency::lock(&self.discovered_pin_mismatches);
-        let Some(origin) = guard.0 else {
-            return Vec::new();
-        };
-        let now = tokio::time::Instant::now().saturating_duration_since(origin);
-        guard.1.list(peer, now)
+        crate::concurrency::lock(&self.discovery_cache).list_pin_mismatches(peer)
     }
 
     pub(super) fn remove_discovered_pin_mismatch(&self, peer: &str, host: &str, port: u16) {
-        let mut guard = crate::concurrency::lock(&self.discovered_pin_mismatches);
-        guard.1.remove_endpoint(peer, host, port);
+        crate::concurrency::lock(&self.discovery_cache).remove_pin_mismatch(peer, host, port);
     }
 
     pub(super) fn clear_discovered_pin_mismatches(&self, peer: &str) {
-        let mut guard = crate::concurrency::lock(&self.discovered_pin_mismatches);
-        guard.1.clear_peer(peer);
+        crate::concurrency::lock(&self.discovery_cache).clear_pin_mismatches(peer);
     }
 
     /// Probes non-expired provisional mDNS endpoints in parallel using strict pinned TLS (no
@@ -464,17 +450,13 @@ impl SyncResolver {
 
     #[cfg(test)]
     pub(crate) fn is_discovery_in_flight(&self, peer: &str) -> bool {
-        crate::concurrency::lock(&self.discovery_in_flight).contains(peer)
+        crate::concurrency::lock(&self.discovery_cache).is_in_flight(peer)
     }
 
     pub(super) fn take_discovery_attempt(&self, peer: &str, address: &HostAndPort) -> bool {
-        let mut guard = crate::concurrency::lock(&self.discovery_attempts);
-        let origin = *guard.0.get_or_insert_with(tokio::time::Instant::now);
-        let now = tokio::time::Instant::now().saturating_duration_since(origin);
-        guard.1.try_take(
+        crate::concurrency::lock(&self.discovery_cache).take_attempt(
             peer,
             address,
-            now,
             DISCOVERY_RETRY_INTERVAL,
             MAX_DISCOVERY_ATTEMPTS,
         )

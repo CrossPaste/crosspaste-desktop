@@ -453,9 +453,7 @@ impl SyncResolver {
         peer_id: &str,
         verified_ws: Option<VerifiedEndpoint>,
     ) {
-        self.clear_discovered_pin_mismatches(peer_id);
-        self.clear_provisional_unverified_target(peer_id);
-        self.clear_unverified_observed_spki(peer_id);
+        self.clear_peer_recovery_state(peer_id);
         self.forget_last_advertised(peer_id);
         if let Some(socket) = verified_ws
             && !self.ws_sessions().is_connected(peer_id)
@@ -476,10 +474,11 @@ impl SyncResolver {
         observed_server_spki: Option<SpkiSha256>,
     ) {
         self.clear_discovered_pin_mismatches(peer_id);
-        self.clear_unverified_observed_spki(peer_id);
-        self.set_provisional_unverified_target(peer_id, candidate);
-        if let Some(spki) = observed_server_spki {
-            self.set_unverified_observed_spki(peer_id, target.clone(), spki);
-        }
+        crate::concurrency::lock(&self.peer_state).stage_manual_repair_target(
+            peer_id,
+            target,
+            candidate,
+            observed_server_spki,
+        );
     }
 }

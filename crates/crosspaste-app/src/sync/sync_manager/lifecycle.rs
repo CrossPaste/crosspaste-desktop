@@ -372,6 +372,9 @@ impl SyncManager {
             .map(|info| info.app_instance_id)
             .filter(|id| !current.contains(id))
             .collect();
+        for removed_id in &removed_ids {
+            self.sync_resolver.clear_peer(removed_id);
+        }
         // Only after publishing the list, which discovery reads to tell whether a device is
         // still paired.
         lock(&self.removing_devices).finish_absent(&current);
@@ -385,28 +388,43 @@ impl SyncManager {
         });
     }
 
-    /// Resets polling backoff and triggers immediate reconnect for every disconnected paired peer
-    /// when the host OS reports a network path change (e.g. Wi-Fi switch or VPN reconnect).
+    /// Clears network-path-scoped resolver caches, resets polling backoff, and triggers immediate
+    /// reconnect for every disconnected paired peer — plus any `CONNECTED` peer without a live
+    /// WebSocket whose pending reverse-channel fallback timer was cancelled — when the host OS
+    /// reports a network path change (e.g. Wi-Fi switch or VPN reconnect).
     pub fn fast_reconnect_disconnected(&self) {
         if !self.started.load(Ordering::SeqCst) {
             return;
         }
-        for handler in self.get_sync_handlers().values() {
+        let cancelled_fallback_peers: HashSet<String> = self
+            .sync_resolver
+            .clear_for_network_change()
+            .into_iter()
+            .collect();
+        for (peer_id, handler) in self.get_sync_handlers() {
             let state = handler.current_sync_runtime_info().connect_state;
-            if state == crosspaste_storage::sync::sync_state::DISCONNECTED {
+            let needs_ws_fallback_reschedule = state
+                == crosspaste_storage::sync::sync_state::CONNECTED
+                && cancelled_fallback_peers.contains(&peer_id)
+                && !self.sync_resolver.ws_sessions().is_connected(&peer_id);
+            if state == crosspaste_storage::sync::sync_state::DISCONNECTED
+                || needs_ws_fallback_reschedule
+            {
                 handler.fast_reconnect();
             }
         }
     }
 
-    /// Recovers all paired peers after the host machine wakes from sleep: immediately probes
-    /// existing WebSocket sessions (so half-open connections close promptly and trigger
-    /// `SessionChange::Closed` -> reconnect while live sessions stay intact), resets polling
-    /// backoff, and triggers an immediate resolve pass for non-WebSocket / disconnected peers.
+    /// Recovers all paired peers after the host machine wakes from sleep: clears stale pre-sleep
+    /// resolver caches, immediately probes existing WebSocket sessions (so half-open connections
+    /// close promptly and trigger `SessionChange::Closed` -> reconnect while live sessions stay
+    /// intact), resets polling backoff, and triggers an immediate resolve pass for non-WebSocket /
+    /// disconnected peers.
     pub fn recover_after_wake(&self) {
         if !self.started.load(Ordering::SeqCst) {
             return;
         }
+        self.sync_resolver.clear_for_system_wake();
         self.sync_resolver.ws_sessions().probe_all();
         for handler in self.get_sync_handlers().values() {
             let state = handler.current_sync_runtime_info().connect_state;

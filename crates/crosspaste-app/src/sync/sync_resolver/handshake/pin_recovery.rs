@@ -295,9 +295,13 @@ impl SyncResolver {
                 provisional = fallback.from_discovery,
                 "Peer presented a new TLS certificate and reported not paired (DECRYPT_FAIL); entering UNVERIFIED while preserving existing credentials until re-pairing succeeds"
             );
-            self.set_unverified_observed_spki(app_instance_id, to, observed_server_spki);
+            self.record_unverified_pin_mismatch(
+                app_instance_id,
+                to,
+                observed_server_spki,
+                fallback.from_discovery.then(|| fallback.clone()),
+            );
             if fallback.from_discovery {
-                self.set_provisional_unverified_target(app_instance_id, fallback.clone());
                 if info.connect_state == sync_state::UNVERIFIED {
                     return Ok(sync_state::UNVERIFIED);
                 }
@@ -305,7 +309,6 @@ impl SyncResolver {
                     .update_connect_state_async(info, sync_state::UNVERIFIED)
                     .await;
             }
-            self.clear_provisional_unverified_target(app_instance_id);
             let prefix = Some(fallback.host_info.network_prefix_length);
             if info.connect_state == sync_state::UNVERIFIED
                 && info.connect_host_address.as_deref()
@@ -324,8 +327,7 @@ impl SyncResolver {
                 .await;
         }
 
-        self.clear_provisional_unverified_target(app_instance_id);
-        self.clear_unverified_observed_spki(app_instance_id);
+        self.clear_unverified_recovery(app_instance_id);
         if info.connect_state != sync_state::DISCONNECTED {
             tracing::info!(
                 "{app_instance_id} no reachable host after pin-mismatch check, hostInfoList: {:?}",

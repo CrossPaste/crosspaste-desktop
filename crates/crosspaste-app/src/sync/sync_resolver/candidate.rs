@@ -285,6 +285,10 @@ impl DiscoveredPinMismatchCache {
         self.entries.remove(peer);
     }
 
+    pub(super) fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+
     fn prune_expired(&mut self, now: Duration) {
         self.entries.retain(|_, list| {
             list.retain(|item| item.expires_at > now);
@@ -315,6 +319,15 @@ impl DiscoveryAttemptTracker {
         }
         self.attempts.insert(key, now + retry_interval);
         true
+    }
+
+    pub(super) fn clear_peer(&mut self, peer: &str) {
+        self.attempts
+            .retain(|(entry_peer, _), _| entry_peer != peer);
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.attempts.clear();
     }
 }
 
@@ -454,6 +467,13 @@ impl HeartbeatAdvertiseState {
         self.observed_remote_ips.remove(peer);
         self.pending_advertise.remove(peer);
     }
+
+    /// Invalidates network-path-scoped caches across all peers while preserving deferred port-0
+    /// `pending_advertise` markers.
+    pub(super) fn clear_network_scoped(&mut self) {
+        self.last_advertised.clear();
+        self.observed_remote_ips.clear();
+    }
 }
 
 #[cfg(test)]
@@ -583,6 +603,14 @@ mod tests {
         assert!(!tracker.try_take("p2", &addr_b, Duration::from_secs(9), interval, 1));
         // At t=10s old entry evicts, allowing capacity reuse.
         assert!(tracker.try_take("p2", &addr_b, Duration::from_secs(10), interval, 1));
+
+        // Clearing one peer only lifts that peer's cooldown; clear_all lifts everyone.
+        assert!(tracker.try_take("p1", &addr_a, Duration::from_secs(10), interval, 4));
+        tracker.clear_peer("p1");
+        assert!(tracker.try_take("p1", &addr_a, Duration::from_secs(11), interval, 4));
+        assert!(!tracker.try_take("p2", &addr_b, Duration::from_secs(11), interval, 4));
+        tracker.clear_all();
+        assert!(tracker.try_take("p2", &addr_b, Duration::from_secs(11), interval, 4));
     }
 
     #[test]
@@ -615,6 +643,15 @@ mod tests {
         assert_eq!(state.observed_ip("peer", "peer.local", 13130), None);
         state.record_observed_ip("peer", &to, Some("127.0.0.1"));
         assert_eq!(state.observed_ip("peer", "peer.local", 13129), None);
+
+        // Network-scoped clear drops advertised & observed IP caches while keeping pending flags.
+        state.record_heartbeat_outcome("peer", true, Some(key1.clone()));
+        state.mark_pending("peer");
+        state.record_observed_ip("peer", &to, Some("100.64.0.9"));
+        state.clear_network_scoped();
+        assert!(state.last_advertised("peer").is_none());
+        assert_eq!(state.observed_ip("peer", "peer.local", 13129), None);
+        assert!(state.is_pending("peer"));
     }
 
     #[test]

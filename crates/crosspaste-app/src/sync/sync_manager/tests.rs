@@ -1320,4 +1320,69 @@ mod lifecycle {
 
         manager.stop();
     }
+
+    #[tokio::test]
+    async fn network_change_during_ws_fallback_grace_reschedules_connected_peer_reverse_dial() {
+        use crate::net::ws::{WsClientConnector, ws_routing};
+
+        // On the same desktop platform weight, `z-local` > `a-peer`, making `local` the
+        // non-preferred WebSocket initiator so it waits for the reverse-channel grace window.
+        let local = Device::new("z-local-netchange");
+        let peer = Device::new("a-peer-netchange");
+        local.pair(&peer);
+
+        let peer_ws = WsClientConnector::new(
+            peer.app_info.clone(),
+            peer.secure_store.clone(),
+            Arc::default(),
+        );
+        let peer_server = peer
+            .serve_routes(peer.sync_manager(), ws_routing(peer_ws.clone()))
+            .await;
+
+        let local_ws = WsClientConnector::new(
+            local.app_info.clone(),
+            local.secure_store.clone(),
+            Arc::default(),
+        );
+        assert!(!local_ws.should_initiate_connection(peer.id(), crate::platform_utils::platform()));
+
+        let resolver = local
+            .resolver_with_websocket(local_ws.clone())
+            .with_ws_fallback_grace(Duration::from_millis(250));
+        let manager = Arc::new(SyncManager::new(Arc::new(resolver), local.dao.clone()));
+
+        local.know(
+            &peer,
+            peer_server.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        manager.start();
+
+        // Wait until the initial resolve reaches CONNECTED and schedules the grace-period dial.
+        wait_until(|| {
+            local.state_of(peer.id()) == sync_state::CONNECTED
+                && manager
+                    .sync_resolver
+                    .pending_ws_fallback_address(peer.id())
+                    .is_some()
+        })
+        .await;
+        assert!(!local_ws.sessions().is_connected(peer.id()));
+
+        // Simulate an OS network change mid-grace-window: the cancelled fallback peer must be
+        // immediately re-resolved and establish the reverse WebSocket without waiting 60s.
+        manager.fast_reconnect_disconnected();
+        wait_until(|| {
+            local_ws.sessions().is_connected(peer.id())
+                && peer_ws.sessions().is_connected(local.id())
+        })
+        .await;
+
+        manager.stop();
+        local_ws.sessions().stop().await;
+        peer_ws.sessions().stop().await;
+    }
 }
