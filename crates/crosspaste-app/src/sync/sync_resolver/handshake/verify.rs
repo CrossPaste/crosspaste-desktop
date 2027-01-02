@@ -153,6 +153,7 @@ impl SyncResolver {
                             e,
                         )
                     })??;
+                self.clear_peer(app_instance_id);
                 self.to_unverified(info, host, prefix).await
             }
             VerifyHeartbeatDecision::MarkIncompatible => {

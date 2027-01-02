@@ -89,8 +89,7 @@ impl SyncResolver {
         let app_instance_id = &info.app_instance_id;
         if !self.secure_store.exist_crypt_public_key(app_instance_id)? {
             tracing::info!("{app_instance_id} no public key");
-            self.clear_provisional_unverified_target(app_instance_id);
-            self.clear_unverified_observed_spki(app_instance_id);
+            self.clear_unverified_recovery(app_instance_id);
             return self
                 .update_connect_state_async(info, sync_state::DISCONNECTED)
                 .await;
@@ -108,9 +107,7 @@ impl SyncResolver {
                     .persist_authenticated_discovery_endpoint(info, endpoint)
                     .await?;
                 if state == sync_state::CONNECTED {
-                    self.clear_discovered_pin_mismatches(app_instance_id);
-                    self.clear_provisional_unverified_target(app_instance_id);
-                    self.clear_unverified_observed_spki(app_instance_id);
+                    self.clear_peer_recovery_state(app_instance_id);
                     if let Some(socket) = verified_ws
                         && !self.ws_sessions().is_connected(app_instance_id)
                     {
@@ -158,20 +155,19 @@ impl SyncResolver {
                                 e,
                             )
                         })??;
+                    self.clear_peer(app_instance_id);
                 } else {
                     tracing::warn!(
                         "ignoring unauthenticated heartbeat key mismatch for {app_instance_id} on provisional plaintext endpoint {host}:{}",
                         endpoint.port
                     );
+                    self.clear_unverified_recovery(app_instance_id);
                 }
-                self.clear_provisional_unverified_target(app_instance_id);
-                self.clear_unverified_observed_spki(app_instance_id);
                 self.update_connect_state_async(info, sync_state::DISCONNECTED)
                     .await
             }
             AuthenticateDecision::MarkIncompatible => {
-                self.clear_provisional_unverified_target(app_instance_id);
-                self.clear_unverified_observed_spki(app_instance_id);
+                self.clear_unverified_recovery(app_instance_id);
                 self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
                     .await
             }
@@ -197,8 +193,7 @@ impl SyncResolver {
                         return Ok(info.connect_state);
                     }
                 }
-                self.clear_provisional_unverified_target(app_instance_id);
-                self.clear_unverified_observed_spki(app_instance_id);
+                self.clear_unverified_recovery(app_instance_id);
                 self.update_connect_state_async(info, sync_state::DISCONNECTED)
                     .await
             }
@@ -255,9 +250,7 @@ impl SyncResolver {
                 let state = self
                     .update_connect_state_at_async(info, sync_state::CONNECTED, host, prefix)
                     .await?;
-                self.clear_discovered_pin_mismatches(app_instance_id);
-                self.clear_provisional_unverified_target(app_instance_id);
-                self.clear_unverified_observed_spki(app_instance_id);
+                self.clear_peer_recovery_state(app_instance_id);
                 self.attempt_websocket_upgrade(info, host);
                 Ok(state)
             }
@@ -273,6 +266,7 @@ impl SyncResolver {
                             e,
                         )
                     })??;
+                self.clear_peer(app_instance_id);
                 self.to_unverified(info, host, prefix).await
             }
             AuthenticateDecision::MarkIncompatible => {

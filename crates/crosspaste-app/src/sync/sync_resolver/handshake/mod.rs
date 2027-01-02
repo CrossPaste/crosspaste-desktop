@@ -182,8 +182,7 @@ impl SyncResolver {
             DiscoverOutcome::Unreachable {
                 persist_disconnected,
             } => {
-                self.clear_provisional_unverified_target(&info.app_instance_id);
-                self.clear_unverified_observed_spki(&info.app_instance_id);
+                self.clear_unverified_recovery(&info.app_instance_id);
                 if persist_disconnected {
                     tracing::info!(
                         "{} no reachable host, hostInfoList: {:?}",
@@ -199,8 +198,7 @@ impl SyncResolver {
                 let (endpoint, version_relation) =
                     discovered.expect("incompatible outcome carries discovered endpoint");
                 callback.update_version_relation(version_relation);
-                self.clear_provisional_unverified_target(&info.app_instance_id);
-                self.clear_unverified_observed_spki(&info.app_instance_id);
+                self.clear_unverified_recovery(&info.app_instance_id);
                 if log_change {
                     tracing::info!(
                         "{} version incompatible: {version_relation:?}",

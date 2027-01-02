@@ -63,8 +63,7 @@ impl SyncResolver {
                 let current_host = &current_target.host_info.host_address;
                 let current_port = current_target.port;
                 if self.is_self_endpoint(current_host, current_port) {
-                    self.clear_provisional_unverified_target(&info.app_instance_id);
-                    self.clear_unverified_observed_spki(&info.app_instance_id);
+                    self.clear_unverified_recovery(&info.app_instance_id);
                     return self
                         .update_connect_state_async(info, sync_state::DISCONNECTED)
                         .await;
@@ -88,8 +87,7 @@ impl SyncResolver {
                                 self.authenticate_endpoint(info, &current_target, callback)
                                     .await
                             } else {
-                                self.clear_provisional_unverified_target(&info.app_instance_id);
-                                self.clear_unverified_observed_spki(&info.app_instance_id);
+                                self.clear_unverified_recovery(&info.app_instance_id);
                                 if current_target.from_discovery {
                                     self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
                                         .await
@@ -104,8 +102,7 @@ impl SyncResolver {
                                 }
                             }
                         } else {
-                            self.clear_provisional_unverified_target(&info.app_instance_id);
-                            self.clear_unverified_observed_spki(&info.app_instance_id);
+                            self.clear_unverified_recovery(&info.app_instance_id);
                             self.update_connect_state_async(info, sync_state::DISCONNECTED)
                                 .await
                         }
@@ -166,8 +163,7 @@ impl SyncResolver {
                             self.note_telnet_v4_capability(&info.app_instance_id, &matched_result);
                             callback.update_version_relation(matched_result.version_relation);
                             let matched_prefix = Some(matched_host.network_prefix_length);
-                            self.clear_provisional_unverified_target(&info.app_instance_id);
-                            self.clear_unverified_observed_spki(&info.app_instance_id);
+                            self.clear_unverified_recovery(&info.app_instance_id);
                             return if matched_result.version_relation == VersionRelation::EqualTo {
                                 tracing::info!(
                                     "{} authentic pinned peer recovered on {}:{stored_port} while old host {current_host}:{current_port} had SPKI mismatch",
@@ -212,8 +208,7 @@ impl SyncResolver {
                                 self.authenticate_endpoint(info, &matched_ep, callback)
                                     .await
                             } else {
-                                self.clear_provisional_unverified_target(&info.app_instance_id);
-                                self.clear_unverified_observed_spki(&info.app_instance_id);
+                                self.clear_unverified_recovery(&info.app_instance_id);
                                 self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
                                     .await
                             };
@@ -259,8 +254,7 @@ impl SyncResolver {
                             .probe_unpinned_tls_identity(current_host, current_port, SLOW_TIMEOUT)
                             .await
                         else {
-                            self.clear_provisional_unverified_target(&info.app_instance_id);
-                            self.clear_unverified_observed_spki(&info.app_instance_id);
+                            self.clear_unverified_recovery(&info.app_instance_id);
                             return self
                                 .update_connect_state_async(info, sync_state::DISCONNECTED)
                                 .await;
@@ -327,8 +321,7 @@ impl SyncResolver {
                             }
                             PinMismatchIdentityVerdict::IncompatibleV4Peer(relation) => {
                                 callback.update_version_relation(relation);
-                                self.clear_provisional_unverified_target(&info.app_instance_id);
-                                self.clear_unverified_observed_spki(&info.app_instance_id);
+                                self.clear_unverified_recovery(&info.app_instance_id);
                                 if current_target.from_discovery {
                                     self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
                                         .await
@@ -351,8 +344,7 @@ impl SyncResolver {
                                         current_port,
                                     );
                                 }
-                                self.clear_provisional_unverified_target(&info.app_instance_id);
-                                self.clear_unverified_observed_spki(&info.app_instance_id);
+                                self.clear_unverified_recovery(&info.app_instance_id);
                                 self.update_connect_state_async(info, sync_state::DISCONNECTED)
                                     .await
                             }
@@ -362,8 +354,7 @@ impl SyncResolver {
                         // Current UNVERIFIED host is gone (e.g. moved networks back to the
                         // authentic pinned peer on a different IP): clear provisional target and
                         // run normal discovery so preserved credentials can reconnect automatically.
-                        self.clear_provisional_unverified_target(&info.app_instance_id);
-                        self.clear_unverified_observed_spki(&info.app_instance_id);
+                        self.clear_unverified_recovery(&info.app_instance_id);
                         self.discover_and_connect(info, callback).await
                     }
                 };
@@ -372,7 +363,7 @@ impl SyncResolver {
                 let prov_host = &provisional.host_info.host_address;
                 let prov_port = provisional.port;
                 if self.is_self_endpoint(prov_host, prov_port) {
-                    self.clear_provisional_unverified_target(&info.app_instance_id);
+                    self.clear_unverified_recovery(&info.app_instance_id);
                     return self
                         .update_connect_state_async(info, sync_state::DISCONNECTED)
                         .await;
@@ -414,7 +405,7 @@ impl SyncResolver {
                             )
                             .await;
                         if stored_verified {
-                            self.clear_provisional_unverified_target(&info.app_instance_id);
+                            self.clear_unverified_recovery(&info.app_instance_id);
                             let state = self
                                 .authenticate(
                                     info,
@@ -456,12 +447,12 @@ impl SyncResolver {
                     }
                     ResolveUnverifiedDecision::MarkIncompatible { relation } => {
                         callback.update_version_relation(relation);
-                        self.clear_provisional_unverified_target(&info.app_instance_id);
+                        self.clear_unverified_recovery(&info.app_instance_id);
                         self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
                             .await
                     }
                     ResolveUnverifiedDecision::MarkDisconnected { .. } => {
-                        self.clear_provisional_unverified_target(&info.app_instance_id);
+                        self.clear_unverified_recovery(&info.app_instance_id);
                         self.discover_and_connect(info, callback).await
                     }
                 };
@@ -481,8 +472,7 @@ impl SyncResolver {
                 .await;
         }
 
-        self.clear_provisional_unverified_target(&info.app_instance_id);
-        self.clear_unverified_observed_spki(&info.app_instance_id);
+        self.clear_unverified_recovery(&info.app_instance_id);
         let Some(host) = &info.connect_host_address else {
             return self
                 .update_connect_state_async(info, sync_state::DISCONNECTED)
