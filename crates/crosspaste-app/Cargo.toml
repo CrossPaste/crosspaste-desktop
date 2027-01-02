@@ -31,7 +31,7 @@ hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # This machine's interface addresses (also what mdns-sd uses). `link-local` keeps 169.254.x.x
 # addresses, which the JDK lists too (on a running interface; see `network_interface`).
-if-addrs = { version = "0.15", features = ["link-local"] }
+if-addrs = { version = "0.16", features = ["link-local"] }
 indexmap = { workspace = true }
 mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 # Plain HTTP on the LAN (`PasteClient` calls `.no_proxy()`) + HTTPS/proxy for web resources
