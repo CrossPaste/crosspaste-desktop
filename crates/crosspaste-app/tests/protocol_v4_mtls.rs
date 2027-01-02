@@ -1474,10 +1474,20 @@ async fn v4_to_legacy_v3_compat_and_seamless_upgrade_on_restart() {
     let node_b_v4 = node_b_v3.restart(true, b_port).await;
     assert_eq!(node_b_v4.app_info.max_transport_version, Some(4));
 
-    // Trigger reconnect on A (simulating discovery/heartbeat detecting B's v4 capability).
-    node_a
-        .sync_manager
-        .update_sync_info_and_reconnect(&node_b_v4.sync_info());
+    // Trigger authenticated reconnect on A (simulating manual add detecting B's v4 capability).
+    let b_sync_info = node_b_v4.sync_info();
+    let b_target = node_b_v4.host_port();
+    assert_eq!(
+        node_a
+            .sync_manager
+            .reconcile_paired_manual_endpoint(
+                &b_sync_info,
+                &b_target,
+                crosspaste_app::sync::sync_manager::ManualPairedTargetMode::AddOrReconnect,
+            )
+            .await,
+        crosspaste_app::sync::sync_manager::ManualPairedOutcome::AuthenticatedConnected
+    );
 
     // Zero-touch 2-Step Bootstrap automatically upgrades both sides to min_transport_version = 4.
     wait_until(
@@ -2044,10 +2054,20 @@ async fn simultaneous_upgrade_concurrent_bootstrap_and_disconnect_self_healing()
     let server_s = server_s.restart(true, 0).await;
     assert_eq!(server_s.min_transport_version(&client_c.id), 4);
 
-    // Client C discovers S's new endpoint after network recovery and reconnects.
-    client_c
-        .sync_manager
-        .update_sync_info_and_reconnect(&server_s.sync_info());
+    // Client C discovers S's new endpoint after network recovery and reconciles with auth.
+    let s_sync_info = server_s.sync_info();
+    let s_target = server_s.host_port();
+    assert_eq!(
+        client_c
+            .sync_manager
+            .reconcile_paired_manual_endpoint(
+                &s_sync_info,
+                &s_target,
+                crosspaste_app::sync::sync_manager::ManualPairedTargetMode::AddOrReconnect,
+            )
+            .await,
+        crosspaste_app::sync::sync_manager::ManualPairedOutcome::AuthenticatedConnected
+    );
 
     wait_until(
         TEST_TIMEOUT,

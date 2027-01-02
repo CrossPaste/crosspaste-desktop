@@ -322,6 +322,82 @@ LIMIT ?3",
         )
     }
 
+    /// Marks deleted, in batches, untagged loaded rows created at or before `clean_time` whose
+    /// `pasteType` is in `paste_types`, settling any pending sync receipts and queuing
+    /// `DELETE_PASTE_TASK` rows in the same transactions. Returns the marked paste row IDs.
+    pub fn mark_delete_by_clean_time_for_types(
+        &self,
+        clean_time: i64,
+        paste_types: &[i32],
+    ) -> Result<Vec<i64>> {
+        if paste_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT id
+FROM PasteDataEntity
+WHERE createTime <= ?1
+  AND pasteState = 1
+  AND pasteType IN {}
+  AND NOT EXISTS (
+      SELECT 1 FROM PasteTagEntity
+      WHERE PasteTagEntity.pasteId = PasteDataEntity.id
+  )
+ORDER BY createTime ASC
+LIMIT ?{}",
+            in_list(2, paste_types.len()),
+            2 + paste_types.len()
+        );
+        let mut query_params: Vec<i64> = Vec::with_capacity(paste_types.len() + 2);
+        query_params.push(clean_time);
+        query_params.extend(paste_types.iter().copied().map(i64::from));
+        query_params.push(MARK_DELETE_BATCH_NUM);
+
+        let mut marked_paste_ids = Vec::new();
+        loop {
+            let mut conn = self.database.write_connection();
+            let tx = immediate(&mut conn)?;
+            let ids: Vec<i64> = tx
+                .prepare(&sql)?
+                .query_map(params_from_iter(&query_params), |row| row.get(0))?
+                .collect::<Result<_>>()?;
+            if ids.is_empty() {
+                return Ok(marked_paste_ids);
+            }
+            mark_deleted_and_queue_tasks(&tx, &ids, true)?;
+            tx.commit()?;
+            marked_paste_ids.extend(ids);
+        }
+    }
+
+    /// Returns the earliest `createTime` among untagged `LOADED` rows whose `pasteType` is in
+    /// `paste_types`, or `None` when no matching rows exist. Used by `CleanScheduler` to arm an
+    /// exact deadline timer for short-lived text expiration without idle polling.
+    pub fn earliest_untagged_loaded_create_time_for_types(
+        &self,
+        paste_types: &[i32],
+    ) -> Result<Option<i64>> {
+        if paste_types.is_empty() {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT createTime
+FROM PasteDataEntity
+WHERE pasteState = 1
+  AND pasteType IN {}
+  AND NOT EXISTS (
+      SELECT 1 FROM PasteTagEntity
+      WHERE PasteTagEntity.pasteId = PasteDataEntity.id
+  )
+ORDER BY createTime ASC
+LIMIT 1",
+            in_list(1, paste_types.len())
+        );
+        let conn = self.database.read_connection()?;
+        conn.query_row(&sql, params_from_iter(paste_types), |row| row.get(0))
+            .optional()
+    }
+
     /// Kotlin `batchMarkDelete`: one transaction per batch of ids `query` selects, until it
     /// selects none. The query must not select rows already marked deleted.
     fn batch_mark_delete(

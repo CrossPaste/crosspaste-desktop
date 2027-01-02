@@ -92,6 +92,10 @@ internal sealed class TrayController
     public void InstallTrayIcon()
     {
         _trayIconAdded = Win32Interop.AddTrayIcon(_hwnd, TrayIconId, _trayTooltip);
+        if (!_trayIconAdded)
+        {
+            ShellLogger.Warn("TrayController", "Failed to add Windows system tray icon");
+        }
     }
 
     public void RemoveTrayIcon()

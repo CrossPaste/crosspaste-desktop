@@ -150,6 +150,9 @@ fn xvfb_gtk4_menus_css_and_submenus() {
     // 8. Validate `glib::idle_add_once` defers synchronous initial-snapshot callbacks without
     //    re-entering `RefCell::borrow_mut()` on the GTK/GLib main thread.
     assert_xvfb_glib_idle_add_once_defers_sync_plugins_attach_drain();
+
+    // 9. Validate Bubble Editor sets GTK4 window focus on `EditorTextView` upon opening.
+    crate::ui::bubble_editor::tests::assert_xvfb_bubble_editor_initial_focus();
 }
 
 fn assert_xvfb_search_window_focus_loss_and_popover_guard() {

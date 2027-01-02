@@ -241,17 +241,14 @@ impl AppHost {
         ));
         let universal_clipboard_task = app.pasteboard_service().map(|pasteboard_service| {
             let mut rx = pasteboard_service.subscribe_universal_clipboard();
-            let sync_manager = app.sync_manager().clone();
+            let devices_service = devices.clone();
             let center = notification_center.clone();
             let toasts = notifications.clone();
             let i18n = localization.clone();
             runtime
                 .spawn(async move {
                     let check_and_save = || {
-                        let has_apple_peer = sync_manager
-                            .get_sync_handlers()
-                            .values()
-                            .any(|handler| handler.current_sync_runtime_info().platform.is_apple());
+                        let has_apple_peer = devices_service.has_apple_peer();
                         handle_universal_clipboard_hint(&center, &toasts, &i18n, has_apple_peer);
                     };
                     if *rx.borrow_and_update() > 0 {
@@ -546,6 +543,11 @@ impl AppHost {
     where
         F: FnOnce() + Send + 'static,
     {
+        let _storage_guard = match self.storage_lifecycle_lock.try_read() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
         let guard = match self.service_host.try_read() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -582,6 +584,17 @@ impl AppHost {
     /// lifecycle operations, stops application services, closes SQLite, and releases `app.lock`.
     /// Safe to call more than once.
     pub fn shutdown(&self) {
+        // Cancel any in-flight process-plugin executions before waiting on
+        // `storage_lifecycle_lock.write()`, since `run_plugin_on_paste` holds a read guard across
+        // synchronous plugin execution and would otherwise delay shutdown until plugin timeout.
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(plugins) = plugins {
+            plugins.signal_cancel();
+        }
         let _storage_guard = self
             .storage_lifecycle_lock
             .write()

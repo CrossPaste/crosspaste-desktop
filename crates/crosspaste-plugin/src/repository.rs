@@ -11,13 +11,19 @@ use crosspaste_storage::plugin::{PluginApprovalRecord, PluginState, PluginStateD
 use tokio::sync::{Mutex, watch};
 
 use super::compatibility::{
-    PluginEnvironment, PluginProblem, check_plugin_compatibility, is_newer_plugin_version,
+    PluginEnvironment, PluginProblem, check_plugin_compatibility_for_source,
+    is_newer_plugin_version,
 };
-use super::executor::resolve_plugin_command;
+use super::executor::{
+    allows_macos_bundle_parent_traversal, is_symlink_or_reparse_point,
+    validate_plugin_command_boundary,
+};
 use super::manifest::{PluginManifest, PluginPlatform};
 use super::requirements::{find_missing_executables, plugin_extra_path_dirs};
 
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
+/// Hard byte cap for reading `manifest.json` during background repository scanning.
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// Environment variable overriding the read-only app-bundled plugins directory for local
 /// development and testing. Setting it to an empty string disables app-bundled discovery.
@@ -846,12 +852,30 @@ fn scan_directory_root(
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| {
-                // Skip hidden/internal directories (e.g. `.crosspaste-staging-*`, `.crosspaste-backup-*`, `.git`).
-                let is_hidden = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with('.'));
-                !is_hidden && std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+                let Some(file_name) = path.file_name() else {
+                    return false;
+                };
+                let Ok(meta) = std::fs::symlink_metadata(path) else {
+                    return false;
+                };
+                if is_symlink_or_reparse_point(&meta) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Ignoring symbolic link or reparse point in plugins directory"
+                    );
+                    return false;
+                }
+                if !meta.is_dir() {
+                    return false;
+                }
+                if !is_valid_plugin_directory_name(file_name) {
+                    tracing::warn!(
+                        name = %file_name.to_string_lossy(),
+                        "Ignoring hidden or abnormal plugin directory"
+                    );
+                    return false;
+                }
+                true
             })
             .collect(),
         Err(error) => {
@@ -879,15 +903,22 @@ fn scan_directory_root(
                     };
                 }
             };
+            let allow_bundle_parent_traversal =
+                allows_macos_bundle_parent_traversal(&directory, source);
             let mut problem = if !seen_ids.insert(manifest.id.clone()) {
                 Some(PluginProblem::DuplicateId(manifest.id.clone()))
             } else {
-                check_plugin_compatibility(&manifest, environment)
+                check_plugin_compatibility_for_source(
+                    &manifest,
+                    environment,
+                    allow_bundle_parent_traversal,
+                )
             };
             if problem.is_none()
                 && let Some(key) = platform_key
                 && let Some(platform) = manifest.platforms.get(key)
-                && let Err(reason) = resolve_plugin_command(&directory, &platform.command, source)
+                && let Err(reason) =
+                    validate_plugin_command_boundary(&directory, &platform.command, source)
             {
                 problem = Some(PluginProblem::InvalidManifest(reason));
             }
@@ -1105,9 +1136,18 @@ fn scan_plugins(
         .collect()
 }
 
+fn is_valid_plugin_directory_name(name: &std::ffi::OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    !text.is_empty() && !text.starts_with('.') && !text.chars().any(char::is_control)
+}
+
 fn read_manifest(directory: &Path) -> Result<PluginManifest, String> {
     let path = directory.join(MANIFEST_FILE_NAME);
-    let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let text =
+        crosspaste_core::file_utils::read_regular_file_to_string_bounded(&path, MAX_MANIFEST_BYTES)
+            .map_err(|error| error.to_string())?;
     serde_json::from_str(&text).map_err(|error| error.to_string())
 }
 
@@ -2135,6 +2175,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_accepts_macos_app_bundled_helper_traversal_but_rejects_user_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("CrossPaste.app/Contents");
+        let bundled_dir = contents.join("Resources/plugins");
+        let helper_bin = contents.join("Helpers/CrossMouse.app/Contents/MacOS/crossmouse");
+        std::fs::create_dir_all(helper_bin.parent().unwrap()).unwrap();
+        std::fs::write(&helper_bin, "#!/bin/sh\n").unwrap();
+        let helper_rel = "../../../Helpers/CrossMouse.app/Contents/MacOS/crossmouse";
+
+        write_service_plugin(
+            &bundled_dir,
+            "com.crosspaste.mouse",
+            "com.crosspaste.mouse",
+            "1.0.0",
+            &["devices.read"],
+            &[],
+            &[helper_rel],
+        );
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let bundled_repo = PluginRepository::with_requirement_checker(
+            desktop_mac_env(),
+            dao.clone(),
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        )
+        .with_app_bundled_plugins_dir(Some(bundled_dir));
+
+        let bundled_scanned = bundled_repo.reload().await;
+        assert_eq!(bundled_scanned.len(), 1);
+        assert_eq!(
+            bundled_scanned[0].problem, None,
+            "app-bundled macOS helper inside CrossPaste.app/Contents must remain runnable"
+        );
+        assert!(bundled_scanned[0].is_app_bundled());
+
+        // The exact same `..` helper path in user-installed plugins must still be rejected.
+        let user_plugins_dir = dir.path().join("plugins");
+        write_service_plugin(
+            &user_plugins_dir,
+            "com.example.escape",
+            "com.example.escape",
+            "1.0.0",
+            &["devices.read"],
+            &[],
+            &[helper_rel],
+        );
+        let user_repo = PluginRepository::with_requirement_checker(
+            desktop_mac_env(),
+            dao,
+            provider,
+            Arc::new(|_| Vec::new()),
+        );
+        let user_scanned = user_repo.reload().await;
+        assert_eq!(user_scanned.len(), 1);
+        assert!(matches!(
+            user_scanned[0].problem,
+            Some(PluginProblem::InvalidManifest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_manifest_is_rejected_without_loading_into_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        let huge_dir = plugins_dir.join("huge");
+        std::fs::create_dir_all(&huge_dir).unwrap();
+        let oversized = " ".repeat((MAX_MANIFEST_BYTES as usize) + 16);
+        std::fs::write(huge_dir.join(MANIFEST_FILE_NAME), oversized).unwrap();
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let repo = make_repo(dir.path(), dao, Arc::new(|_| Vec::new()));
+        let plugins = repo.reload().await;
+        assert_eq!(plugins.len(), 1);
+        assert!(plugins[0].manifest.is_none());
+        assert!(matches!(
+            plugins[0].problem,
+            Some(PluginProblem::InvalidManifest(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn user_copy_cannot_silently_inherit_app_bundled_approval_at_same_version() {
         let dir = tempfile::tempdir().unwrap();
         let user_plugins_dir = dir.path().join("plugins");
@@ -2334,5 +2461,103 @@ mod tests {
         let persisted = dao.get_by_id("com.crosspaste.mouse").unwrap().unwrap();
         assert_eq!(persisted.version, "0.2.0");
         assert_eq!(persisted.source, PluginState::SOURCE_APP_BUNDLED);
+    }
+
+    #[tokio::test]
+    async fn scanner_ignores_hidden_and_abnormal_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        write_plugin(
+            &plugins_dir,
+            "good",
+            "com.example.good",
+            "1.0.0",
+            &[],
+            "macos",
+        );
+        write_plugin(
+            &plugins_dir,
+            ".git",
+            "com.example.git",
+            "1.0.0",
+            &[],
+            "macos",
+        );
+        #[cfg(unix)]
+        {
+            write_plugin(
+                &plugins_dir,
+                "bad\nname",
+                "com.example.ctrl",
+                "1.0.0",
+                &[],
+                "macos",
+            );
+        }
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let repo = make_repo(dir.path(), dao, Arc::new(|_| Vec::new()));
+        let plugins = repo.reload().await;
+        let names: Vec<String> = plugins.iter().map(LocalPlugin::directory_name).collect();
+        assert_eq!(names, vec!["good"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scanner_rejects_symlink_plugin_dirs_symlink_manifests_and_fifo_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        let outside = dir.path().join("outside-plugin");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_manifest = outside.join(MANIFEST_FILE_NAME);
+        std::fs::write(
+            &outside_manifest,
+            r#"{
+              "id": "com.example.outside", "version": "1.0.0", "name": { "en": "Outside" },
+              "pasteTypes": ["text"], "runtime": "process", "output": "notification",
+              "platforms": { "macos": { "command": ["/bin/sh", "run.sh"] } }
+            }"#,
+        )
+        .unwrap();
+
+        // Symlinked plugin directory must be ignored completely.
+        std::os::unix::fs::symlink(&outside, plugins_dir.join("linked-dir")).unwrap();
+
+        // Regular directory with symlinked manifest.json must fail manifest loading.
+        let link_manifest_dir = plugins_dir.join("linked-manifest");
+        std::fs::create_dir_all(&link_manifest_dir).unwrap();
+        std::os::unix::fs::symlink(
+            &outside_manifest,
+            link_manifest_dir.join(MANIFEST_FILE_NAME),
+        )
+        .unwrap();
+
+        // Regular directory with FIFO manifest.json must fail without blocking.
+        let fifo_dir = plugins_dir.join("fifo-manifest");
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(fifo_dir.join(MANIFEST_FILE_NAME))
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let repo = make_repo(dir.path(), dao, Arc::new(|_| Vec::new()));
+        let plugins = repo.reload().await;
+
+        let names: Vec<String> = plugins.iter().map(LocalPlugin::directory_name).collect();
+        assert_eq!(names, vec!["fifo-manifest", "linked-manifest"]);
+        for plugin in &plugins {
+            assert!(plugin.manifest.is_none());
+            assert!(matches!(
+                plugin.problem,
+                Some(PluginProblem::InvalidManifest(_))
+            ));
+        }
     }
 }

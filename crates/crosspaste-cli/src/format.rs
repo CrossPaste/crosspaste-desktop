@@ -8,10 +8,10 @@ use std::io::{self, BufRead, IsTerminal};
 use std::path::Path;
 use std::process::Command;
 
-use crosspaste_core::time::now_epoch_millis;
 use unicode_width::UnicodeWidthChar;
 
-use crosspaste_app::cli::api::CliPasteSummaryDto;
+use crosspaste_cli_protocol::api::CliPasteSummaryDto;
+use crosspaste_cli_protocol::time::now_epoch_millis;
 
 /// Strips C0/C1 control characters and DEL so pasteboard-derived text can never inject terminal
 /// escape sequences.
@@ -236,47 +236,340 @@ pub fn resolve_device_id(input: &str, ids: &[String]) -> DeviceIdResolution {
     }
 }
 
-/// Reads a single line from stdin with terminal echo disabled (for pairing PIN entry).
-/// Returns `None` if hidden input cannot be guaranteed on an interactive terminal.
-pub fn read_line_no_echo() -> Option<String> {
-    #[cfg(unix)]
-    {
-        struct EchoGuard {
-            fd: i32,
-            orig: libc::termios,
+/// Outcome of reading a hidden line from stdin (for pairing PIN entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HiddenLineRead {
+    /// A line was read (trailing `\r` / `\n` stripped).
+    Line(String),
+    /// Reading was interrupted by `SIGINT` (`Ctrl+C`) after restoring terminal echo.
+    Interrupted,
+    /// Stdin reached EOF, could not disable terminal echo safely, or encountered an I/O error.
+    EofOrError,
+}
+
+#[cfg(unix)]
+mod unix_hidden_input {
+    use std::io;
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    use super::HiddenLineRead;
+
+    static ECHO_GUARD_LOCK: Mutex<()> = Mutex::new(());
+    static ECHO_RESTORE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static ECHO_SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
+    static ECHO_WAKE_PIPE: OnceLock<Option<(libc::c_int, libc::c_int)>> = OnceLock::new();
+    static ECHO_WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+    fn configure_pipe_fd(fd: libc::c_int) -> bool {
+        // SAFETY: `fd` is a valid descriptor freshly created by `libc::pipe`.
+        unsafe {
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            if fd_flags < 0 || libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) < 0 {
+                return false;
+            }
+            let status_flags = libc::fcntl(fd, libc::F_GETFL);
+            if status_flags < 0
+                || libc::fcntl(fd, libc::F_SETFL, status_flags | libc::O_NONBLOCK) < 0
+            {
+                return false;
+            }
         }
-        impl Drop for EchoGuard {
-            fn drop(&mut self) {
+        true
+    }
+
+    /// Creates a process-lifetime self-pipe so `SIGINT` wakes a blocked `poll` even if the
+    /// signal arrives between checking the flag and entering `poll` or is delivered to another
+    /// thread in the process. Because the pipe FDs are never closed, the async-signal handler
+    /// can never write to a recycled FD.
+    fn wake_pipe() -> Option<(libc::c_int, libc::c_int)> {
+        *ECHO_WAKE_PIPE.get_or_init(|| {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: `fds` is a valid 2-element array for `libc::pipe`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            if !configure_pipe_fd(fds[0]) || !configure_pipe_fd(fds[1]) {
                 unsafe {
-                    libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return None;
+            }
+            ECHO_WAKE_WRITE_FD.store(fds[1], Ordering::Release);
+            Some((fds[0], fds[1]))
+        })
+    }
+
+    fn drain_wake_pipe(read_fd: libc::c_int) {
+        if read_fd < 0 {
+            return;
+        }
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `read_fd` is a valid non-blocking pipe descriptor.
+            let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                continue;
+            }
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+
+    /// Restores only the `libc::ECHO` flag on `STDIN_FILENO` using async-signal-safe
+    /// `tcgetattr`/`tcsetattr` so unrelated terminal attributes changed between prompts are
+    /// never overwritten by a stale snapshot.
+    unsafe fn restore_stdin_echo_bit() -> bool {
+        // SAFETY: `tcgetattr` and `tcsetattr` are POSIX async-signal-safe.
+        unsafe {
+            let mut tio = MaybeUninit::<libc::termios>::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, tio.as_mut_ptr()) != 0 {
+                return false;
+            }
+            let mut tio = tio.assume_init();
+            tio.c_lflag |= libc::ECHO;
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio) == 0
+        }
+    }
+
+    extern "C" fn echo_signal_handler(sig: libc::c_int) {
+        // Async-signal-safe calls only: atomic loads/stores, tcgetattr, tcsetattr, write,
+        // sigaction, sigemptyset, sigaddset, pthread_sigmask, raise.
+        if ECHO_RESTORE_ACTIVE.load(Ordering::Acquire) {
+            // SAFETY: `restore_stdin_echo_bit` only invokes POSIX async-signal-safe functions.
+            unsafe {
+                let _ = restore_stdin_echo_bit();
+            }
+        }
+        if sig == libc::SIGINT {
+            ECHO_SIGINT_RECEIVED.store(true, Ordering::Release);
+            let wake_fd = ECHO_WAKE_WRITE_FD.load(Ordering::Acquire);
+            if wake_fd >= 0 {
+                let byte = 1u8;
+                // SAFETY: `wake_fd` is a process-lifetime non-blocking pipe write end.
+                unsafe {
+                    let _ = libc::write(wake_fd, (&byte as *const u8).cast(), 1);
                 }
             }
+            return;
         }
+        // For SIGTERM / SIGHUP: echo has already been restored; reset to default disposition,
+        // unblock the signal, and re-raise so the process terminates with the original signal.
+        unsafe {
+            let mut dfl: libc::sigaction = std::mem::zeroed();
+            dfl.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut dfl.sa_mask);
+            dfl.sa_flags = 0;
+            libc::sigaction(sig, &dfl, std::ptr::null_mut());
 
-        let _guard = if io::stdin().is_terminal() {
-            let mut termios = std::mem::MaybeUninit::<libc::termios>::zeroed();
-            let fd = libc::STDIN_FILENO;
-            if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
-                eprintln!("Error: unable to disable terminal echo for hidden PIN input.");
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, sig);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+
+            libc::raise(sig);
+        }
+    }
+
+    unsafe fn install_signal_handler(sig: libc::c_int) -> Option<libc::sigaction> {
+        // SAFETY: Caller ensures `sig` is a valid catchable POSIX signal.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
                 return None;
             }
-            let orig = unsafe { termios.assume_init() };
-            let mut hidden = orig;
-            hidden.c_lflag &= !libc::ECHO;
-            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } != 0 {
-                eprintln!("Error: unable to disable terminal echo for hidden PIN input.");
+            if old.sa_sigaction == libc::SIG_IGN {
                 return None;
             }
-            Some(EchoGuard { fd, orig })
-        } else {
-            None
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = echo_signal_handler as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut new.sa_mask);
+            libc::sigaddset(&mut new.sa_mask, libc::SIGINT);
+            libc::sigaddset(&mut new.sa_mask, libc::SIGTERM);
+            libc::sigaddset(&mut new.sa_mask, libc::SIGHUP);
+            // Omit `SA_RESTART` so blocking `poll`/`read` returns `EINTR` immediately.
+            new.sa_flags = 0;
+            if libc::sigaction(sig, &new, &mut old) != 0 {
+                return None;
+            }
+            Some(old)
+        }
+    }
+
+    struct EchoGuard {
+        orig: libc::termios,
+        echo_disabled: bool,
+        prev_sigint: Option<libc::sigaction>,
+        prev_sigterm: Option<libc::sigaction>,
+        prev_sighup: Option<libc::sigaction>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            if self.echo_disabled {
+                unsafe {
+                    if !restore_stdin_echo_bit() {
+                        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
+                    }
+                }
+            }
+            for (sig, prev) in [
+                (libc::SIGINT, self.prev_sigint),
+                (libc::SIGTERM, self.prev_sigterm),
+                (libc::SIGHUP, self.prev_sighup),
+            ] {
+                if let Some(old) = prev {
+                    unsafe {
+                        libc::sigaction(sig, &old, std::ptr::null_mut());
+                    }
+                }
+            }
+            ECHO_RESTORE_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+
+    pub(super) fn read_line_no_echo_tty() -> HiddenLineRead {
+        let lock = ECHO_GUARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut termios = MaybeUninit::<libc::termios>::zeroed();
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, termios.as_mut_ptr()) } != 0 {
+            eprintln!("Error: unable to disable terminal echo for hidden PIN input.");
+            return HiddenLineRead::EofOrError;
+        }
+        let orig = unsafe { termios.assume_init() };
+        let had_echo = (orig.c_lflag & libc::ECHO) != 0;
+
+        let wake_read_fd = wake_pipe().map(|(read_fd, _)| read_fd).unwrap_or(-1);
+        drain_wake_pipe(wake_read_fd);
+        ECHO_SIGINT_RECEIVED.store(false, Ordering::Release);
+        ECHO_RESTORE_ACTIVE.store(had_echo, Ordering::Release);
+
+        // Install signal handlers before clearing `ECHO` so there is no window where a signal
+        // can terminate the process while echo is disabled.
+        let (prev_sigint, prev_sigterm, prev_sighup) = unsafe {
+            (
+                install_signal_handler(libc::SIGINT),
+                install_signal_handler(libc::SIGTERM),
+                install_signal_handler(libc::SIGHUP),
+            )
+        };
+        let mut guard = EchoGuard {
+            orig,
+            echo_disabled: false,
+            prev_sigint,
+            prev_sigterm,
+            prev_sighup,
+            _lock: lock,
         };
 
+        if ECHO_SIGINT_RECEIVED.load(Ordering::Acquire) {
+            return HiddenLineRead::Interrupted;
+        }
+
+        if had_echo {
+            let mut hidden = orig;
+            hidden.c_lflag &= !libc::ECHO;
+            if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) } != 0 {
+                eprintln!("Error: unable to disable terminal echo for hidden PIN input.");
+                return HiddenLineRead::EofOrError;
+            }
+            guard.echo_disabled = true;
+        }
+
+        let mut bytes = Vec::new();
+        let nfds: libc::nfds_t = if wake_read_fd >= 0 { 2 } else { 1 };
+        loop {
+            if ECHO_SIGINT_RECEIVED.load(Ordering::Acquire) {
+                return HiddenLineRead::Interrupted;
+            }
+            let mut pfds = [
+                libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, -1) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    if ECHO_SIGINT_RECEIVED.load(Ordering::Acquire) {
+                        return HiddenLineRead::Interrupted;
+                    }
+                    continue;
+                }
+                return HiddenLineRead::EofOrError;
+            }
+            if wake_read_fd >= 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+                drain_wake_pipe(wake_read_fd);
+                if ECHO_SIGINT_RECEIVED.load(Ordering::Acquire) {
+                    return HiddenLineRead::Interrupted;
+                }
+            }
+            if pfds[0].revents == 0 {
+                continue;
+            }
+            let mut byte = 0u8;
+            let n = unsafe { libc::read(libc::STDIN_FILENO, (&mut byte as *mut u8).cast(), 1) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    if ECHO_SIGINT_RECEIVED.load(Ordering::Acquire) {
+                        return HiddenLineRead::Interrupted;
+                    }
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    continue;
+                }
+                return HiddenLineRead::EofOrError;
+            }
+            if n == 0 {
+                if bytes.is_empty() {
+                    return HiddenLineRead::EofOrError;
+                }
+                break;
+            }
+            if byte == b'\n' {
+                break;
+            }
+            bytes.push(byte);
+        }
+
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+        match String::from_utf8(bytes) {
+            Ok(line) => HiddenLineRead::Line(line),
+            Err(_) => HiddenLineRead::EofOrError,
+        }
+    }
+}
+
+/// Reads a single line from stdin with terminal echo disabled (for pairing PIN entry).
+/// Returns [`HiddenLineRead::EofOrError`] if hidden input cannot be guaranteed on an interactive
+/// terminal, or [`HiddenLineRead::Interrupted`] when cancelled via `Ctrl+C` (`SIGINT`) after
+/// restoring terminal echo.
+pub fn read_line_no_echo() -> HiddenLineRead {
+    #[cfg(unix)]
+    {
+        if io::stdin().is_terminal() {
+            return unix_hidden_input::read_line_no_echo_tty();
+        }
         let mut line = String::new();
         let stdin = io::stdin();
         match stdin.lock().read_line(&mut line) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
+            Ok(0) | Err(_) => HiddenLineRead::EofOrError,
+            Ok(_) => HiddenLineRead::Line(line.trim_end_matches(['\r', '\n']).to_owned()),
         }
     }
     #[cfg(windows)]
@@ -370,7 +663,7 @@ pub fn read_line_no_echo() -> Option<String> {
                 if unsafe { SetConsoleCtrlHandler(Some(restore_console_echo_on_ctrl), 1) } == 0 {
                     ACTIVE_CONSOLE_RESTORE.store(false, Ordering::Release);
                     eprintln!("Error: unable to protect console echo restore handler.");
-                    return None;
+                    return HiddenLineRead::EofOrError;
                 }
                 if unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) } == 0 {
                     ACTIVE_CONSOLE_RESTORE.store(false, Ordering::Release);
@@ -378,7 +671,7 @@ pub fn read_line_no_echo() -> Option<String> {
                         let _ = SetConsoleCtrlHandler(Some(restore_console_echo_on_ctrl), 0);
                     }
                     eprintln!("Error: unable to disable console echo for hidden PIN input.");
-                    return None;
+                    return HiddenLineRead::EofOrError;
                 }
                 Some(WindowsEchoGuard::NativeConsole { handle, orig_mode })
             } else {
@@ -403,7 +696,7 @@ pub fn read_line_no_echo() -> Option<String> {
                         }
                     }
                     eprintln!("Error: unable to disable terminal echo for hidden PIN input.");
-                    return None;
+                    return HiddenLineRead::EofOrError;
                 }
                 Some(WindowsEchoGuard::SttyPty)
             }
@@ -414,14 +707,14 @@ pub fn read_line_no_echo() -> Option<String> {
         let mut line = String::new();
         let stdin = io::stdin();
         match stdin.lock().read_line(&mut line) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
+            Ok(0) | Err(_) => HiddenLineRead::EofOrError,
+            Ok(_) => HiddenLineRead::Line(line.trim_end_matches(['\r', '\n']).to_owned()),
         }
     }
     #[cfg(not(any(unix, windows)))]
     {
         eprintln!("Error: hidden PIN input is not supported on this platform.");
-        None
+        HiddenLineRead::EofOrError
     }
 }
 

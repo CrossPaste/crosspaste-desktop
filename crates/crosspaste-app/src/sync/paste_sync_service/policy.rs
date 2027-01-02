@@ -9,22 +9,22 @@ use std::time::Duration;
 
 use crosspaste_core::dto::sync::HostInfo;
 use crosspaste_core::exception::StandardErrorCode as Code;
-use crosspaste_core::paste::{PasteData, PasteItem};
+use crosspaste_core::paste::PasteData;
 use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
 use sha2::{Digest, Sha256};
 
 use crate::net::client_api::{ClientApiError, ClientApiResult};
-use crate::net::sync_api::VersionRelation;
 use crate::net::ws::is_ws_payload_too_large;
 use crate::net::{HostAndPort, normalize_routable_ipv4};
+use crate::sync::target_planner::SyncTargetPlanner;
 
 const RECENT_RECEIPT_LIMIT: usize = 4096;
 
 /// A numbered delivery and a digest of its wire payload. Peers can reuse an ID for new
 /// content, so only an identical payload under the same ID counts as a retry.
-pub(super) type Receipt = (String, i64, [u8; 32]);
+pub(in crate::sync) type Receipt = (String, i64, [u8; 32]);
 
-pub(super) fn compute_receipt(paste: &PasteData) -> Option<Receipt> {
+pub(in crate::sync) fn compute_receipt(paste: &PasteData) -> Option<Receipt> {
     if paste.id <= 0 {
         return None;
     }
@@ -38,17 +38,17 @@ pub(super) fn compute_receipt(paste: &PasteData) -> Option<Receipt> {
 
 /// Bounded FIFO deduplication ring of recently received live paste deliveries.
 #[derive(Default)]
-pub(super) struct RecentReceipts {
+pub(in crate::sync) struct RecentReceipts {
     order: VecDeque<Receipt>,
     ids: HashSet<Receipt>,
 }
 
 impl RecentReceipts {
-    pub(super) fn contains(&self, receipt: &Receipt) -> bool {
+    pub(in crate::sync) fn contains(&self, receipt: &Receipt) -> bool {
         self.ids.contains(receipt)
     }
 
-    pub(super) fn insert(&mut self, receipt: Receipt) {
+    pub(in crate::sync) fn insert(&mut self, receipt: Receipt) {
         if self.ids.insert(receipt.clone()) {
             self.order.push_back(receipt);
         }
@@ -61,7 +61,7 @@ impl RecentReceipts {
 }
 
 /// Normalizes and bounds incoming relay-seen peer IDs.
-pub(super) fn sanitize_relay_seen<'a>(
+pub(in crate::sync) fn sanitize_relay_seen<'a>(
     seen: impl Iterator<Item = &'a str>,
     max_relay_ids: usize,
 ) -> BTreeSet<String> {
@@ -74,7 +74,9 @@ pub(super) fn sanitize_relay_seen<'a>(
 
 /// Evaluates whether a duplicate live delivery from `peer` should still be acknowledged or refused
 /// according to the peer's current `allow_receive` flag.
-pub(super) fn evaluate_duplicate_receive_peer(peer: Option<&SyncRuntimeInfo>) -> Result<(), Code> {
+pub(in crate::sync) fn evaluate_duplicate_receive_peer(
+    peer: Option<&SyncRuntimeInfo>,
+) -> Result<(), Code> {
     match peer {
         Some(info) if info.allow_receive => Ok(()),
         Some(_) => Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER),
@@ -177,45 +179,6 @@ pub(super) enum RelayHostResolutionPlan {
     },
 }
 
-pub(super) fn is_eligible_local_target(
-    local_id: &str,
-    info: &SyncRuntimeInfo,
-    version_relation: VersionRelation,
-    is_file: bool,
-    allowed: Option<&HashSet<String>>,
-) -> bool {
-    if info.app_instance_id == local_id {
-        return false;
-    }
-    if allowed.is_some_and(|targets| !targets.contains(&info.app_instance_id)) {
-        return false;
-    }
-    if !info.allow_send
-        || info.connect_state != sync_state::CONNECTED
-        || version_relation != VersionRelation::EqualTo
-    {
-        return false;
-    }
-    // Desktop-to-extension file sends are post-first-release work.
-    if info.platform.is_extension() && is_file {
-        return false;
-    }
-    true
-}
-
-/// Builds the `X-CrossPaste-Relay-Seen` peer list for a local fan-out round, returning `None`
-/// if it exceeds `max_relay_ids`.
-pub(super) fn build_local_seen_set<'a>(
-    local_id: &str,
-    pending_peer_ids: impl Iterator<Item = &'a str>,
-    max_relay_ids: usize,
-) -> Option<Vec<String>> {
-    let mut seen = BTreeSet::new();
-    seen.insert(local_id.to_owned());
-    seen.extend(pending_peer_ids.map(str::to_owned));
-    (seen.len() <= max_relay_ids).then(|| seen.into_iter().collect())
-}
-
 /// Evaluates delivery results for a local fan-out attempt and computes the next retry delay and
 /// retriable peer subset.
 pub(super) fn evaluate_local_batch_results(
@@ -242,37 +205,6 @@ pub(super) fn evaluate_local_batch_results(
     }
 }
 
-/// Validates direct `send_local` preconditions before routing the paste.
-///
-/// Explicit manual sends (`send_local`) override auto-sync content-type and file-size settings;
-/// per-device `allow_send` is still enforced downstream by [`select_delivery_route`].
-pub(super) fn validate_send_local_request<'a>(
-    paste: Option<&'a PasteData>,
-    peer: Option<&'a SyncRuntimeInfo>,
-) -> Result<(&'a PasteData, &'a SyncRuntimeInfo), Code> {
-    let peer = peer.ok_or(Code::NOT_FOUND_APP_INSTANCE_ID)?;
-    let paste = paste
-        .filter(|paste| !paste.remote)
-        .ok_or(Code::SYNC_PASTE_NOT_FOUND_DATA)?;
-    if paste.is_file_type()
-        || paste
-            .appear_items()
-            .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
-    {
-        return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
-    }
-    Ok((paste, peer))
-}
-
-pub(super) fn http_address(peer: &SyncRuntimeInfo) -> Option<HostAndPort> {
-    let port = u16::try_from(peer.port).ok().filter(|&port| port > 0)?;
-    let host = peer
-        .connect_host_address
-        .as_deref()
-        .filter(|host| !host.is_empty())?;
-    Some(HostAndPort::new(host, port))
-}
-
 /// Selects the outbound transport route for sending a paste to `peer`.
 pub(super) fn select_delivery_route(
     paste_is_remote: bool,
@@ -291,7 +223,7 @@ pub(super) fn select_delivery_route(
         if is_extension {
             return DeliveryRoute::Reject(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
         }
-        let Some(address) = http_address(peer) else {
+        let Some(address) = SyncTargetPlanner::http_address(peer) else {
             return DeliveryRoute::Reject(Code::CANT_GET_SYNC_ADDRESS);
         };
         if !has_file_push {
@@ -299,7 +231,7 @@ pub(super) fn select_delivery_route(
         }
         return DeliveryRoute::FilePush { address };
     }
-    if !is_extension && let Some(address) = http_address(peer) {
+    if !is_extension && let Some(address) = SyncTargetPlanner::http_address(peer) {
         return DeliveryRoute::HttpWithWsFallback { address };
     }
     DeliveryRoute::WebSocketDirect { is_extension }
@@ -390,57 +322,8 @@ pub(super) fn is_non_retriable(error: &ClientApiError) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Cross-subnet relay policy
+// Cross-subnet relay host resolution policy
 // ---------------------------------------------------------------------------
-
-pub(super) fn is_eligible_relay_candidate(
-    local_id: &str,
-    source_id: &str,
-    peer: &SyncRuntimeInfo,
-    relay_seen: &BTreeSet<String>,
-    paste_is_file: bool,
-    version_relation: Option<VersionRelation>,
-) -> bool {
-    peer.app_instance_id != local_id
-        && peer.app_instance_id != source_id
-        && !relay_seen.contains(&peer.app_instance_id)
-        && peer.allow_send
-        && peer.connect_state == sync_state::CONNECTED
-        && !(paste_is_file && peer.platform.is_extension())
-        && version_relation == Some(VersionRelation::EqualTo)
-}
-
-/// Whether a paste arriving from `source` should be relayed to `target` (always allowed when
-/// either endpoint is an extension; otherwise only across different subnets).
-pub(super) fn should_relay_to_peer(
-    source_is_extension: bool,
-    target_is_extension: bool,
-    source_host: Option<&HostInfo>,
-    target_host: Option<&HostInfo>,
-) -> bool {
-    if source_is_extension || target_is_extension {
-        return true;
-    }
-    match (source_host, target_host) {
-        (Some(src), Some(dst)) => !src.filter(&dst.host_address),
-        _ => false,
-    }
-}
-
-/// Builds the outgoing relay-seen hop list, returning `None` if adding this hop or its targets
-/// would exceed `max_relay_ids` (truncating would forget earlier hops and risk loops).
-pub(super) fn build_relay_seen_set(
-    mut seen: BTreeSet<String>,
-    local_id: &str,
-    source_id: &str,
-    target_ids: impl Iterator<Item = String>,
-    max_relay_ids: usize,
-) -> Option<Vec<String>> {
-    seen.insert(local_id.to_owned());
-    seen.insert(source_id.to_owned());
-    seen.extend(target_ids);
-    (seen.len() <= max_relay_ids).then(|| seen.into_iter().collect())
-}
 
 fn match_advertised_host_or_slash32(info: &SyncRuntimeInfo, ip: String) -> HostInfo {
     if let Some(matched) = info
@@ -742,18 +625,20 @@ mod tests {
             host_address: "10.0.0.9".into(),
             last_seen: 0,
         };
-        assert!(!should_relay_to_peer(
+        assert!(!crate::sync::target_planner::should_relay_to_peer(
             false,
             false,
             Some(&src),
             Some(&same_sub)
         ));
-        assert!(should_relay_to_peer(
+        assert!(crate::sync::target_planner::should_relay_to_peer(
             false,
             false,
             Some(&src),
             Some(&other_sub)
         ));
-        assert!(should_relay_to_peer(true, false, None, None));
+        assert!(crate::sync::target_planner::should_relay_to_peer(
+            true, false, None, None
+        ));
     }
 }

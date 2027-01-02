@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crosspaste_app::clean::CLEAN_TIME_OPTIONS;
+use crosspaste_app::clean::{
+    CLEAN_TIME_OPTIONS, TEXT_RETENTION_OPTIONS, text_retention_options_for_value,
+};
 use crosspaste_app::paste::export_import::{
     PasteExportOutcome, PasteExportRequest, PasteImportOutcome,
 };
@@ -36,6 +38,42 @@ pub fn clean_time_options() -> Vec<CleanTimeOptionViewModel> {
         .map(|opt| CleanTimeOptionViewModel {
             index: opt.index,
             days: opt.days,
+            quantity: opt.quantity,
+            unit_key: opt.unit_key.to_owned(),
+        })
+        .collect()
+}
+
+/// One retention-period option for text expiration cleanup (`0` = Forever / disabled).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextRetentionOptionViewModel {
+    pub minutes: i32,
+    pub quantity: i32,
+    pub unit_key: String,
+}
+
+/// Returns all standard text retention presets (`Forever`, 1–30 minutes, 1 hour, 1 day, 1 week,
+/// 1 month, 1 year) in ascending duration order.
+pub fn text_retention_options() -> Vec<TextRetentionOptionViewModel> {
+    TEXT_RETENTION_OPTIONS
+        .iter()
+        .map(|opt| TextRetentionOptionViewModel {
+            minutes: opt.minutes,
+            quantity: opt.quantity,
+            unit_key: opt.unit_key.to_owned(),
+        })
+        .collect()
+}
+
+/// Returns [`text_retention_options`] plus a sorted synthetic entry when `selected_minutes` is a
+/// positive custom CLI-configured value not present in the standard preset list.
+pub fn text_retention_options_for_selection(
+    selected_minutes: i32,
+) -> Vec<TextRetentionOptionViewModel> {
+    text_retention_options_for_value(selected_minutes)
+        .into_iter()
+        .map(|opt| TextRetentionOptionViewModel {
+            minutes: opt.minutes,
             quantity: opt.quantity,
             unit_key: opt.unit_key.to_owned(),
         })
@@ -203,6 +241,12 @@ impl StorageTransferCoordinator {
             export_dir: PathBuf::from(request.export_dir),
         };
 
+        tracing::info!(
+            export_dir = %core_request.export_dir.display(),
+            only_tagged = core_request.only_tagged,
+            type_count = core_request.types.len(),
+            "Starting clipboard history export"
+        );
         let outcome = paste_service.export_pastes(&core_request, |progress| {
             if let Some(ref cb) = listener {
                 cb.on_progress(progress);
@@ -214,6 +258,7 @@ impl StorageTransferCoordinator {
                 file_name,
                 exported_count,
             } => {
+                tracing::info!(file_name = %file_name, exported_count, "Clipboard export succeeded");
                 let title = self.localization.translate("export_successful", &[]);
                 self.notifications.send(
                     title,
@@ -253,6 +298,7 @@ impl StorageTransferCoordinator {
                 Ok(ExportResult::Empty)
             }
             PasteExportOutcome::Failed { message } => {
+                tracing::warn!(error = %message, "Clipboard export failed");
                 let title = self.localization.translate("export_fail", &[]);
                 self.notifications.send(
                     title,
@@ -282,6 +328,7 @@ impl StorageTransferCoordinator {
         }
         let _guard = FlagReset(&self.import_running);
 
+        tracing::info!(archive_path, "Starting clipboard history import");
         let outcome =
             paste_service.import_pastes(PathBuf::from(archive_path).as_path(), |progress| {
                 if let Some(ref cb) = listener {
@@ -294,6 +341,7 @@ impl StorageTransferCoordinator {
                 success_count,
                 total_count,
             } => {
+                tracing::info!(success_count, total_count, "Clipboard import completed");
                 if success_count > 0 && success_count < total_count {
                     let title = self.localization.translate("import_partial", &[]);
                     self.notifications.send(
@@ -333,6 +381,7 @@ impl StorageTransferCoordinator {
                 })
             }
             PasteImportOutcome::Failed { message } => {
+                tracing::warn!(archive_path, error = %message, "Clipboard import failed");
                 let title = self.localization.translate("import_fail", &[]);
                 self.notifications.send(
                     title,

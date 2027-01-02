@@ -104,14 +104,8 @@ impl ProcessPluginExecutor {
             });
         }
 
-        let resolved = resolve_plugin_command(directory, command, source)
-            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason))?;
-        let Some((program, args)) = resolved.split_first() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "plugin command is empty",
-            ));
-        };
+        require_real_plugin_directory(directory)?;
+        let resolved = resolve_plugin_command_spec(directory, command, source)?;
 
         let mut env: HashMap<String, String> = std::env::vars().collect();
         configure_plugin_environment(
@@ -122,8 +116,12 @@ impl ProcessPluginExecutor {
             &self.extra_path_dirs,
         );
 
-        let mut cmd = Command::new(program);
-        cmd.args(args)
+        let mut cmd = Command::new(&resolved.program);
+        #[cfg(unix)]
+        if let Some(arg0) = &resolved.invocation_arg0 {
+            cmd.arg0(arg0);
+        }
+        cmd.args(&resolved.args)
             .current_dir(directory)
             .env_clear()
             .envs(env)
@@ -398,6 +396,12 @@ pub(crate) fn macos_app_bundle_contents_root(directory: &Path) -> Option<PathBuf
     }
 }
 
+/// Returns `true` when `directory` + `source` qualifies for macOS Apple TN2206 app-bundle helper
+/// parent traversal (confined strictly inside `<Bundle>.app/Contents`).
+pub(crate) fn allows_macos_bundle_parent_traversal(directory: &Path, source: PluginSource) -> bool {
+    source == PluginSource::AppBundled && macos_app_bundle_contents_root(directory).is_some()
+}
+
 /// Returns the containment boundary that relative executable commands from `directory` must stay
 /// strictly inside.
 ///
@@ -449,88 +453,247 @@ fn build_lexical_path(prefix_and_root: &[Component<'_>], normals: &[String]) -> 
     out
 }
 
-fn is_absolute_executable(executable: &str) -> bool {
-    let bytes = executable.as_bytes();
-    let is_windows_drive_or_unc = executable.starts_with("\\\\")
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
-    Path::new(executable).is_absolute() || executable.starts_with('/') || is_windows_drive_or_unc
+fn resolve_lexical_relative_path(
+    directory: &Path,
+    segments: &[String],
+    allowed_root: &Path,
+    executable_display: &str,
+) -> Result<PathBuf, String> {
+    let (root_prefix, root_normals) = normalize_lexical_base(allowed_root)?;
+    let (dir_prefix, mut candidate_normals) = normalize_lexical_base(directory)?;
+    if root_prefix != dir_prefix {
+        return Err("plugin directory root mismatch".to_owned());
+    }
+    for segment in segments {
+        if segment == ".." {
+            if candidate_normals.pop().is_none() {
+                return Err(format!(
+                    "relative plugin command '{executable_display}' traverses above filesystem root"
+                ));
+            }
+        } else {
+            candidate_normals.push(segment.clone());
+        }
+    }
+    let lexical_within = candidate_normals.len() > root_normals.len()
+        && candidate_normals
+            .iter()
+            .zip(root_normals.iter())
+            .all(|(c, r)| {
+                if cfg!(any(windows, target_os = "macos")) {
+                    c.eq_ignore_ascii_case(r)
+                } else {
+                    c == r
+                }
+            });
+    if !lexical_within {
+        return Err(format!(
+            "relative plugin command '{executable_display}' escapes allowed root '{}'",
+            allowed_root.display()
+        ));
+    }
+    Ok(build_lexical_path(&dir_prefix, &candidate_normals))
 }
 
-/// Resolves `command` for a plugin in `directory`, validating that any relative executable path
-/// containing a path separator (`./tool`, `bin\tool.exe`, or macOS bundle-internal
-/// `../../../Helpers/CrossMouse.app/Contents/MacOS/crossmouse`) stays strictly inside
-/// [`allowed_command_root`] both lexically and after symlink resolution.
-///
-/// Bare names (`powershell`) keep OS `PATH` lookup; absolute paths (`/bin/sh`) are left for the
-/// OS to resolve; arguments resolve through the plugin's working directory.
-pub fn resolve_plugin_command(
-    directory: &Path,
-    command: &[String],
-    source: PluginSource,
-) -> Result<Vec<String>, String> {
-    let Some((executable, rest)) = command.split_first() else {
-        return Ok(Vec::new());
-    };
-    if executable.trim().is_empty() || executable.contains('\0') {
-        return Err("plugin command executable is empty or contains NUL".to_owned());
+/// Lexical classification of a manifest's `command[0]` executable string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CommandExecutableKind {
+    /// Bare executable name resolved on `PATH` (e.g. `python3`, `powershell`).
+    Bare,
+    /// Absolute POSIX path (e.g. `/usr/bin/osascript`, `/bin/sh`).
+    AbsoluteUnix,
+    /// Absolute Windows drive path (e.g. `C:\Windows\System32\cmd.exe`).
+    AbsoluteWindows,
+    /// Normalized relative path segments (may include `".."` only when macOS app-bundle helper
+    /// traversal is explicitly enabled).
+    Relative(Vec<String>),
+}
+
+/// Validates and classifies `executable` (`command[0]`) lexically so both manifest validation and
+/// execution enforce the exact same boundary:
+/// - Rejects empty/blank strings, leading/trailing whitespace, control characters, `.`/`..`,
+///   any `..` traversal segment, UNC/device/double-slash paths (`\\...`, `//...`), Windows
+///   rooted-relative (`\...`) and drive-relative (`C:foo`) paths, trailing separators, and
+///   colons outside a Windows drive prefix.
+/// - Preserves bare `PATH` commands, local absolute paths, and clean relative paths inside the
+///   plugin directory.
+pub(crate) fn classify_command_executable_with_options(
+    executable: &str,
+    allow_parent_traversal: bool,
+) -> Result<CommandExecutableKind, String> {
+    if executable.is_empty() || executable.trim().is_empty() {
+        return Err("command executable is empty".to_owned());
     }
-    let is_relative_path = !is_absolute_executable(executable)
-        && (executable.contains('/') || executable.contains('\\'));
-    let resolved = if is_relative_path {
-        let allowed_root = allowed_command_root(directory, source);
-        let (root_prefix, root_normals) = normalize_lexical_base(&allowed_root)?;
-        let (dir_prefix, mut candidate_normals) = normalize_lexical_base(directory)?;
-        if root_prefix != dir_prefix {
-            return Err("plugin directory root mismatch".to_owned());
+    if executable.trim() != executable {
+        return Err("command executable must not have leading or trailing whitespace".to_owned());
+    }
+    if executable.chars().any(char::is_control) {
+        return Err("command executable must not contain control characters".to_owned());
+    }
+    if executable.starts_with("\\\\") || executable.starts_with("//") {
+        return Err("UNC and device paths are not allowed as command executable".to_owned());
+    }
+
+    let bytes = executable.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if has_drive_prefix {
+        if !bytes.get(2).is_some_and(|b| *b == b'\\' || *b == b'/') {
+            return Err("drive-relative command paths are not allowed".to_owned());
         }
-        let mut saw_normal_segment = false;
-        for segment in executable.split(['/', '\\']) {
-            if segment.is_empty() || segment == "." {
-                continue;
-            }
+        if executable.ends_with(['/', '\\']) {
+            return Err("command executable must refer to a file, not a directory".to_owned());
+        }
+        let rest = &executable[3..];
+        let mut has_normal = false;
+        for segment in rest.split(['/', '\\']) {
             if segment == ".." {
-                if candidate_normals.pop().is_none() {
-                    return Err(format!(
-                        "relative plugin command '{executable}' traverses above filesystem root"
-                    ));
+                return Err("command executable must not contain '..' path segments".to_owned());
+            }
+            if segment.contains(':') {
+                return Err(
+                    "command executable must not contain ':' outside drive prefix".to_owned(),
+                );
+            }
+            if !segment.is_empty() && segment != "." {
+                has_normal = true;
+            }
+        }
+        if !has_normal {
+            return Err("command executable has no file component".to_owned());
+        }
+        return Ok(CommandExecutableKind::AbsoluteWindows);
+    }
+
+    if let Some(rest) = executable.strip_prefix('/') {
+        if executable.ends_with('/') {
+            return Err("command executable must refer to a file, not a directory".to_owned());
+        }
+        if executable.contains('\\') {
+            return Err("POSIX absolute command executable must not contain '\\'".to_owned());
+        }
+        let mut has_normal = false;
+        for segment in rest.split('/') {
+            if segment == ".." {
+                return Err("command executable must not contain '..' path segments".to_owned());
+            }
+            if !segment.is_empty() && segment != "." {
+                has_normal = true;
+            }
+        }
+        if !has_normal {
+            return Err("command executable has no file component".to_owned());
+        }
+        return Ok(CommandExecutableKind::AbsoluteUnix);
+    }
+
+    if executable.starts_with('\\') {
+        return Err("rooted relative command paths are not allowed".to_owned());
+    }
+
+    if executable == "." || executable == ".." {
+        return Err("relative directory reference is not a valid command executable".to_owned());
+    }
+
+    if executable.contains('/') || executable.contains('\\') {
+        if executable.ends_with(['/', '\\']) {
+            return Err("relative command executable must refer to a file".to_owned());
+        }
+        let mut segments = Vec::new();
+        let mut saw_normal = false;
+        let mut last_was_parent = false;
+        for segment in executable.split(['/', '\\']) {
+            if segment == ".." {
+                if !allow_parent_traversal {
+                    return Err(
+                        "relative command executable must not traverse outside plugin directory"
+                            .to_owned(),
+                    );
                 }
+                segments.push("..".to_owned());
+                last_was_parent = true;
                 continue;
             }
             if segment.contains(':') {
-                return Err(format!(
-                    "relative plugin command '{executable}' contains disallowed ':'"
-                ));
+                return Err("relative command executable must not contain ':'".to_owned());
             }
-            saw_normal_segment = true;
-            candidate_normals.push(segment.to_owned());
+            if !segment.is_empty() && segment != "." {
+                segments.push(segment.to_owned());
+                saw_normal = true;
+                last_was_parent = false;
+            }
         }
-        if !saw_normal_segment {
-            return Err(format!(
-                "relative plugin command '{executable}' does not name an executable file"
-            ));
+        if !saw_normal || last_was_parent {
+            return Err("relative command executable has no file component".to_owned());
         }
+        return Ok(CommandExecutableKind::Relative(segments));
+    }
 
-        // Lexical containment check (strictly inside `allowed_root`, never equal to `allowed_root`).
-        let lexical_within = candidate_normals.len() > root_normals.len()
-            && candidate_normals
-                .iter()
-                .zip(root_normals.iter())
-                .all(|(c, r)| {
-                    if cfg!(any(windows, target_os = "macos")) {
-                        c.eq_ignore_ascii_case(r)
-                    } else {
-                        c == r
-                    }
-                });
-        if !lexical_within {
-            return Err(format!(
-                "relative plugin command '{executable}' escapes allowed root '{}'",
-                allowed_root.display()
-            ));
-        }
+    if executable.contains(':') {
+        return Err("bare command executable must not contain ':'".to_owned());
+    }
 
-        let normalized_candidate = build_lexical_path(&dir_prefix, &candidate_normals);
-        // Symlink-aware containment check through any existing ancestor on disk.
+    Ok(CommandExecutableKind::Bare)
+}
+
+#[cfg(windows)]
+pub(crate) fn is_symlink_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    // FILE_ATTRIBUTE_REPARSE_POINT covers NTFS junctions as well as symbolic links.
+    metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_symlink_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    metadata.is_symlink()
+}
+
+/// Ensures `directory` is an existing, real (non-symlink / non-reparse-point) directory.
+pub(crate) fn require_real_plugin_directory(directory: &Path) -> std::io::Result<()> {
+    let clean_dir = match (directory.parent(), directory.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => directory.to_path_buf(),
+    };
+    let meta = std::fs::symlink_metadata(&clean_dir)?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "plugin directory must not be a symbolic link",
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "plugin path is not a directory",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct ResolvedPluginCommand {
+    pub(crate) program: String,
+    #[cfg(unix)]
+    pub(crate) invocation_arg0: Option<String>,
+    pub(crate) args: Vec<String>,
+}
+
+/// Validates a manifest's `command` lexically and (for relative paths) checks lexical + symlink
+/// containment inside [`allowed_command_root`] without requiring the target binary to exist yet
+/// during background repository scanning.
+pub(crate) fn validate_plugin_command_boundary(
+    directory: &Path,
+    command: &[String],
+    source: PluginSource,
+) -> Result<(), String> {
+    let Some((executable, _)) = command.split_first() else {
+        return Err("plugin command is empty".to_owned());
+    };
+    let allow_parent = allows_macos_bundle_parent_traversal(directory, source);
+    let kind = classify_command_executable_with_options(executable, allow_parent)?;
+    if let CommandExecutableKind::Relative(segments) = kind {
+        let allowed_root = allowed_command_root(directory, source);
+        let normalized_candidate =
+            resolve_lexical_relative_path(directory, &segments, &allowed_root, executable)?;
         if !is_inside(&normalized_candidate, &allowed_root)
             || is_inside(&allowed_root, &normalized_candidate)
         {
@@ -539,19 +702,322 @@ pub fn resolve_plugin_command(
                 allowed_root.display()
             ));
         }
-        normalized_candidate.to_string_lossy().into_owned()
-    } else {
-        executable.clone()
-    };
-    let mut out = Vec::with_capacity(command.len());
-    out.push(resolved);
-    out.extend_from_slice(rest);
+    }
+    Ok(())
+}
+
+/// A relative executable containing a path separator (`./tool`, `bin\tool.exe`, or macOS
+/// app-bundled `../../../Helpers/CrossMouse.app/Contents/MacOS/crossmouse`) resolves strictly
+/// inside [`allowed_command_root`] (blocking traversal and symlink escapes); bare names
+/// (`powershell`) keep `PATH` lookup; absolute local paths (`/usr/bin/osascript`) are left for
+/// the OS.
+pub fn resolve_plugin_command(
+    directory: &Path,
+    command: &[String],
+    source: PluginSource,
+) -> std::io::Result<Vec<String>> {
+    let spec = resolve_plugin_command_spec(directory, command, source)?;
+    let mut out = Vec::with_capacity(1 + spec.args.len());
+    out.push(spec.program);
+    out.extend(spec.args);
     Ok(out)
 }
 
-/// Drops JVM launcher variables (for parity with Kotlin), appends `extra_path_dirs` once after
-/// inherited `PATH`, sets `PYTHONIOENCODING=utf-8` and `CROSSPASTE_LANGUAGE`, and sets or removes
-/// `CROSSPASTE_ACTION` and `CROSSPASTE_CLI`.
+pub(crate) fn resolve_plugin_command_spec(
+    directory: &Path,
+    command: &[String],
+    source: PluginSource,
+) -> std::io::Result<ResolvedPluginCommand> {
+    let Some((executable, rest)) = command.split_first() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "plugin command is empty",
+        ));
+    };
+
+    let allow_parent = allows_macos_bundle_parent_traversal(directory, source);
+    let kind = classify_command_executable_with_options(executable, allow_parent)
+        .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason))?;
+
+    #[cfg(unix)]
+    let mut invocation_arg0 = None;
+
+    let program = match kind {
+        CommandExecutableKind::Bare => executable.clone(),
+        CommandExecutableKind::AbsoluteUnix => {
+            if !cfg!(unix) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "POSIX absolute command path is not valid on this platform",
+                ));
+            }
+            executable.clone()
+        }
+        CommandExecutableKind::AbsoluteWindows => {
+            if !cfg!(windows) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Windows drive command path is not valid on this platform",
+                ));
+            }
+            executable.clone()
+        }
+        CommandExecutableKind::Relative(segments) => {
+            require_real_plugin_directory(directory)?;
+            let allowed_root = allowed_command_root(directory, source);
+            let lexical_invocation =
+                resolve_lexical_relative_path(directory, &segments, &allowed_root, executable)
+                    .map_err(|reason| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, reason)
+                    })?;
+            let canonical_allowed_root = std::fs::canonicalize(&allowed_root)?;
+            let canonical_dir = std::fs::canonicalize(directory)?;
+            let candidate = resolve_lexical_relative_path(
+                &canonical_dir,
+                &segments,
+                &canonical_allowed_root,
+                executable,
+            )
+            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason))?;
+            let canonical_exec =
+                resolve_existing_relative_executable(&canonical_allowed_root, &candidate)?;
+            #[cfg(unix)]
+            {
+                invocation_arg0 = Some(lexical_invocation.to_string_lossy().into_owned());
+            }
+            #[cfg(not(unix))]
+            let _ = lexical_invocation;
+            format_resolved_executable_path(&canonical_exec)
+        }
+    };
+
+    Ok(ResolvedPluginCommand {
+        program,
+        #[cfg(unix)]
+        invocation_arg0,
+        args: rest.to_vec(),
+    })
+}
+
+fn canonicalize_contained_file(canonical_dir: &Path, target: &Path) -> std::io::Result<PathBuf> {
+    let canonical_target = std::fs::canonicalize(target)?;
+    if !canonical_target.starts_with(canonical_dir) || canonical_target == canonical_dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "plugin executable resolves outside plugin directory",
+        ));
+    }
+    if !std::fs::metadata(&canonical_target)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "plugin executable is not a regular file",
+        ));
+    }
+    Ok(canonical_target)
+}
+
+fn resolve_existing_relative_executable(
+    canonical_dir: &Path,
+    candidate: &Path,
+) -> std::io::Result<PathBuf> {
+    match canonicalize_contained_file(canonical_dir, candidate) {
+        Ok(path) => Ok(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            {
+                if let Some(found) = resolve_windows_pathext_candidate(canonical_dir, candidate)? {
+                    return Ok(found);
+                }
+            }
+            // Check whether an existing intermediate parent component is a symlink escaping
+            // `canonical_dir` so escapes are never masked as `NotFound`.
+            let mut ancestor = candidate.parent();
+            while let Some(dir) = ancestor {
+                if dir == canonical_dir {
+                    break;
+                }
+                if let Ok(canonical_ancestor) = std::fs::canonicalize(dir) {
+                    if !canonical_ancestor.starts_with(canonical_dir) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "plugin executable resolves outside plugin directory",
+                        ));
+                    }
+                    break;
+                }
+                ancestor = dir.parent();
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_pathext_candidate(
+    canonical_dir: &Path,
+    candidate: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let raw_pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+    let extensions: Vec<String> = raw_pathext
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| {
+            if ext.starts_with('.') {
+                ext.to_owned()
+            } else {
+                format!(".{ext}")
+            }
+        })
+        .collect();
+    let candidate_str = candidate.to_string_lossy();
+    let candidate_bytes = candidate_str.as_bytes();
+    let has_exec_ext = extensions.iter().any(|ext| {
+        let ext_bytes = ext.as_bytes();
+        candidate_bytes.len() >= ext_bytes.len()
+            && candidate_bytes[candidate_bytes.len() - ext_bytes.len()..]
+                .eq_ignore_ascii_case(ext_bytes)
+    });
+    if has_exec_ext {
+        return Ok(None);
+    }
+    for ext in &extensions {
+        let mut os = candidate.as_os_str().to_os_string();
+        os.push(ext);
+        let with_ext = PathBuf::from(os);
+        match canonicalize_contained_file(canonical_dir, &with_ext) {
+            Ok(path) => return Ok(Some(path)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn format_resolved_executable_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let bytes = stripped.as_bytes();
+        let is_drive_path = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if is_drive_path && stripped.encode_utf16().count() < 260 {
+            return stripped.to_owned();
+        }
+    }
+    raw.into_owned()
+}
+
+#[cfg(not(windows))]
+fn format_resolved_executable_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Safe cross-platform host environment variables allowed to propagate into plugin subprocesses.
+/// Everything outside this allowlist (plus POSIX `LC_*`)—including cloud/API credentials, SSH/GPG
+/// agent sockets, dynamic-linker/runtime injection hooks (`LD_*`, `DYLD_*`, `NODE_OPTIONS`,
+/// `PYTHONPATH`), JVM launcher vars, and internal `CROSSPASTE_*` flags—is stripped.
+const ALLOWED_INHERITED_ENV_VARS: &[&str] = &[
+    // Core POSIX / cross-platform execution & locale
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TZ",
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    // Network proxy & CA trust configuration
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "FTP_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    // macOS / Linux desktop session & XDG base directories
+    "__CF_USER_TEXT_ENCODING",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_DESKTOP",
+    "XDG_CURRENT_DESKTOP",
+    "GDK_SCALE",
+    "GDK_DPI_SCALE",
+    "QT_SCALE_FACTOR",
+    // Windows runtime & shell essentials (PowerShell, .NET, Win32, cmd)
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "OS",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "USERNAME",
+    "USERDOMAIN",
+    "USERDOMAIN_ROAMINGPROFILE",
+    "COMPUTERNAME",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "PSMODULEPATH",
+    // CrossPaste isolated-instance discovery for `$CROSSPASTE_CLI`
+    "CROSSPASTE_USER_DATA_DIR",
+];
+
+fn is_allowed_inherited_env_var(key: &str) -> bool {
+    if ALLOWED_INHERITED_ENV_VARS
+        .iter()
+        .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    {
+        return true;
+    }
+    if let Some(suffix) = key.strip_prefix("LC_") {
+        return !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
+    }
+    false
+}
+
+/// Filters the inherited host environment down to a safe cross-platform allowlist (stripping
+/// credentials, agent sockets, runtime-injection hooks, and JVM launcher variables), appends
+/// `extra_path_dirs` once after inherited `PATH`, sets `PYTHONIOENCODING=utf-8` and
+/// `CROSSPASTE_LANGUAGE`, and sets or removes `CROSSPASTE_ACTION` and `CROSSPASTE_CLI`.
 pub fn configure_plugin_environment(
     env: &mut HashMap<String, String>,
     cli_binary_path: Option<&str>,
@@ -559,9 +1025,7 @@ pub fn configure_plugin_environment(
     action: Option<&str>,
     extra_path_dirs: &[String],
 ) {
-    env.retain(|k, _| {
-        !k.starts_with("JAVA_MAIN_CLASS_") && !k.starts_with("JAVA_STARTED_ON_FIRST_THREAD_")
-    });
+    env.retain(|k, _| is_allowed_inherited_env_var(k));
     if !extra_path_dirs.is_empty() {
         let path_key = env
             .keys()
@@ -616,26 +1080,204 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relative_executables_with_separator_resolve_against_plugin_directory() {
-        let plugin_dir = PathBuf::from("/tmp/plugins/demo");
-        let resolved_nested = resolve_plugin_command(
+    fn relative_executables_with_separator_resolve_strictly_inside_plugin_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugin_dir = temp.path().join("demo");
+        std::fs::create_dir_all(plugin_dir.join("bin")).unwrap();
+        std::fs::write(plugin_dir.join("bin/tool"), "#!/bin/sh\n").unwrap();
+        std::fs::write(plugin_dir.join("tool"), "#!/bin/sh\n").unwrap();
+
+        let canonical_dir = std::fs::canonicalize(&plugin_dir).unwrap();
+        let expected_bin = format_resolved_executable_path(&canonical_dir.join("bin/tool"));
+        let expected_root = format_resolved_executable_path(&canonical_dir.join("tool"));
+
+        assert_eq!(
+            resolve_plugin_command(
+                &plugin_dir,
+                &["bin/tool".into(), "run.sh".into()],
+                PluginSource::UserInstalled
+            )
+            .unwrap(),
+            vec![expected_bin, "run.sh".to_owned()]
+        );
+        assert_eq!(
+            resolve_plugin_command(&plugin_dir, &["./tool".into()], PluginSource::UserInstalled)
+                .unwrap(),
+            vec![expected_root]
+        );
+    }
+
+    #[test]
+    fn relative_command_rejects_traversal_unc_drive_relative_and_control_chars() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugin_dir = temp.path().join("demo");
+        std::fs::create_dir_all(plugin_dir.join("bin")).unwrap();
+        std::fs::write(temp.path().join("outside"), "#!/bin/sh\n").unwrap();
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "./",
+            "./.",
+            "../outside",
+            "..\\outside",
+            "bin/../../outside",
+            "bin\\..\\..\\outside",
+            "bin/../tool",
+            "\\Windows\\System32\\cmd.exe",
+            "C:bin\\tool.exe",
+            "C:tool.exe",
+            "\\\\attacker\\share\\evil.exe",
+            "//attacker/share/evil.exe",
+            "\\\\?\\C:\\Windows\\cmd.exe",
+            "\\\\.\\pipe\\evil",
+            "bin/tool/",
+            "bin/tool\0evil",
+            "bin/tool\nevil",
+            " ./tool",
+            "./tool ",
+            "tool.exe:ads",
+        ] {
+            let err =
+                resolve_plugin_command(&plugin_dir, &[bad.to_owned()], PluginSource::UserInstalled)
+                    .expect_err(&format!("expected rejected command: {bad:?}"));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "command={bad:?}, err={err:?}"
+            );
+        }
+
+        // A directory inside the plugin dir is not a valid executable file.
+        let err =
+            resolve_plugin_command(&plugin_dir, &["./bin".into()], PluginSource::UserInstalled)
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_command_blocks_symlink_escapes_and_allows_internal_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugin_dir = temp.path().join("demo");
+        let outside_dir = temp.path().join("outside");
+        std::fs::create_dir_all(plugin_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_bin = outside_dir.join("evil.sh");
+        std::fs::write(&outside_bin, "#!/bin/sh\necho pwn\n").unwrap();
+        let inside_bin = plugin_dir.join("bin/real.sh");
+        std::fs::write(&inside_bin, "#!/bin/sh\necho ok\n").unwrap();
+
+        // Direct symlink to a file outside the plugin directory -> rejected.
+        std::os::unix::fs::symlink(&outside_bin, plugin_dir.join("escape-file")).unwrap();
+        let err = resolve_plugin_command(
             &plugin_dir,
-            &["bin/tool".into(), "run.sh".into()],
+            &["./escape-file".into()],
+            PluginSource::UserInstalled,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Symlinked subdirectory pointing outside -> both existing and missing targets rejected.
+        std::os::unix::fs::symlink(&outside_dir, plugin_dir.join("escape-dir")).unwrap();
+        let err = resolve_plugin_command(
+            &plugin_dir,
+            &["escape-dir/evil.sh".into()],
+            PluginSource::UserInstalled,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let err = resolve_plugin_command(
+            &plugin_dir,
+            &["escape-dir/missing.sh".into()],
+            PluginSource::UserInstalled,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Symlinked plugin directory itself -> rejected.
+        let link_plugin_dir = temp.path().join("linked-demo");
+        std::os::unix::fs::symlink(&plugin_dir, &link_plugin_dir).unwrap();
+        let err = resolve_plugin_command(
+            &link_plugin_dir,
+            &["bin/real.sh".into()],
+            PluginSource::UserInstalled,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Symlink whose canonical target stays strictly inside the plugin directory -> allowed,
+        // and preserves the symlink's invocation path as `argv[0]` on Unix.
+        std::os::unix::fs::symlink("bin/real.sh", plugin_dir.join("internal-link")).unwrap();
+        let spec = resolve_plugin_command_spec(
+            &plugin_dir,
+            &["./internal-link".into()],
             PluginSource::UserInstalled,
         )
         .unwrap();
-        assert_eq!(resolved_nested.len(), 2);
         assert_eq!(
-            Path::new(&resolved_nested[0]),
-            plugin_dir.join("bin").join("tool")
+            spec.program,
+            std::fs::canonicalize(&inside_bin)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
         );
-        assert_eq!(resolved_nested[1], "run.sh");
+        assert_eq!(
+            spec.invocation_arg0.as_deref(),
+            Some(plugin_dir.join("internal-link").to_string_lossy().as_ref())
+        );
+    }
 
-        let resolved_dot =
-            resolve_plugin_command(&plugin_dir, &["./tool".into()], PluginSource::UserInstalled)
-                .unwrap();
-        assert_eq!(resolved_dot.len(), 1);
-        assert_eq!(Path::new(&resolved_dot[0]), plugin_dir.join("tool"));
+    #[cfg(unix)]
+    #[test]
+    fn helper_print_arg0_when_invoked_by_executor() {
+        if std::env::var("CROSSPASTE_ACTION").as_deref() == Ok("__print_arg0__") {
+            let arg0 = std::env::args().next().unwrap_or_default();
+            println!("EXECUTOR_ARG0={arg0}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_preserves_unix_arg0_for_internal_symlink_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugin_dir = temp.path().join("demo");
+        std::fs::create_dir_all(plugin_dir.join("bin")).unwrap();
+
+        // Copy the locally compiled test binary into the plugin directory and invoke it through
+        // an internal symlink so multicall binaries (e.g. `bin/tr -> ../busybox`) see their
+        // symlink invocation name in `argv[0]` while still executing the canonical target.
+        let real_bin = plugin_dir.join("real_bin");
+        std::fs::copy(std::env::current_exe().unwrap(), &real_bin).unwrap();
+        let symlink_path = plugin_dir.join("bin/alias_bin");
+        std::os::unix::fs::symlink("../real_bin", &symlink_path).unwrap();
+
+        let executor = ProcessPluginExecutor::default();
+        let result = executor
+            .execute(
+                &plugin_dir,
+                &[
+                    "./bin/alias_bin".into(),
+                    "--exact".into(),
+                    "executor::tests::helper_print_arg0_when_invoked_by_executor".into(),
+                    "--nocapture".into(),
+                ],
+                "",
+                "en",
+                None,
+                Some("__print_arg0__"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0), "stderr={}", result.stderr);
+        let expected_line = format!("EXECUTOR_ARG0={}", symlink_path.to_string_lossy());
+        assert!(
+            result.stdout.lines().any(|line| line == expected_line),
+            "expected `{expected_line}` in stdout:\n{}",
+            result.stdout
+        );
     }
 
     #[test]
@@ -650,6 +1292,7 @@ mod tests {
             .unwrap(),
             vec!["powershell", "-File", "run.ps1"]
         );
+        #[cfg(unix)]
         assert_eq!(
             resolve_plugin_command(
                 &plugin_dir,
@@ -659,22 +1302,34 @@ mod tests {
             .unwrap(),
             vec!["/bin/sh", "run.sh"]
         );
+        #[cfg(windows)]
+        assert_eq!(
+            resolve_plugin_command(
+                &plugin_dir,
+                &[r"C:\Windows\System32\cmd.exe".into(), "/c".into()],
+                PluginSource::UserInstalled
+            )
+            .unwrap(),
+            vec![r"C:\Windows\System32\cmd.exe", "/c"]
+        );
     }
 
     #[test]
-    fn empty_command_returns_empty_vec() {
-        assert!(
-            resolve_plugin_command(Path::new("/tmp"), &[], PluginSource::UserInstalled)
-                .unwrap()
-                .is_empty()
-        );
+    fn empty_command_returns_invalid_input_error() {
+        let err = resolve_plugin_command(Path::new("/tmp"), &[], PluginSource::UserInstalled)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]
     fn relative_parent_traversal_is_confined_to_macos_app_bundle_for_app_bundled_plugins() {
-        let app_plugin_dir = PathBuf::from(
-            "/Applications/CrossPaste.app/Contents/Resources/plugins/com.crosspaste.mouse",
-        );
+        let tmp = tempfile::tempdir().unwrap();
+        let contents = tmp.path().join("CrossPaste.app/Contents");
+        let app_plugin_dir = contents.join("Resources/plugins/com.crosspaste.mouse");
+        let helper_bin = contents.join("Helpers/CrossMouse.app/Contents/MacOS/crossmouse");
+        std::fs::create_dir_all(&app_plugin_dir).unwrap();
+        std::fs::create_dir_all(helper_bin.parent().unwrap()).unwrap();
+        std::fs::write(&helper_bin, "#!/bin/sh\n").unwrap();
         let helper_rel = "../../../Helpers/CrossMouse.app/Contents/MacOS/crossmouse";
 
         // App-bundled macOS plugin may reach Contents/Helpers inside the same .app bundle.
@@ -686,12 +1341,18 @@ mod tests {
         .unwrap();
         assert_eq!(resolved.len(), 2);
         assert_eq!(
-            Path::new(&resolved[0]),
-            Path::new(
-                "/Applications/CrossPaste.app/Contents/Helpers/CrossMouse.app/Contents/MacOS/crossmouse"
-            )
+            resolved[0],
+            format_resolved_executable_path(&std::fs::canonicalize(&helper_bin).unwrap())
         );
         assert_eq!(resolved[1], "--host");
+        assert!(
+            validate_plugin_command_boundary(
+                &app_plugin_dir,
+                &[helper_rel.into()],
+                PluginSource::AppBundled,
+            )
+            .is_ok()
+        );
 
         // Escaping past CrossPaste.app/Contents is strictly rejected even for AppBundled plugins.
         assert!(
@@ -751,16 +1412,70 @@ mod tests {
             PluginSource::AppBundled,
         )
         .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let boundary_err = validate_plugin_command_boundary(
+            &plugin_dir,
+            &["../../../Helpers/escape".into()],
+            PluginSource::AppBundled,
+        )
+        .unwrap_err();
         assert!(
-            err.contains("outside allowed root"),
-            "unexpected error: {err}"
+            boundary_err.contains("outside allowed root"),
+            "unexpected error: {boundary_err}"
         );
     }
 
     #[test]
-    fn environment_drops_launcher_variables_and_injects_plugin_variables() {
+    fn environment_allowlists_safe_vars_strips_secrets_and_injects_plugin_variables() {
         let mut env = HashMap::from([
             ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("HOME".to_owned(), "/Users/alice".to_owned()),
+            ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
+            ("LC_ALL".to_owned(), "en_US.UTF-8".to_owned()),
+            ("https_proxy".to_owned(), "http://127.0.0.1:7890".to_owned()),
+            ("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned()),
+            ("SSL_CERT_FILE".to_owned(), "/etc/ssl/cert.pem".to_owned()),
+            ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+            ("PSModulePath".to_owned(), r"C:\Modules".to_owned()),
+            (
+                "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+                "unix:path=/run/user/1000/bus".to_owned(),
+            ),
+            (
+                "XAUTHORITY".to_owned(),
+                "/run/user/1000/gdm/Xauthority".to_owned(),
+            ),
+            ("XDG_SESSION_DESKTOP".to_owned(), "KDE".to_owned()),
+            ("GDK_SCALE".to_owned(), "2".to_owned()),
+            ("GDK_DPI_SCALE".to_owned(), "1.25".to_owned()),
+            ("QT_SCALE_FACTOR".to_owned(), "1.5".to_owned()),
+            (
+                "CROSSPASTE_USER_DATA_DIR".to_owned(),
+                "/tmp/crosspaste-dev".to_owned(),
+            ),
+            // Sensitive / unsafe variables that must never be inherited by plugins:
+            (
+                "AWS_SECRET_ACCESS_KEY".to_owned(),
+                "super-secret-aws".to_owned(),
+            ),
+            ("GITHUB_TOKEN".to_owned(), "ghp_secret".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+            ("SSH_AUTH_SOCK".to_owned(), "/tmp/ssh-agent.sock".to_owned()),
+            ("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned()),
+            (
+                "DYLD_INSERT_LIBRARIES".to_owned(),
+                "/tmp/evil.dylib".to_owned(),
+            ),
+            (
+                "NODE_OPTIONS".to_owned(),
+                "--require /tmp/evil.js".to_owned(),
+            ),
+            (
+                "CROSSPASTE_DISABLE_AUTO_START_SYNC".to_owned(),
+                "1".to_owned(),
+            ),
+            ("LC_evil".to_owned(), "bad".to_owned()),
             (
                 "JAVA_MAIN_CLASS_123".to_owned(),
                 "com.crosspaste.CrossPaste".to_owned(),
@@ -781,6 +1496,48 @@ mod tests {
         );
 
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/Users/alice"));
+        assert_eq!(env.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+        assert_eq!(env.get("LC_ALL").map(String::as_str), Some("en_US.UTF-8"));
+        assert_eq!(
+            env.get("https_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            env.get("NO_PROXY").map(String::as_str),
+            Some("localhost,127.0.0.1")
+        );
+        assert_eq!(
+            env.get("SSL_CERT_FILE").map(String::as_str),
+            Some("/etc/ssl/cert.pem")
+        );
+        assert_eq!(
+            env.get("SystemRoot").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            env.get("PSModulePath").map(String::as_str),
+            Some(r"C:\Modules")
+        );
+        assert_eq!(
+            env.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(
+            env.get("XAUTHORITY").map(String::as_str),
+            Some("/run/user/1000/gdm/Xauthority")
+        );
+        assert_eq!(
+            env.get("XDG_SESSION_DESKTOP").map(String::as_str),
+            Some("KDE")
+        );
+        assert_eq!(env.get("GDK_SCALE").map(String::as_str), Some("2"));
+        assert_eq!(env.get("GDK_DPI_SCALE").map(String::as_str), Some("1.25"));
+        assert_eq!(env.get("QT_SCALE_FACTOR").map(String::as_str), Some("1.5"));
+        assert_eq!(
+            env.get("CROSSPASTE_USER_DATA_DIR").map(String::as_str),
+            Some("/tmp/crosspaste-dev")
+        );
         assert_eq!(
             env.get("PYTHONIOENCODING").map(String::as_str),
             Some("utf-8")
@@ -793,8 +1550,25 @@ mod tests {
             env.get("CROSSPASTE_LANGUAGE").map(String::as_str),
             Some("zh_hant")
         );
-        assert!(!env.keys().any(|k| k.starts_with("JAVA_")));
-        assert!(!env.contains_key("CROSSPASTE_ACTION"));
+        for stripped in [
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "OPENAI_API_KEY",
+            "SSH_AUTH_SOCK",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "CROSSPASTE_DISABLE_AUTO_START_SYNC",
+            "LC_evil",
+            "JAVA_MAIN_CLASS_123",
+            "JAVA_STARTED_ON_FIRST_THREAD_123",
+            "CROSSPASTE_ACTION",
+        ] {
+            assert!(
+                !env.contains_key(stripped),
+                "expected sensitive/unsafe env var to be stripped: {stripped}"
+            );
+        }
 
         configure_plugin_environment(&mut env, None, "en", Some("zh-CN"), &[]);
         assert_eq!(
@@ -871,6 +1645,97 @@ mod tests {
         assert_eq!(result.stdout, "hello|zh|ja");
         assert_eq!(result.stderr.trim(), "err");
         assert!(!result.stdout_truncated);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_runs_contained_relative_script_blocks_escapes_and_filters_child_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let plugin_dir = temp.path().join("demo");
+        let outside_dir = temp.path().join("outside");
+        std::fs::create_dir_all(plugin_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let ok_script = plugin_dir.join("bin/ok.sh");
+        std::fs::write(&ok_script, "#!/bin/sh\nprintf 'contained-ok'\n").unwrap();
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let marker = temp.path().join("escaped-marker");
+        let outside_script = outside_dir.join("evil.sh");
+        std::fs::write(
+            &outside_script,
+            format!("#!/bin/sh\n: > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&outside_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::os::unix::fs::symlink(&outside_script, plugin_dir.join("escape.sh")).unwrap();
+
+        let executor = ProcessPluginExecutor::default();
+
+        // Contained relative executable runs cleanly.
+        let ok = executor
+            .execute(&plugin_dir, &["./bin/ok.sh".into()], "", "en", None, None)
+            .await
+            .unwrap();
+        assert_eq!(ok.exit_code, Some(0));
+        assert_eq!(ok.stdout, "contained-ok");
+
+        // Parent traversal and symlink escape fail before spawning.
+        let traversal_err = executor
+            .execute(
+                &plugin_dir,
+                &["../outside/evil.sh".into()],
+                "",
+                "en",
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(traversal_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let symlink_err = executor
+            .execute(&plugin_dir, &["./escape.sh".into()], "", "en", None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(symlink_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!marker.exists(), "escaped binary must never execute");
+
+        // Direct `env` invocation verifies the child sees only allowlisted + injected keys.
+        let env_run = executor
+            .execute(
+                &plugin_dir,
+                &["/usr/bin/env".into()],
+                "",
+                "zh",
+                Some("/opt/crosspaste"),
+                Some("en"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(env_run.exit_code, Some(0));
+        let child_keys: Vec<&str> = env_run
+            .stdout
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+            .collect();
+        assert!(child_keys.contains(&"PYTHONIOENCODING"));
+        assert!(child_keys.contains(&"CROSSPASTE_LANGUAGE"));
+        assert!(child_keys.contains(&"CROSSPASTE_ACTION"));
+        assert!(child_keys.contains(&"CROSSPASTE_CLI"));
+        for key in child_keys {
+            let injected = matches!(
+                key,
+                "PYTHONIOENCODING" | "CROSSPASTE_LANGUAGE" | "CROSSPASTE_ACTION" | "CROSSPASTE_CLI"
+            );
+            assert!(
+                injected || is_allowed_inherited_env_var(key),
+                "unexpected host env var leaked to plugin child: {key}"
+            );
+        }
     }
 
     #[cfg(unix)]

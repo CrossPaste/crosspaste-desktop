@@ -18,7 +18,6 @@ libc = "0.2"
 qrcodegen = "1.8"
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 x11rb = { version = "0.14", default-features = false, features = ["xkb", "xtest"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 

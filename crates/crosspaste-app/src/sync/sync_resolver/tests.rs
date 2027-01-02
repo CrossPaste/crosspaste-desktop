@@ -39,11 +39,11 @@ async fn discovery_refreshes_a_changed_endpoint_and_reconnects_at_the_same_addre
             crate::net::ws::ws_routing(connector.clone()),
         )
         .await;
-    let hint = DiscoveryHint {
-        peer: peer.id().into(),
-        port: listening.port,
-        addresses: vec![LOOPBACK.parse().unwrap()],
-    };
+    let hint = DiscoveryHint::mdns(
+        peer.id().into(),
+        listening.port,
+        vec![LOOPBACK.parse().unwrap()],
+    );
 
     for (old_address, old_port, state) in [
         (REFUSING, 1, sync_state::CONNECTED),
@@ -91,11 +91,11 @@ async fn discovery_authenticates_and_refreshes_an_http_only_endpoint() {
     let changes = local.dao.subscribe();
     let before = *changes.borrow();
     resolver
-        .refresh_discovered_peer(DiscoveryHint {
-            peer: peer.id().into(),
-            port: listening.port,
-            addresses: vec![LOOPBACK.parse().unwrap()],
-        })
+        .refresh_discovered_peer(DiscoveryHint::mdns(
+            peer.id().into(),
+            listening.port,
+            vec![LOOPBACK.parse().unwrap()],
+        ))
         .await;
     let stored = local.stored(peer.id());
     assert_eq!(stored.connect_state, sync_state::CONNECTED);
@@ -156,11 +156,11 @@ async fn discovery_rejects_unsigned_wrong_key_replayed_and_redirected_http_proof
     let resolver = local.resolver();
     for listener in [&unsigned, &wrong_key, &replay, &redirect] {
         resolver
-            .refresh_discovered_peer(DiscoveryHint {
-                peer: peer.id().into(),
-                port: listener.port,
-                addresses: vec![LOOPBACK.parse().unwrap()],
-            })
+            .refresh_discovered_peer(DiscoveryHint::mdns(
+                peer.id().into(),
+                listener.port,
+                vec![LOOPBACK.parse().unwrap()],
+            ))
             .await;
         assert_eq!(local.stored(peer.id()), original);
     }
@@ -204,11 +204,11 @@ async fn failed_discovery_proof_preserves_connection_and_throttles_duplicates() 
         }));
     let listening = serve(routes).await;
     let resolver = local.resolver();
-    let hint = DiscoveryHint {
-        peer: peer.id().into(),
-        port: listening.port,
-        addresses: vec![LOOPBACK.parse().unwrap()],
-    };
+    let hint = DiscoveryHint::mdns(
+        peer.id().into(),
+        listening.port,
+        vec![LOOPBACK.parse().unwrap()],
+    );
     let before = local.stored(peer.id());
     let key = local.secure_store.get_message_processor(peer.id()).unwrap();
     for _ in 0..2 {
@@ -263,11 +263,11 @@ async fn discovery_probes_do_not_block_resolve_or_overwrite_a_newer_endpoint() {
     let old_port = closed_port().await;
     let original = local.know(&peer, old_port, Vec::new(), sync_state::DISCONNECTED, None);
     let resolver = local.resolver();
-    let refreshing = resolver.refresh_discovered_peer(DiscoveryHint {
-        peer: peer.id().into(),
-        port: candidate.port,
-        addresses: vec![LOOPBACK.parse().unwrap()],
-    });
+    let refreshing = resolver.refresh_discovered_peer(DiscoveryHint::mdns(
+        peer.id().into(),
+        candidate.port,
+        vec![LOOPBACK.parse().unwrap()],
+    ));
     let concurrent = async {
         probing.notified().await;
         tokio::time::timeout(
@@ -325,11 +325,11 @@ async fn discovery_keeps_a_reachable_http_endpoint() {
     );
     let resolver = local.resolver();
     resolver
-        .refresh_discovered_peer(DiscoveryHint {
-            peer: peer.id().into(),
-            port: candidate.port,
-            addresses: vec![LOOPBACK.parse().unwrap()],
-        })
+        .refresh_discovered_peer(DiscoveryHint::mdns(
+            peer.id().into(),
+            candidate.port,
+            vec![LOOPBACK.parse().unwrap()],
+        ))
         .await;
     assert_eq!(local.stored(peer.id()), original);
     assert!(!resolver.ws_sessions().is_connected(peer.id()));

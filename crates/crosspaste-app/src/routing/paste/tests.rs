@@ -23,6 +23,7 @@ use crate::routing::pull::{PullRouting, pull_routing};
 use crate::sync::files_index::CHUNK_SIZE;
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
+use crate::sync::paste_receive::bind_peer;
 use crate::sync::test_support::{Device, LOOPBACK, host, wait_until};
 
 fn dao(device: &Device) -> Arc<SqlPasteDao> {

@@ -5,7 +5,9 @@
 //! [`ImageWriter::decode_rgba`]). Formats without alpha (JPEG and BMP) composite transparent
 //! pixels over opaque black before encoding.
 
-use std::io::Cursor;
+use std::fs::OpenOptions;
+use std::io::{Cursor, Read as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use image::codecs::jpeg::JpegEncoder;
@@ -21,6 +23,9 @@ use crate::image::{ImageWriter, RgbaImage};
 
 /// Maximum pixels decoded or allocated (16384 x 16384, 1 GiB RGBA), matching macOS and Windows.
 const MAX_PIXELS: usize = 16384 * 16384;
+
+/// Maximum input file size read for MCP inline image encoding (64 MiB, aligned with CLI).
+const MAX_MCP_IMAGE_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Default JPEG quality (0..=100) for `write_image(..., "jpg" | "jpeg", ...)`.
 const DEFAULT_JPEG_QUALITY: u8 = 85;
@@ -370,13 +375,52 @@ fn transcode(data: &[u8], format: &str) -> Option<Vec<u8>> {
     }
 }
 
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let open_meta = file.metadata().ok()?;
+    if !open_meta.file_type().is_file() || open_meta.len() == 0 || open_meta.len() > max_bytes {
+        return None;
+    }
+    let mut data = Vec::new();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut data).ok()?;
+    if data.is_empty() || (data.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(data)
+}
+
 fn encode_mcp_image_linux(
     path: &Path,
     max_edge: u32,
     max_source_pixels: u64,
     jpeg_quality: f32,
 ) -> Option<(Vec<u8>, &'static str)> {
-    let data = std::fs::read(path).ok()?;
+    encode_mcp_image_linux_bounded(
+        path,
+        max_edge,
+        max_source_pixels,
+        jpeg_quality,
+        MAX_MCP_IMAGE_SOURCE_BYTES,
+    )
+}
+
+fn encode_mcp_image_linux_bounded(
+    path: &Path,
+    max_edge: u32,
+    max_source_pixels: u64,
+    jpeg_quality: f32,
+    max_source_bytes: u64,
+) -> Option<(Vec<u8>, &'static str)> {
+    let data = read_bounded_regular_file(path, max_source_bytes)?;
     let decoded = decode_bounded_with_meta(&data, max_source_pixels)?;
     let img = decoded.image;
     let (src_w, src_h) = (img.width(), img.height());
@@ -516,6 +560,65 @@ mod tests {
         assert_eq!(mime, "image/png");
         let decoded = LinuxImageWriter.decode_rgba(&bytes).unwrap();
         assert_eq!((decoded.width, decoded.height), (50, 25));
+    }
+
+    #[test]
+    fn encode_mcp_image_rejects_oversized_files_symlinks_and_special_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = sample_rgba_png(&[255, 0, 0, 255, 0, 255, 0, 255], 2, 1);
+        let valid_path = dir.path().join("valid.png");
+        std::fs::write(&valid_path, &png).unwrap();
+
+        // Rejects a valid image when its byte size exceeds the configured read cap.
+        let tight_cap = (png.len() as u64).saturating_sub(1);
+        assert!(encode_mcp_image_linux_bounded(&valid_path, 100, 50_000, 0.8, tight_cap).is_none());
+        assert!(
+            encode_mcp_image_linux_bounded(&valid_path, 100, 50_000, 0.8, png.len() as u64)
+                .is_some()
+        );
+
+        // Rejects files larger than MAX_MCP_IMAGE_SOURCE_BYTES (64 MiB) without reading them
+        // into memory (sparse file occupies zero disk blocks).
+        let huge_path = dir.path().join("huge.png");
+        let huge = std::fs::File::create(&huge_path).unwrap();
+        huge.set_len(MAX_MCP_IMAGE_SOURCE_BYTES + 1).unwrap();
+        drop(huge);
+        assert!(
+            LinuxImageWriter
+                .encode_mcp_image(&huge_path, 100, 50_000, 0.8)
+                .is_none()
+        );
+
+        // Rejects empty files.
+        let empty_path = dir.path().join("empty.png");
+        std::fs::write(&empty_path, b"").unwrap();
+        assert!(
+            LinuxImageWriter
+                .encode_mcp_image(&empty_path, 100, 50_000, 0.8)
+                .is_none()
+        );
+
+        // Rejects symlinks to valid images.
+        let link_path = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&valid_path, &link_path).unwrap();
+        assert!(
+            LinuxImageWriter
+                .encode_mcp_image(&link_path, 100, 50_000, 0.8)
+                .is_none()
+        );
+
+        // Rejects named pipes (FIFOs) immediately without blocking.
+        let fifo_path = dir.path().join("fifo.png");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should be available on Linux");
+        assert!(status.success());
+        assert!(
+            LinuxImageWriter
+                .encode_mcp_image(&fifo_path, 100, 50_000, 0.8)
+                .is_none()
+        );
     }
 
     #[test]

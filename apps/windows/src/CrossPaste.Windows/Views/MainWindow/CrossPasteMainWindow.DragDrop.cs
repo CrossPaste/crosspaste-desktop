@@ -182,19 +182,21 @@ public sealed partial class CrossPasteMainWindow
 
     private async void RootGrid_Drop(object sender, DragEventArgs e)
     {
-        SetDragTargetOverlayVisible(false);
-
-        if (_storageStore.IsImporting || HasActiveModal || !SupportsAnyDropFormat(e.DataView))
-        {
-            return;
-        }
-
-        var onImportPage = _router.CurrentRoute == MainWindowRoute.ImportData;
-        var sourceAppName = ResolveDropSourceAppName();
-        var dataView = e.DataView;
-        var deferral = e.GetDeferral();
+        DragOperationDeferral? deferral = null;
         try
         {
+            SetDragTargetOverlayVisible(false);
+
+            if (_storageStore.IsImporting || HasActiveModal || !SupportsAnyDropFormat(e.DataView))
+            {
+                return;
+            }
+
+            var onImportPage = _router.CurrentRoute == MainWindowRoute.ImportData;
+            var sourceAppName = ResolveDropSourceAppName();
+            var dataView = e.DataView;
+            deferral = e.GetDeferral();
+
             var filePaths = new List<string>();
             if (dataView.Contains(StandardDataFormats.StorageItems))
             {
@@ -209,9 +211,10 @@ public sealed partial class CrossPasteMainWindow
                         }
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Ignore inaccessible dropped storage items.
+                    ShellLogger.Debug("CrossPasteMainWindow", $"RootGrid_Drop storage items read failed: {ex.Message}");
                 }
             }
 
@@ -252,9 +255,10 @@ public sealed partial class CrossPasteMainWindow
                         }
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Ignore unreadable bitmap streams.
+                    ShellLogger.Debug("CrossPasteMainWindow", $"RootGrid_Drop bitmap read failed: {ex.Message}");
                 }
             }
 
@@ -265,9 +269,10 @@ public sealed partial class CrossPasteMainWindow
                 {
                     html = MainWindowDropHelper.UnwrapCfHtml(await dataView.GetHtmlFormatAsync());
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Ignore malformed HTML payloads.
+                    ShellLogger.Debug("CrossPasteMainWindow", $"RootGrid_Drop HTML read failed: {ex.Message}");
                 }
             }
 
@@ -282,9 +287,10 @@ public sealed partial class CrossPasteMainWindow
                         rtf = rawRtf;
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Ignore malformed RTF payloads.
+                    ShellLogger.Debug("CrossPasteMainWindow", $"RootGrid_Drop RTF read failed: {ex.Message}");
                 }
             }
 
@@ -295,9 +301,10 @@ public sealed partial class CrossPasteMainWindow
                 {
                     url = MainWindowDropHelper.NormalizeDroppedUrl(await dataView.GetWebLinkAsync());
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Ignore invalid web links.
+                    ShellLogger.Debug("CrossPasteMainWindow", $"RootGrid_Drop web link read failed: {ex.Message}");
                 }
             }
 
@@ -312,9 +319,10 @@ public sealed partial class CrossPasteMainWindow
                         text = rawText;
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Ignore unreadable plain text.
+                    ShellLogger.Debug("CrossPasteMainWindow", $"RootGrid_Drop text read failed: {ex.Message}");
                 }
             }
 
@@ -345,13 +353,25 @@ public sealed partial class CrossPasteMainWindow
                     break;
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore malformed or inaccessible drop payloads.
+            // Swallow transient teardown or malformed drop payload failures so an async void
+            // drop handler can never crash the WinUI process.
+            ShellLogger.Warn("CrossPasteMainWindow", $"RootGrid_Drop failed: {ex.Message}");
         }
         finally
         {
-            deferral.Complete();
+            if (deferral is not null)
+            {
+                try
+                {
+                    deferral.Complete();
+                }
+                catch (Exception ex)
+                {
+                    ShellLogger.Debug("CrossPasteMainWindow", $"RootGrid_Drop deferral completion failed: {ex.Message}");
+                }
+            }
         }
     }
 

@@ -184,6 +184,9 @@ jobs:
             --full-version "${FULL_VER}"
             --channel "${CHANNEL}"
             --bucket "${BUCKET}"
+            --exclude-store-packages
+            --github-assets-dir github-release-assets
+            --clean
             --files-out verified-files.txt
           )
           if [[ "${REQUIRE_ALL}" == "true" ]]; then
@@ -208,6 +211,7 @@ jobs:
             --full-version "${FULL_VER}"
             --channel "${CHANNEL}"
             --manifest staged-manifest.json
+            --exclude-store-packages
             --output release-notes.md
           )
           if [[ "${PRERELEASE}" == "true" ]]; then
@@ -234,7 +238,7 @@ jobs:
           ASSET_PATHS=()
           while IFS= read -r fname; do
             [[ -n "${fname}" ]] || continue
-            ASSET_PATHS+=("downloaded-release/${fname}")
+            ASSET_PATHS+=("github-release-assets/${fname}")
           done < verified-files.txt
 
           if [[ "${#ASSET_PATHS[@]}" -eq 0 ]]; then

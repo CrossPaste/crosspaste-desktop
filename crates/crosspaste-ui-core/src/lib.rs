@@ -26,6 +26,7 @@ mod host;
 pub mod i18n;
 mod image_size;
 pub mod layout_metrics;
+pub mod logging;
 mod model;
 pub mod network_interfaces;
 pub mod network_profile;
@@ -131,24 +132,30 @@ pub use crossmouse_promo::{
     is_crossmouse_bundled_disabled, is_crossmouse_enabled, is_crossmouse_installed,
     is_desktop_platform_kind, online_desktop_device_count,
 };
+pub use crosspaste_app::cli::direct::{
+    DIRECT_EXIT_ERROR, DIRECT_EXIT_OK, DIRECT_EXIT_USAGE, SEND_FILE_USAGE, run_headless,
+    run_headless_exit_code, run_send_file, run_send_file_exit_code,
+};
 pub use crosspaste_app::paste::DroppedPastePayload;
 pub use crosspaste_app::plugin::PluginEnableApproval;
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
 pub use crosspaste_platform::pasteboard::FullscreenState;
 pub use devices::{
-    AddDeviceOutcome, DEFAULT_SYNC_PORT, DeviceConnectState, DevicePlatformKind,
-    DeviceVersionRelation, DevicesListener, DevicesService, DevicesSnapshot,
-    DevicesSubscriptionHandle, LocalDeviceViewModel, NearbyDeviceViewModel,
-    PAIRING_ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS, PAIRING_DEFAULT_PIN_LIFETIME_SECONDS,
-    PAIRING_PIN_LENGTH, PAIRING_QR_BITMAP_SIZE, PAIRING_QR_LIFETIME_SECONDS,
-    PAIRING_QR_MAX_DISPLAY_SIZE, PAIRING_QR_MIN_DISPLAY_SIZE, PAIRING_QR_QUIET_ZONE_MODULES,
-    PAIRING_QR_WIDTH_RATIO, PairedDeviceViewModel, PairingRole, PairingSessionState,
+    AddDeviceOutcome, CloudAccountDevice, CloudDeviceSource, CloudDevicesState, CloudLinkState,
+    DEFAULT_SYNC_PORT, DeviceCloudInfo, DeviceConnectState, DeviceLanInfo, DevicePlatformKind,
+    DeviceTransportChannel, DeviceUiModel, DeviceVersionRelation, DevicesListener, DevicesService,
+    DevicesSnapshot, DevicesSubscriptionHandle, EmptyCloudDeviceSource, LocalDeviceViewModel,
+    NearbyDeviceViewModel, PAIRING_ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS,
+    PAIRING_DEFAULT_PIN_LIFETIME_SECONDS, PAIRING_PIN_LENGTH, PAIRING_QR_BITMAP_SIZE,
+    PAIRING_QR_LIFETIME_SECONDS, PAIRING_QR_MAX_DISPLAY_SIZE, PAIRING_QR_MIN_DISPLAY_SIZE,
+    PAIRING_QR_QUIET_ZONE_MODULES, PAIRING_QR_WIDTH_RATIO, PairingRole, PairingSessionState,
     PairingSessionViewModel, PairingV3Recovery, PairingV3UiError, PairingV3UiResult,
     StickyDeviceGroups, TokenAutoConfirmGate, acceptor_pairing_sessions, filter_nearby_devices,
     format_ip_input, is_pairing_session_self_dismissing, is_valid_add_device_input, is_valid_host,
     is_valid_hostname, is_valid_ipv4, is_valid_port, latest_active_initiator_session,
-    latest_initiator_session, normalize_host, pairing_pin_progress, pairing_qr_display_size,
-    pairing_qr_seconds_remaining, pairing_seconds_until, parse_blacklist, parse_valid_port,
+    latest_initiator_session, merge_device_ui_models, normalize_host, pairing_pin_progress,
+    pairing_qr_display_size, pairing_qr_seconds_remaining, pairing_seconds_until, parse_blacklist,
+    parse_valid_port, resolve_origin_device_display_name, runtime_info_to_device_ui_model,
     sanitize_host_input, sanitize_pin_input, sanitize_port_input, self_dismissing_session_ids,
     visible_token_card_sessions,
 };
@@ -255,6 +262,10 @@ pub use layout_metrics::{
     search_window_top_bar_column_widths, theme_mode_slider_index, theme_mode_slider_thumb_offset_x,
     vertical_scrollbar_wheel_step_dip,
 };
+pub use logging::{
+    ShellLogLevel, current_log_file_path, init_early_stderr_logging, record_shell_crash_log,
+    shell_log,
+};
 pub use model::{
     ConnectedDeviceViewModel, DEFAULT_HISTORY_LIMIT, DEFAULT_SEARCH_WINDOW_HEIGHT, HistoryCursor,
     HistoryQuery, HistorySnapshot, MAX_HISTORY_LIMIT, MAX_PREVIEW_CHARS, MAX_RICH_PREVIEW_BYTES,
@@ -318,7 +329,9 @@ pub use shortcuts::{
 };
 pub use storage::{
     CleanTimeOptionViewModel, ExportRequest, ExportResult, ImportResult,
-    StorageStatisticsViewModel, TransferProgressListener, clean_time_options, format_storage_bytes,
+    StorageStatisticsViewModel, TextRetentionOptionViewModel, TransferProgressListener,
+    clean_time_options, format_storage_bytes, text_retention_options,
+    text_retention_options_for_selection,
 };
 pub use sync_progress::{
     PasteSyncProgressItem, SyncProgressListener, SyncProgressService, SyncProgressSnapshot,
@@ -332,8 +345,9 @@ pub use theme::{
 };
 pub use updates::{
     RELEASES_PAGE_URL, ReleaseMetadata, UPDATE_METADATA_PROPERTIES_URL, UPDATE_VERSION_API_URL,
-    UpdateCheckEvaluation, UpdateEndpoints, evaluate_release_metadata, is_valid_proxy_port,
-    normalize_proxy_type, parse_desktop_version_json, parse_metadata_properties,
+    UpdateCheckEvaluation, UpdateEndpoints, evaluate_release_metadata, is_safe_release_tag,
+    is_valid_http_url, is_valid_proxy_port, normalize_proxy_type, parse_desktop_version_json,
+    parse_metadata_properties,
 };
 pub use virtual_strip::{
     VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS, VIRTUAL_STRIP_UNMEASURED_FALLBACK_CARDS,

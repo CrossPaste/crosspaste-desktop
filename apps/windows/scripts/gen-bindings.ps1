@@ -81,6 +81,7 @@ $CliCargoArgs = @(
     "build",
     "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"),
     "-p", "crosspaste-cli",
+    "--no-default-features",
     "--bin", "crosspaste",
     "--target", $RustTarget
 )
@@ -88,7 +89,7 @@ if ($Profile -eq "release") {
     $CliCargoArgs += "--release"
 }
 
-Write-Host "==> Building crosspaste CLI ($Profile | $RustTarget)..."
+Write-Host "==> Building thin crosspaste CLI ($Profile | $RustTarget)..."
 & cargo @CliCargoArgs
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build -p crosspaste-cli --bin crosspaste --target $RustTarget failed."

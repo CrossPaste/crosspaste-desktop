@@ -25,7 +25,6 @@ use tokio::task::JoinHandle;
 
 use crate::device::{is_self_runtime_info, is_self_sync_info};
 use crate::net::mdns::DiscoveryTarget;
-use crate::ports::SyncPeerCatalog;
 use crate::sync::sync_event::{DiscoveryHint, SyncEvent};
 use crate::sync::sync_handler::{EventSender, SyncHandler};
 use crate::sync::sync_resolver::SyncResolver;
@@ -42,6 +41,45 @@ pub enum UpsertUnpairedOutcome {
     /// Device is already paired locally; its stored endpoint was intentionally left untouched.
     AlreadyPaired,
     /// Write was skipped (e.g. device removal in progress or database error).
+    Skipped,
+}
+
+/// Intent of a manual `<host>[:port]` operation targeting an already-paired peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualPairedTargetMode {
+    /// Manual device add / reconnect (GUI "Add Device" / CLI `device add`).
+    ///
+    /// Authenticates `target` using existing credentials before persisting any endpoint change.
+    /// When authentication fails and the peer is already `UNVERIFIED`, replaces its in-memory
+    /// provisional re-pairing target with `target` (clearing stale discovery mismatches) without
+    /// modifying SQLite endpoints or revoking pairing keys.
+    AddOrReconnect,
+    /// Explicit manual re-pairing flow (CLI `pair --address <host>[:port]`).
+    ///
+    /// Authenticates `target` first (connecting directly if existing credentials still work).
+    /// Otherwise, if the peer is not `CONNECTED` and `target` is eligible for Pairing v3,
+    /// stages `target` as an in-memory provisional `UNVERIFIED` target without modifying SQLite
+    /// `port`/`host_info_list` or revoking existing keys.
+    ExplicitRepair,
+}
+
+/// Outcome of reconciling a manual `<host>[:port]` target for an already-paired peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualPairedOutcome {
+    /// Target cryptographically proved possession of the existing pairing credentials; the
+    /// verified endpoint was persisted and the peer is `CONNECTED`.
+    AuthenticatedConnected,
+    /// Peer is already `CONNECTED`; live connection and persisted state were left untouched.
+    AlreadyConnected,
+    /// Existing credentials did not authenticate `target`, and `target` was staged as the
+    /// in-memory provisional `UNVERIFIED` re-pairing target without overwriting SQLite
+    /// `port`/`host_info_list` or revoking existing keys.
+    ProvisionalRepairReady,
+    /// Target failed identity verification (or was unauthenticated outside an explicit re-pair
+    /// flow); persisted endpoints, state, and pairing keys were left untouched.
+    AuthenticationFailed,
+    /// Operation was skipped (self device, removal in progress, peer no longer paired, or storage
+    /// error).
     Skipped,
 }
 
@@ -218,16 +256,6 @@ impl SyncManager {
 impl DiscoveryTarget for SyncManager {
     fn on_discovery_refresh(&self, info: SyncInfo, source_addresses: &[IpAddr]) {
         self.refresh_from_discovery(info, source_addresses);
-    }
-}
-
-impl SyncPeerCatalog for SyncManager {
-    fn non_apple_peer_ids(&self) -> HashSet<String> {
-        self.get_sync_handlers()
-            .into_iter()
-            .filter(|(_, handler)| !handler.current_sync_runtime_info().platform.is_apple())
-            .map(|(id, _)| id)
-            .collect()
     }
 }
 

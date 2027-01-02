@@ -31,6 +31,7 @@ public final class SettingsStore: ObservableObject {
     private var appliedHostRevision: UInt64 = 0
     private var appliedNetworkInterfacesRevision: UInt64 = 0
     private var hasStartedCliStartupProbe: Bool = false
+    private var lastErrorWasLaunchAtLogin: Bool = false
 
     public init(
         initialSnapshot: SettingsSnapshot = SettingsStore.defaultSnapshot(),
@@ -105,6 +106,8 @@ public final class SettingsStore: ObservableObject {
             enableExpirationCleanup: true,
             imageCleanTimeIndex: 6,
             fileCleanTimeIndex: 6,
+            textRetentionMinutes: 0,
+            clearSystemClipboardOnExpire: false,
             enableThresholdCleanup: true,
             maxStorageMib: 2048,
             cleanupPercentage: 20,
@@ -129,6 +132,7 @@ public final class SettingsStore: ObservableObject {
         self.isAttached = true
         self.appliedHostRevision = 0
         self.lastErrorMessage = nil
+        self.lastErrorWasLaunchAtLogin = false
         if let initial = try? host.currentSettings() {
             applySnapshot(initial, enforceMonotonicRevision: true)
         }
@@ -242,11 +246,37 @@ public final class SettingsStore: ObservableObject {
         do {
             let next = try host.updateSettings(patch: patch)
             lastErrorMessage = nil
+            lastErrorWasLaunchAtLogin = false
             applySnapshot(next, enforceMonotonicRevision: true)
             return true
         } catch {
-            lastErrorMessage = CrossPasteErrorFormatter.describe(error)
+            let message = CrossPasteErrorFormatter.describe(error)
+            ShellLogger.warn("SettingsStore", "Failed to update settings: \(message)")
+            lastErrorMessage = message
+            lastErrorWasLaunchAtLogin = patch.enableAutoStartUp != nil
             return false
+        }
+    }
+
+    /// Reconciles `enableAutoStartUp` against live macOS `SMAppService.mainApp.status` off the
+    /// main thread so changes made in System Settings > General > Login Items & Extensions (such
+    /// as approving a `RequiresApproval` login item or manually toggling CrossPaste) reflect
+    /// immediately when Settings opens or the app returns to the foreground.
+    public func refreshLaunchAtLogin() {
+        guard let host else { return }
+        let previousEnabled = snapshot.enableAutoStartUp
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let next = try? host.refreshLaunchAtLogin() else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.applySnapshot(next, enforceMonotonicRevision: true)
+                if self.lastErrorWasLaunchAtLogin
+                    && (next.enableAutoStartUp || next.enableAutoStartUp != previousEnabled)
+                {
+                    self.lastErrorMessage = nil
+                    self.lastErrorWasLaunchAtLogin = false
+                }
+            }
         }
     }
 
@@ -512,6 +542,8 @@ public final class SettingsStore: ObservableObject {
         if let v = patch.enableExpirationCleanup { next.enableExpirationCleanup = v }
         if let v = patch.imageCleanTimeIndex { next.imageCleanTimeIndex = v }
         if let v = patch.fileCleanTimeIndex { next.fileCleanTimeIndex = v }
+        if let v = patch.textRetentionMinutes { next.textRetentionMinutes = v }
+        if let v = patch.clearSystemClipboardOnExpire { next.clearSystemClipboardOnExpire = v }
         if let v = patch.enableThresholdCleanup { next.enableThresholdCleanup = v }
         if let v = patch.maxStorageMib { next.maxStorageMib = v }
         if let v = patch.cleanupPercentage { next.cleanupPercentage = v }

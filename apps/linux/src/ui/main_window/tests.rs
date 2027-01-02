@@ -1,5 +1,7 @@
 use super::*;
-use crosspaste_ui_core::{DeviceConnectState, PairedDeviceViewModel};
+use crosspaste_ui_core::{
+    DeviceConnectState, DeviceLanInfo, DeviceTransportChannel, DeviceUiModel,
+};
 use crosspaste_ui_core::{
     DevicePlatformKind, DevicesSnapshot, LocalDeviceViewModel, PastePanelButtonSize,
     SettingsSnapshot, ThemeMode, theme_palette,
@@ -64,6 +66,8 @@ fn dummy_settings_snapshot() -> SettingsSnapshot {
         enable_expiration_cleanup: true,
         image_clean_time_index: 0,
         file_clean_time_index: 0,
+        text_retention_minutes: 0,
+        clear_system_clipboard_on_expire: false,
         enable_threshold_cleanup: true,
         max_storage_mib: 1024,
         cleanup_percentage: 20,
@@ -470,45 +474,63 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
     {
         use crosspaste_ui_core::{DeviceVersionRelation, PairingRole, PairingSessionViewModel};
 
-        let online_dev = PairedDeviceViewModel {
+        let online_dev = DeviceUiModel {
             app_instance_id: "peer-online".to_owned(),
             device_id: "dev-online".to_owned(),
             device_name: "MacBook Pro".to_owned(),
             note_name: None,
             display_name: "MacBook Pro".to_owned(),
-            user_name: "alice".to_owned(),
-            app_version: "3.0.0".to_owned(),
             platform_kind: DevicePlatformKind::Macos,
             platform_display_name: "macOS".to_owned(),
             platform_version: "15.0".to_owned(),
             arch: "aarch64".to_owned(),
-            connect_host_address: Some("192.168.1.20".to_owned()),
-            port: 13135,
-            connect_state: DeviceConnectState::Connected,
+            channel: DeviceTransportChannel::Lan,
+            online: true,
+            lan_online: true,
+            cloud_online: false,
             allow_send: true,
             allow_receive: true,
-            version_relation: DeviceVersionRelation::EqualTo,
-            is_legacy_transport: false,
+            lan: Some(DeviceLanInfo {
+                user_name: "alice".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                connect_host_address: Some("192.168.1.20".to_owned()),
+                port: 13135,
+                connect_state: DeviceConnectState::Connected,
+                allow_send: true,
+                allow_receive: true,
+                version_relation: DeviceVersionRelation::EqualTo,
+                is_legacy_transport: false,
+            }),
+            cloud: None,
         };
-        let offline_dev = PairedDeviceViewModel {
+        let offline_dev = DeviceUiModel {
             app_instance_id: "peer-offline".to_owned(),
             device_id: "dev-offline".to_owned(),
             device_name: "Win Desktop".to_owned(),
             note_name: None,
             display_name: "Win Desktop".to_owned(),
-            user_name: "bob".to_owned(),
-            app_version: "3.0.0".to_owned(),
             platform_kind: DevicePlatformKind::Windows,
             platform_display_name: "Windows".to_owned(),
             platform_version: "11".to_owned(),
             arch: "x86_64".to_owned(),
-            connect_host_address: None,
-            port: 13135,
-            connect_state: DeviceConnectState::Disconnected,
+            channel: DeviceTransportChannel::Lan,
+            online: false,
+            lan_online: false,
+            cloud_online: false,
             allow_send: true,
             allow_receive: true,
-            version_relation: DeviceVersionRelation::EqualTo,
-            is_legacy_transport: false,
+            lan: Some(DeviceLanInfo {
+                user_name: "bob".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                connect_host_address: None,
+                port: 13135,
+                connect_state: DeviceConnectState::Disconnected,
+                allow_send: true,
+                allow_receive: true,
+                version_relation: DeviceVersionRelation::EqualTo,
+                is_legacy_transport: false,
+            }),
+            cloud: None,
         };
         let mut devices_snap = dummy_devices_snapshot(now + 30_000, now + 60_000);
         devices_snap.online_devices = vec![online_dev.clone()];
@@ -518,7 +540,11 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
         // and that upgrading to Protocol v4 (next snapshot revision) clears it.
         {
             let mut legacy_snap = devices_snap.clone();
-            legacy_snap.online_devices[0].is_legacy_transport = true;
+            legacy_snap.online_devices[0]
+                .lan
+                .as_mut()
+                .unwrap()
+                .is_legacy_transport = true;
             ctrl.handle_devices_snapshot(legacy_snap);
             ctrl.navigate_and_clear_stack(MainWindowRoute::Devices, None);
             while ctx.iteration(false) {}
@@ -773,7 +799,9 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
         // Unverified device auto-opens PairingV3TrustDeviceDialog with 6 PIN boxes in place
         let mut unverified_dev = online_dev.clone();
         unverified_dev.app_instance_id = "peer-unverified".to_owned();
-        unverified_dev.connect_state = DeviceConnectState::Unverified;
+        unverified_dev.online = false;
+        unverified_dev.lan_online = false;
+        unverified_dev.lan.as_mut().unwrap().connect_state = DeviceConnectState::Unverified;
         let mut snap_unverified = devices_snap.clone();
         snap_unverified.unverified_device = Some(unverified_dev.clone());
         ctrl.handle_devices_snapshot(snap_unverified.clone());

@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::account::StoredCloudSession;
-use crate::persist::{AtomicJsonFile, LoadOutcome};
+use crate::persist::{AtomicJsonFile, LoadOrResetOutcome};
 
 pub const STATE_FILE_NAME: &str = "state.json";
 pub const STATE_SCHEMA_VERSION: u32 = 1;
@@ -108,6 +108,11 @@ pub struct MacosState {
     pub show_grant_accessibility: bool,
     #[serde(default = "default_true")]
     pub show_install_cli_prompt: bool,
+    /// Set when a brand-new first launch failed to register `SMAppService.mainApp` (for example,
+    /// when launched from a mounted DMG or App Translocation) so the next launch retries initial
+    /// registration instead of treating `NotRegistered` as a manual System Settings disable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending_login_item_registration: bool,
     #[serde(flatten)]
     pub extra: IndexMap<String, Value>,
 }
@@ -166,6 +171,7 @@ impl Default for MacosState {
         Self {
             show_grant_accessibility: true,
             show_install_cli_prompt: true,
+            pending_login_item_registration: false,
             extra: IndexMap::new(),
         }
     }
@@ -253,6 +259,10 @@ where
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Decodes a JSON [`Value`] into [`AppState`], validating it is an object with an explicit
 /// `schemaVersion >= 1`. Future versions (`schemaVersion > STATE_SCHEMA_VERSION`) are preserved
 /// verbatim alongside any unknown keys.
@@ -338,10 +348,14 @@ impl JsonStateStore {
 
 impl StateStore for JsonStateStore {
     fn load(&self) -> io::Result<AppState> {
-        match self.file.load_or_recover(decode_app_state_value) {
-            Ok(LoadOutcome::Loaded(state)) => Ok(state),
-            Ok(LoadOutcome::Missing) => Ok(AppState::default()),
-            Ok(LoadOutcome::RecoveredFromBackup {
+        match self.file.load_or_recover_or_reset(
+            decode_app_state_value,
+            AppState::default,
+            encode_app_state_value,
+        ) {
+            Ok(LoadOrResetOutcome::Loaded(state)) => Ok(state),
+            Ok(LoadOrResetOutcome::Missing) => Ok(AppState::default()),
+            Ok(LoadOrResetOutcome::RecoveredFromBackup {
                 value,
                 corrupt_backup,
                 reason,
@@ -356,7 +370,8 @@ impl StateStore for JsonStateStore {
                 );
                 Ok(value)
             }
-            Ok(LoadOutcome::CorruptNoBackup {
+            Ok(LoadOrResetOutcome::ResetToDefault {
+                value,
                 corrupt_backup,
                 reason,
             }) => {
@@ -368,13 +383,7 @@ impl StateStore for JsonStateStore {
                         .map(|p| p.display().to_string())
                         .unwrap_or_default()
                 );
-                let defaults = AppState::default();
-                if let Err(save_err) = self.save(&defaults) {
-                    tracing::error!(
-                        "failed to write clean app state after quarantine ({save_err})"
-                    );
-                }
-                Ok(defaults)
+                Ok(value)
             }
             Err(e) => {
                 tracing::error!(

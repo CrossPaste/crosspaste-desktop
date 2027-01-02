@@ -46,7 +46,8 @@ public final class MacOSNetworkStateMonitor: @unchecked Sendable {
 
             if enablePathMonitor {
                 let monitor = NWPathMonitor()
-                monitor.pathUpdateHandler = { [weak self] _ in
+                monitor.pathUpdateHandler = { [weak self] path in
+                    ShellLogger.debug("MacOSNetworkStateMonitor", "Network path updated (status=\(path.status))")
                     self?.onNetworkChange?()
                 }
                 monitor.start(queue: queue)
@@ -60,6 +61,7 @@ public final class MacOSNetworkStateMonitor: @unchecked Sendable {
             ) { [weak self] _ in
                 guard let self else { return }
                 self.queue.async {
+                    ShellLogger.info("MacOSNetworkStateMonitor", "Received NSWorkspace.didWakeNotification")
                     self.onSystemWake?()
                 }
             }

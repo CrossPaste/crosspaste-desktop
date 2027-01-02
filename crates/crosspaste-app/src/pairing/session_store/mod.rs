@@ -35,6 +35,13 @@ use super::{
     DEFAULT_MAX_INTENT_TOMBSTONES, publish_latest,
 };
 
+pub(super) const PRE_COMMIT_STATES: [PairingSessionState; 4] = [
+    PairingSessionState::IntentReceived,
+    PairingSessionState::PinAvailable,
+    PairingSessionState::PakeNegotiating,
+    PairingSessionState::PeerConfirmed,
+];
+
 #[derive(Debug, Clone)]
 pub enum PairingSessionCreateResult {
     Created(PairingSession),
@@ -366,12 +373,6 @@ impl PairingSessionStore {
         &self,
         filter_token_id: Option<[u8; QR_TOKEN_ID_SIZE]>,
     ) -> Vec<String> {
-        const PRE_COMMIT_STATES: [PairingSessionState; 4] = [
-            PairingSessionState::IntentReceived,
-            PairingSessionState::PinAvailable,
-            PairingSessionState::PakeNegotiating,
-            PairingSessionState::PeerConfirmed,
-        ];
         let targets: Vec<String> = self
             .lock()
             .sessions
@@ -389,12 +390,7 @@ impl PairingSessionStore {
         for session_id in targets {
             // Re-check `PRE_COMMIT_STATES` atomically under the per-session gate lock so a
             // session that raced into `Committing` before we acquired its gate is never aborted.
-            let transitioned = self
-                .transition(&session_id, &PRE_COMMIT_STATES, |current| PairingSession {
-                    state: PairingSessionState::Cancelled,
-                    ..current.clone()
-                })
-                .await;
+            let transitioned = self.cancel_pre_commit(&session_id).await;
             if matches!(transitioned, PairingSessionTransitionResult::Success(_)) {
                 cancelled.push(session_id);
             }

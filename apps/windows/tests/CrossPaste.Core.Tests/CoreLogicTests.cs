@@ -132,6 +132,9 @@ internal sealed class FakeHost : ICrossPasteHost
     public Action? OnReleaseIdleMemory { get; set; }
     public int ShutdownCount { get; private set; }
     public int DisposeCount { get; private set; }
+    public Action? OnShutdown { get; set; }
+    public Action? OnDispose { get; set; }
+    public Func<long, PasteDetailViewModel>? OnGetPasteDetail { get; set; }
 
     public List<PasteTagViewModel> StoredTags { get; } = new();
     public Dictionary<long, HashSet<long>> PasteTags { get; } = new();
@@ -240,27 +243,34 @@ internal sealed class FakeHost : ICrossPasteHost
     public RelativeTime[] FormatRelativeTimes(long[] timestampsMs) =>
         timestampsMs.Select(_ => new RelativeTime(1, RelativeTimeUnit.Now, "Just now")).ToArray();
 
-    public PasteDetailViewModel GetPasteDetail(long pasteId) => new(
-        Id: pasteId,
-        CreatedAtMs: 1000,
-        Kind: PasteKind.Text,
-        Title: null,
-        SourceApp: "Notepad",
-        SourceIconPath: null,
-        FullText: $"Full text {pasteId}",
-        Html: null,
-        Rtf: null,
-        Url: null,
-        UrlTitle: null,
-        ColorArgb: null,
-        ImagePath: null,
-        ImageWidth: null,
-        ImageHeight: null,
-        FilePaths: Array.Empty<string>(),
-        SizeBytes: 12,
-        Favorite: false,
-        IsRemote: false,
-        TagIds: Array.Empty<long>());
+    public PasteDetailViewModel GetPasteDetail(long pasteId)
+    {
+        if (OnGetPasteDetail is not null)
+        {
+            return OnGetPasteDetail(pasteId);
+        }
+        return new(
+            Id: pasteId,
+            CreatedAtMs: 1000,
+            Kind: PasteKind.Text,
+            Title: null,
+            SourceApp: "Notepad",
+            SourceIconPath: null,
+            FullText: $"Full text {pasteId}",
+            Html: null,
+            Rtf: null,
+            Url: null,
+            UrlTitle: null,
+            ColorArgb: null,
+            ImagePath: null,
+            ImageWidth: null,
+            ImageHeight: null,
+            FilePaths: Array.Empty<string>(),
+            SizeBytes: 12,
+            Favorite: false,
+            IsRemote: false,
+            TagIds: Array.Empty<long>());
+    }
 
     public PasteEditSession LoadPasteForEdit(long pasteId)
     {
@@ -450,6 +460,8 @@ internal sealed class FakeHost : ICrossPasteHost
         return new FakeLocaleSubscriptionHandle();
     }
 
+    public SettingsSnapshot RefreshLaunchAtLogin() => CurrentSettings();
+
     public SettingsSnapshot CurrentSettings()
     {
         if (StoredSettings is not null)
@@ -544,6 +556,8 @@ internal sealed class FakeHost : ICrossPasteHost
             EnableExpirationCleanup = patch.EnableExpirationCleanup ?? current.EnableExpirationCleanup,
             ImageCleanTimeIndex = patch.ImageCleanTimeIndex ?? current.ImageCleanTimeIndex,
             FileCleanTimeIndex = patch.FileCleanTimeIndex ?? current.FileCleanTimeIndex,
+            TextRetentionMinutes = patch.TextRetentionMinutes ?? current.TextRetentionMinutes,
+            ClearSystemClipboardOnExpire = patch.ClearSystemClipboardOnExpire ?? current.ClearSystemClipboardOnExpire,
             EnableThresholdCleanup = patch.EnableThresholdCleanup ?? current.EnableThresholdCleanup,
             MaxStorageMib = patch.MaxStorageMib ?? current.MaxStorageMib,
             CleanupPercentage = patch.CleanupPercentage ?? current.CleanupPercentage,
@@ -636,8 +650,8 @@ internal sealed class FakeHost : ICrossPasteHost
             PlatformVersion: "11",
             Arch: "x86_64",
             Port: 14567),
-        OnlineDevices: Array.Empty<PairedDeviceViewModel>(),
-        OfflineDevices: Array.Empty<PairedDeviceViewModel>(),
+        OnlineDevices: Array.Empty<DeviceUiModel>(),
+        OfflineDevices: Array.Empty<DeviceUiModel>(),
         NearbyDevices: Array.Empty<NearbyDeviceViewModel>(),
         BlockedDevices: BlockedDevicesList.ToArray(),
         SearchingNearby: false,
@@ -1233,11 +1247,13 @@ internal sealed class FakeHost : ICrossPasteHost
     {
         ShutdownCount++;
         Running = false;
+        OnShutdown?.Invoke();
     }
 
     public void Dispose()
     {
         DisposeCount++;
+        OnDispose?.Invoke();
     }
 }
 
@@ -1714,6 +1730,296 @@ public sealed class CoreLogicTests
         Assert.Equal(1, fakeHost.ShutdownCount);
         Assert.Equal(1, fakeHost.DisposeCount);
         Assert.Null(controller.ActiveHost);
+    }
+
+    [Fact]
+    public async Task AppLifecycleController_ShutdownSynchronously_SwallowsShutdownAndDisposeExceptions()
+    {
+        var fakeHost = new FakeHost
+        {
+            OnShutdown = () => throw new InvalidOperationException("simulated shutdown failure"),
+            OnDispose = () => throw new ObjectDisposedException("FakeHost"),
+        };
+        var tcs = new TaskCompletionSource<HostLifecycleState>();
+        using var controller = new AppLifecycleController(ImmediateUiDispatcher.Instance, () => fakeHost);
+
+        controller.Start(state =>
+        {
+            if (state is not HostLifecycleState.Starting)
+            {
+                tcs.TrySetResult(state);
+            }
+        });
+
+        _ = Assert.IsType<HostLifecycleState.Running>(await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        var exception = Record.Exception(() => controller.ShutdownSynchronously());
+        Assert.Null(exception);
+        Assert.Equal(1, fakeHost.ShutdownCount);
+        Assert.Equal(1, fakeHost.DisposeCount);
+        Assert.Null(controller.ActiveHost);
+    }
+
+    [Fact]
+    public async Task AppLifecycleController_ShutdownSynchronously_DoesNotThrowOnInvalidTimeout()
+    {
+        var fakeHost = new FakeHost();
+        var tcs = new TaskCompletionSource<HostLifecycleState>();
+        using var controller = new AppLifecycleController(ImmediateUiDispatcher.Instance, () => fakeHost);
+
+        controller.Start(state =>
+        {
+            if (state is not HostLifecycleState.Starting)
+            {
+                tcs.TrySetResult(state);
+            }
+        });
+
+        _ = Assert.IsType<HostLifecycleState.Running>(await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        var exception = Record.Exception(() => controller.ShutdownSynchronously(TimeSpan.FromSeconds(-2)));
+        Assert.Null(exception);
+        Assert.Null(controller.ActiveHost);
+    }
+
+    [Fact]
+    public async Task AppLifecycleController_ShutdownAsync_SharesInFlightShutdownWithShutdownSynchronously()
+    {
+        using var shutdownEntered = new ManualResetEventSlim(false);
+        using var allowShutdownFinish = new ManualResetEventSlim(false);
+        var fakeHost = new FakeHost
+        {
+            OnShutdown = () =>
+            {
+                shutdownEntered.Set();
+                allowShutdownFinish.Wait(TimeSpan.FromSeconds(5));
+            },
+        };
+        var startedTcs = new TaskCompletionSource<HostLifecycleState>();
+        using var controller = new AppLifecycleController(ImmediateUiDispatcher.Instance, () => fakeHost);
+
+        try
+        {
+            controller.Start(state =>
+            {
+                if (state is not HostLifecycleState.Starting)
+                {
+                    startedTcs.TrySetResult(state);
+                }
+            });
+
+            _ = Assert.IsType<HostLifecycleState.Running>(await startedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            var asyncShutdown = controller.ShutdownAsync(TimeSpan.FromSeconds(5));
+            Assert.True(shutdownEntered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(asyncShutdown.IsCompleted);
+
+            // Simulate AppDomain.ProcessExit racing with an in-flight UI-initiated async shutdown:
+            // ShutdownSynchronously must join the shared shutdown task instead of returning early
+            // before host.Shutdown() releases app.lock.
+            var syncShutdown = Task.Run(() => controller.ShutdownSynchronously(TimeSpan.FromSeconds(5)));
+            var completedEarly = await Task.WhenAny(syncShutdown, Task.Delay(TimeSpan.FromMilliseconds(100))) == syncShutdown;
+            Assert.False(completedEarly);
+
+            allowShutdownFinish.Set();
+            await Task.WhenAll(asyncShutdown, syncShutdown).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(1, fakeHost.ShutdownCount);
+            Assert.Equal(1, fakeHost.DisposeCount);
+            Assert.Null(controller.ActiveHost);
+        }
+        finally
+        {
+            allowShutdownFinish.Set();
+        }
+    }
+
+    [Fact]
+    public async Task AppLifecycleController_ShutdownAsync_HandlesTimeoutAndInvalidTimeoutWithoutThrowing()
+    {
+        using var shutdownEntered = new ManualResetEventSlim(false);
+        using var allowShutdownFinish = new ManualResetEventSlim(false);
+        var fakeHost = new FakeHost
+        {
+            OnShutdown = () =>
+            {
+                shutdownEntered.Set();
+                allowShutdownFinish.Wait(TimeSpan.FromSeconds(5));
+            },
+        };
+        var startedTcs = new TaskCompletionSource<HostLifecycleState>();
+        using var controller = new AppLifecycleController(ImmediateUiDispatcher.Instance, () => fakeHost);
+
+        try
+        {
+            controller.Start(state =>
+            {
+                if (state is not HostLifecycleState.Starting)
+                {
+                    startedTcs.TrySetResult(state);
+                }
+            });
+
+            _ = Assert.IsType<HostLifecycleState.Running>(await startedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            var timeoutException = await Record.ExceptionAsync(() =>
+                controller.ShutdownAsync(TimeSpan.FromMilliseconds(50)));
+            Assert.Null(timeoutException);
+            Assert.True(shutdownEntered.Wait(TimeSpan.FromSeconds(5)));
+
+            var invalidTimeoutException = await Record.ExceptionAsync(() =>
+                controller.ShutdownAsync(TimeSpan.FromSeconds(-2)));
+            Assert.Null(invalidTimeoutException);
+            Assert.Null(controller.ActiveHost);
+        }
+        finally
+        {
+            allowShutdownFinish.Set();
+        }
+    }
+
+    [Fact]
+    public async Task SettingsStore_UpdateAsync_AutoStartUp_TracksPendingStateAndRejectsDuplicateInFlight()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var callCount = 0;
+        var shouldFail = true;
+        var host = new FakeHost();
+        host.OnUpdateSettings = patch =>
+        {
+            Interlocked.Increment(ref callCount);
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+            if (shouldFail)
+            {
+                throw new CrossPasteException.InvalidInput("startup_task_busy");
+            }
+            var current = host.CurrentSettings();
+            return current with
+            {
+                Revision = current.Revision + 1,
+                EnableAutoStartUp = patch.EnableAutoStartUp ?? current.EnableAutoStartUp,
+            };
+        };
+
+        using var store = new SettingsStore(ImmediateUiDispatcher.Instance);
+        var pendingEvents = 0;
+        store.PendingUpdatesChanged += () => Interlocked.Increment(ref pendingEvents);
+        store.Attach(host);
+
+        try
+        {
+            var initial = store.Snapshot.EnableAutoStartUp;
+            var toggled = !initial;
+            Assert.False(store.IsUpdatingAutoStartUp);
+            Assert.Equal(initial, store.EffectiveAutoStartUp);
+
+            var firstUpdate = store.UpdateAsync(new SettingsPatch(EnableAutoStartUp: toggled));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(store.IsUpdatingAutoStartUp);
+            Assert.Equal(toggled, store.EffectiveAutoStartUp);
+            Assert.Equal(1, Volatile.Read(ref pendingEvents));
+
+            // A duplicate in-flight toggle must be rejected without invoking the host a second time.
+            var duplicateOk = await store.UpdateAsync(new SettingsPatch(EnableAutoStartUp: initial));
+            Assert.False(duplicateOk);
+            Assert.Equal(1, Volatile.Read(ref callCount));
+
+            // Failure clears pending state and reverts EffectiveAutoStartUp to committed snapshot.
+            release.Set();
+            var firstOk = await firstUpdate.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(firstOk);
+            Assert.False(store.IsUpdatingAutoStartUp);
+            Assert.Equal(initial, store.EffectiveAutoStartUp);
+            Assert.Equal(initial, store.Snapshot.EnableAutoStartUp);
+            Assert.Equal(2, Volatile.Read(ref pendingEvents));
+
+            // Subsequent update succeeds and commits new value.
+            shouldFail = false;
+            var secondOk = await store.UpdateAsync(new SettingsPatch(EnableAutoStartUp: toggled))
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(secondOk);
+            Assert.False(store.IsUpdatingAutoStartUp);
+            Assert.Equal(toggled, store.EffectiveAutoStartUp);
+            Assert.Equal(toggled, store.Snapshot.EnableAutoStartUp);
+            Assert.Equal(2, Volatile.Read(ref callCount));
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task SettingsStore_DrainPendingUpdatesAsync_WaitsAfterDisposeAndRespectsTimeout()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var host = new FakeHost();
+        host.OnUpdateSettings = patch =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+            var current = host.CurrentSettings();
+            return current with
+            {
+                Revision = current.Revision + 1,
+                EnableAutoStartUp = patch.EnableAutoStartUp ?? current.EnableAutoStartUp,
+            };
+        };
+
+        var store = new SettingsStore(ImmediateUiDispatcher.Instance);
+        store.Attach(host);
+
+        try
+        {
+            var updateTask = store.UpdateAsync(new SettingsPatch(EnableAutoStartUp: false));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+
+            // TeardownShellResourcesForShutdown disposes SettingsStore before CompleteQuitAfterHostShutdownAsync
+            // drains pending host updates; DrainPendingUpdatesAsync must still wait for the in-flight call.
+            store.Dispose();
+
+            var drainShort = await Record.ExceptionAsync(() =>
+                store.DrainPendingUpdatesAsync(TimeSpan.FromMilliseconds(50)));
+            Assert.Null(drainShort);
+
+            var drainWait = store.DrainPendingUpdatesAsync(TimeSpan.FromSeconds(5));
+            var finishedEarly = await Task.WhenAny(drainWait, Task.Delay(TimeSpan.FromMilliseconds(100))) == drainWait;
+            Assert.False(finishedEarly);
+
+            release.Set();
+            await drainWait.WaitAsync(TimeSpan.FromSeconds(5));
+            await updateTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            release.Set();
+            store.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task HistoryStore_GetPasteDetailAsync_ReturnsNullOnNonCrossPasteException()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost
+        {
+            OnGetPasteDetail = _ => throw new ObjectDisposedException("CrossPasteHost"),
+        };
+        using var store = new HistoryStore(dispatcher);
+        store.Attach(host);
+
+        var detail = await store.GetPasteDetailAsync(42);
+        Assert.Null(detail);
+        Assert.Null(store.LastError);
+
+        // CrossPasteException continues to populate LastError while returning null.
+        host.OnGetPasteDetail = _ => throw new CrossPasteException.InvalidInput("paste_missing");
+        var detailAfterFfiError = await store.GetPasteDetailAsync(42);
+        Assert.Null(detailAfterFfiError);
+        Assert.Contains("paste_missing", store.LastError);
     }
 
     [Fact]
@@ -2807,6 +3113,16 @@ public sealed class CoreLogicTests
         Assert.True(StorageStore.IsSupportedImportArchivePath(@"C:\exports\BACKUP.DATA"));
         Assert.False(StorageStore.IsSupportedImportArchivePath(@"C:\exports\backup.zip"));
         Assert.False(StorageStore.IsSupportedImportArchivePath(null));
+
+        var textOptions = StorageStore.LoadTextRetentionOptions();
+        Assert.Equal(0, textOptions[0].Minutes);
+        Assert.Equal("forever", textOptions[0].UnitKey);
+        Assert.Contains(textOptions, o => o.Minutes == 1 && o.UnitKey == "minute");
+        Assert.Contains(textOptions, o => o.Minutes == 30 && o.UnitKey == "minute");
+
+        var withCustom = StorageStore.LoadTextRetentionOptionsForSelection(7);
+        Assert.Equal(textOptions.Length + 1, withCustom.Length);
+        Assert.Contains(withCustom, o => o.Minutes == 7 && o.Quantity == 7 && o.UnitKey == "minute");
     }
 
     [Fact]

@@ -433,8 +433,8 @@ impl OpenGraphService {
             Err(error) => {
                 debug!(
                     paste_id = paste_data.id,
-                    url = %url_item.url,
-                    %error,
+                    error_kind = error.log_kind(),
+                    http_status = error.http_status(),
                     "OpenGraph HTML fetch failed"
                 );
                 return;
@@ -460,7 +460,7 @@ impl OpenGraphService {
         }
 
         let Some(image_url) = metadata.image_url else {
-            debug!(paste_id = paste_data.id, url = %url_item.url, "No OpenGraph image found");
+            debug!(paste_id = paste_data.id, "No OpenGraph image found");
             return;
         };
 
@@ -473,8 +473,8 @@ impl OpenGraphService {
             Err(error) => {
                 debug!(
                     paste_id = paste_data.id,
-                    image_url = %image_url,
-                    %error,
+                    error_kind = error.log_kind(),
+                    http_status = error.http_status(),
                     "OpenGraph image fetch failed"
                 );
                 return;
@@ -493,7 +493,6 @@ impl OpenGraphService {
         if !written {
             debug!(
                 paste_id = paste_data.id,
-                image_url = %image_url,
                 "Failed to decode or persist OpenGraph preview image"
             );
             return;

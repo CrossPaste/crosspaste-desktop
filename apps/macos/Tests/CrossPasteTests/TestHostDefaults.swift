@@ -28,6 +28,10 @@ extension AppHostProtocol {
     public func openNetworkSettings() throws {}
     public func releaseIdleMemory() {}
 
+    public func refreshLaunchAtLogin() throws -> SettingsSnapshot {
+        try currentSettings()
+    }
+
     // Default test stubs for Account host methods so unrelated test probe hosts do not need to
     // duplicate unused boilerplate.
     public func currentAccount() throws -> AccountSnapshot {

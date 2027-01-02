@@ -13,7 +13,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::executor::{configure_plugin_environment, resolve_plugin_command};
+use crate::executor::{
+    configure_plugin_environment, require_real_plugin_directory, resolve_plugin_command_spec,
+};
 use crate::manifest::{PluginServiceConfig, ServiceRestartPolicy, capability};
 use crate::repository::{LocalPlugin, PluginRepository, PluginSource};
 use crate::requirements::plugin_extra_path_dirs;
@@ -1106,9 +1108,20 @@ async fn run_single_attempt(
         }
     };
 
-    let resolved = match resolve_plugin_command(&fp.directory, &fp.command, fp.source) {
+    if let Err(err) = require_real_plugin_directory(&fp.directory) {
+        let reason = err.to_string();
+        tracing::warn!(plugin_id = %fp.plugin_id, %reason, "Refusing to launch service plugin from unsafe directory");
+        return AttemptOutcome::Exited {
+            ran_ready_for: None,
+            clean_exit: false,
+            reason,
+        };
+    }
+
+    let resolved = match resolve_plugin_command_spec(&fp.directory, &fp.command, fp.source) {
         Ok(resolved) => resolved,
-        Err(reason) => {
+        Err(err) => {
+            let reason = err.to_string();
             tracing::warn!(plugin_id = %fp.plugin_id, %reason, "Refusing to launch service plugin with unsafe command");
             return AttemptOutcome::Exited {
                 ran_ready_for: None,
@@ -1117,19 +1130,16 @@ async fn run_single_attempt(
             };
         }
     };
-    let Some((program, args)) = resolved.split_first() else {
-        return AttemptOutcome::Exited {
-            ran_ready_for: None,
-            clean_exit: false,
-            reason: "plugin command is empty".to_owned(),
-        };
-    };
 
     let mut env: HashMap<String, String> = std::env::vars().collect();
     configure_plugin_environment(&mut env, None, language, None, &ctx.extra_path_dirs);
 
-    let mut cmd = Command::new(program);
-    cmd.args(args)
+    let mut cmd = Command::new(&resolved.program);
+    #[cfg(unix)]
+    if let Some(arg0) = &resolved.invocation_arg0 {
+        cmd.arg0(arg0);
+    }
+    cmd.args(&resolved.args)
         .current_dir(&fp.directory)
         .env_clear()
         .envs(env)

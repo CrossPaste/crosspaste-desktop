@@ -278,6 +278,12 @@ public sealed partial class HistoryStore
             NotifyChanged();
             return null;
         }
+        catch (Exception)
+        {
+            // Host shutdown/disposal or transient runtime failure: fall back cleanly to null,
+            // matching LoadConnectedDevicesAsync and LoadPasteTagsAsync.
+            return null;
+        }
     }
 
     private void SetPendingCut(long pasteId)

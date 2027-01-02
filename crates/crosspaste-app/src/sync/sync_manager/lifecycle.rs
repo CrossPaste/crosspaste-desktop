@@ -11,7 +11,7 @@ use crosspaste_core::dto::sync::SyncInfo;
 use crosspaste_storage::sync::SyncRuntimeInfo;
 use tokio::task::JoinSet;
 
-use crate::sync::sync_event::SyncEvent;
+use crate::sync::sync_event::{DiscoverySource, SyncEvent};
 
 use super::policy::{PerPeerEventQueue, plan_discovery_refresh};
 use super::{SyncManager, lock};
@@ -157,9 +157,30 @@ impl SyncManager {
         }
     }
 
-    /// Queue a discovery hint. Telnet supplies the request IP and Bonjour supplies resolved
-    /// addresses, so the untrusted payload cannot nominate unrelated hosts for probing.
+    /// Queue an mDNS discovery hint. Bonjour supplies resolved addresses so the untrusted
+    /// payload cannot nominate unrelated hosts for probing.
     pub fn refresh_from_discovery(&self, info: SyncInfo, source_addresses: &[IpAddr]) {
+        self.refresh_from_discovery_with_source(info, source_addresses, DiscoverySource::Mdns);
+    }
+
+    /// Queue a discovery hint extracted from an unauthenticated inbound `GET /sync/telnet`
+    /// header. Unlike mDNS hints, pin-mismatch outcomes from this source may only trigger
+    /// ECDH-authenticated certificate rotation (`Rotated`) and must never move an offline
+    /// Protocol v4 peer into `UNVERIFIED` or populate `provisional_unverified_targets`.
+    pub fn refresh_from_telnet_discovery(&self, info: SyncInfo, source_addresses: &[IpAddr]) {
+        self.refresh_from_discovery_with_source(
+            info,
+            source_addresses,
+            DiscoverySource::TelnetHeader,
+        );
+    }
+
+    fn refresh_from_discovery_with_source(
+        &self,
+        info: SyncInfo,
+        source_addresses: &[IpAddr],
+        source: DiscoverySource,
+    ) {
         if !self.started.load(Ordering::SeqCst) {
             return;
         }
@@ -168,6 +189,7 @@ impl SyncManager {
             &self.local_device_id(),
             &info,
             source_addresses,
+            source,
         ) else {
             return;
         };
@@ -232,8 +254,11 @@ impl SyncManager {
         // Subscribed before the first read, so no write between the two is missed
         let mut changes = self.sync_runtime_info_dao.subscribe();
         loop {
-            match self.sync_runtime_info_dao.get_all_sync_runtime_infos() {
-                Ok(list) => {
+            let dao = self.sync_runtime_info_dao.clone();
+            let list_result =
+                tokio::task::spawn_blocking(move || dao.get_all_sync_runtime_infos()).await;
+            match list_result {
+                Ok(Ok(list)) => {
                     let mut peers = Vec::with_capacity(list.len());
                     for info in list {
                         if self.is_self_runtime_info(&info) {
@@ -245,23 +270,49 @@ impl SyncManager {
                             self.sync_resolver
                                 .ws_sessions()
                                 .close_peer(&info.app_instance_id);
-                            if let Err(e) =
-                                self.sync_resolver.revoke_peer_key(&info.app_instance_id)
-                            {
-                                tracing::error!(
-                                    peer = %info.app_instance_id,
-                                    "failed to revoke stale self-device trust key: {e}"
-                                );
-                                continue;
+                            let resolver = self.sync_resolver.clone();
+                            let peer_id = info.app_instance_id.clone();
+                            let revoke_res = tokio::task::spawn_blocking(move || {
+                                resolver.revoke_peer_key(&peer_id)
+                            })
+                            .await;
+                            match revoke_res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    tracing::error!(
+                                        peer = %info.app_instance_id,
+                                        "failed to revoke stale self-device trust key: {e}"
+                                    );
+                                    continue;
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        peer = %info.app_instance_id,
+                                        "stale self-device trust key revocation worker failed: {e}"
+                                    );
+                                    continue;
+                                }
                             }
-                            if let Err(e) = self
-                                .sync_runtime_info_dao
-                                .delete_sync_runtime_info(&info.app_instance_id)
-                            {
-                                tracing::error!(
-                                    peer = %info.app_instance_id,
-                                    "failed to remove stale self-device row: {e}"
-                                );
+                            let dao = self.sync_runtime_info_dao.clone();
+                            let peer_id = info.app_instance_id.clone();
+                            let delete_res = tokio::task::spawn_blocking(move || {
+                                dao.delete_sync_runtime_info(&peer_id)
+                            })
+                            .await;
+                            match delete_res {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(e)) => {
+                                    tracing::error!(
+                                        peer = %info.app_instance_id,
+                                        "failed to remove stale self-device row: {e}"
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        peer = %info.app_instance_id,
+                                        "stale self-device row removal worker failed: {e}"
+                                    );
+                                }
                             }
                         } else {
                             peers.push(info);
@@ -269,7 +320,8 @@ impl SyncManager {
                     }
                     self.apply_sync_runtime_infos(peers);
                 }
-                Err(e) => tracing::error!("failed to read the devices: {e}"),
+                Ok(Err(e)) => tracing::error!("failed to read the devices: {e}"),
+                Err(e) => tracing::error!("device list reader worker failed: {e}"),
             }
             if changes.changed().await.is_err() {
                 return;

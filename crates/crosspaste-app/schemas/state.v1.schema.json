@@ -71,6 +71,10 @@
             "showInstallCliPrompt": {
               "type": "boolean",
               "default": true
+            },
+            "pendingLoginItemRegistration": {
+              "type": "boolean",
+              "default": false
             }
           }
         },

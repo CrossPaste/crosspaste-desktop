@@ -935,6 +935,7 @@ async fn handle_device_add(
         AddDeviceOutcome::NotDiscoverable(message) => {
             msg(StatusCode::UNPROCESSABLE_ENTITY, message)
         }
+        AddDeviceOutcome::IdentityMismatch(message) => msg(StatusCode::CONFLICT, message),
         AddDeviceOutcome::Unreachable(message) => msg(StatusCode::BAD_GATEWAY, message),
         AddDeviceOutcome::Error(message) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -971,11 +972,14 @@ async fn handle_device_block(
     State(state): State<CliRouterState>,
     Path(app_instance_id): Path<String>,
 ) -> Response {
-    match state.cli_pairing_service.block_device(&app_instance_id) {
-        BlockOutcome::Blocked(message) => msg(StatusCode::OK, message),
-        BlockOutcome::AlreadyPaired(message) => msg(StatusCode::CONFLICT, message),
-        BlockOutcome::NotFound(message) => msg(StatusCode::NOT_FOUND, message),
-        BlockOutcome::Error(message) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
+    let pairing_service = state.cli_pairing_service.clone();
+    match tokio::task::spawn_blocking(move || pairing_service.block_device(&app_instance_id)).await
+    {
+        Ok(BlockOutcome::Blocked(message)) => msg(StatusCode::OK, message),
+        Ok(BlockOutcome::AlreadyPaired(message)) => msg(StatusCode::CONFLICT, message),
+        Ok(BlockOutcome::NotFound(message)) => msg(StatusCode::NOT_FOUND, message),
+        Ok(BlockOutcome::Error(message)) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
@@ -983,13 +987,16 @@ async fn handle_device_unblock(
     State(state): State<CliRouterState>,
     Path(app_instance_id): Path<String>,
 ) -> Response {
-    match state.cli_pairing_service.unblock_device(&app_instance_id) {
-        Ok(true) => msg(StatusCode::OK, format!("Unblocked {app_instance_id}.")),
-        Ok(false) => msg(
+    let pairing_service = state.cli_pairing_service.clone();
+    let target = app_instance_id.clone();
+    match tokio::task::spawn_blocking(move || pairing_service.unblock_device(&target)).await {
+        Ok(Ok(true)) => msg(StatusCode::OK, format!("Unblocked {app_instance_id}.")),
+        Ok(Ok(false)) => msg(
             StatusCode::NOT_FOUND,
             format!("Device {app_instance_id} is not blocked."),
         ),
-        Err(message) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Ok(Err(message)) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 

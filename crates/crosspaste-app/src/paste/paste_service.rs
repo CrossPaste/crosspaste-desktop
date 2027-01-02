@@ -600,6 +600,12 @@ impl PasteService {
 
         let written = runtime.block_on(pasteboard.try_write_pasteboard(&paste, true, write_scope));
         if !written {
+            tracing::warn!(
+                paste_id,
+                ?scope,
+                paste_type = paste.paste_type,
+                "Failed to write paste to system clipboard"
+            );
             return Err(PasteServiceError::ClipboardWriteFailed(format!(
                 "paste {paste_id} could not be written to the system clipboard"
             )));
@@ -609,6 +615,13 @@ impl PasteService {
             self.paste_dao.update_create_time(paste_id)?;
         }
 
+        tracing::debug!(
+            paste_id,
+            ?scope,
+            update_create_time,
+            paste_type = paste.paste_type,
+            "Wrote paste to system clipboard"
+        );
         Ok(PasteClipboardOutcome {
             paste_id,
             written_to_clipboard: true,
@@ -699,6 +712,12 @@ impl PasteService {
         };
 
         if !written {
+            tracing::warn!(
+                ?kind,
+                paste_id = paste.id,
+                paste_type = paste.paste_type,
+                "Failed to write shortcut paste to system clipboard"
+            );
             return Err(PasteServiceError::ClipboardWriteFailed(format!(
                 "paste {} could not be written to the system clipboard",
                 paste.id
@@ -707,6 +726,12 @@ impl PasteService {
 
         self.paste_dao.update_create_time(paste.id)?;
 
+        tracing::debug!(
+            ?kind,
+            paste_id = paste.id,
+            paste_type = paste.paste_type,
+            "Prepared shortcut paste on system clipboard"
+        );
         Ok(Some(PasteClipboardOutcome {
             paste_id: paste.id,
             written_to_clipboard: true,
@@ -745,6 +770,7 @@ impl PasteService {
         } else {
             false
         };
+        tracing::debug!(paste_id, written, "Recorded extracted text paste");
         Ok(Some(PasteClipboardOutcome {
             paste_id,
             written_to_clipboard: written,
@@ -759,6 +785,7 @@ impl PasteService {
     ) -> Result<(), PasteServiceError> {
         self.delayed_delete
             .schedule_cut(paste_id, delay_ms, runtime)?;
+        tracing::debug!(paste_id, delay_ms, "Scheduled delayed cut delete");
         Ok(())
     }
 
@@ -767,6 +794,7 @@ impl PasteService {
         if !cancelled {
             return Err(PasteServiceError::PasteNotFound { paste_id });
         }
+        tracing::debug!(paste_id, "Cancelled delayed cut delete");
         Ok(())
     }
 

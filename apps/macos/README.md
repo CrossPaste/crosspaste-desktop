@@ -48,7 +48,7 @@ With a real certificate, macOS attaches a stable Designated Requirement (`CFBund
 ```
 
 > **Version & Bundle ID continuity**:
-> - `CFBundleIdentifier` is `com.crosspaste.mac` (matching Kotlin Desktop so macOS Keychain ACLs, TCC Accessibility/Local Network permissions, `LaunchAgents/com.crosspaste.mac.plist`, `crosspaste://` URL handling, and Sparkle upgrades stay continuous when replacing Kotlin in `CrossPaste/crosspaste-desktop`).
+> - `CFBundleIdentifier` is `com.crosspaste.mac` (matching Kotlin Desktop so macOS Keychain ACLs, TCC Accessibility/Local Network permissions, legacy `LaunchAgents/com.crosspaste.mac.plist` cleanup and `SMAppService.mainApp` login-item migration, `crosspaste://` URL handling, and Sparkle upgrades stay continuous when replacing Kotlin in `CrossPaste/crosspaste-desktop`).
 > - `CFBundleVersion` is `<version>.<revision>` (e.g. `3.0.0.1`), which is strictly greater than legacy Kotlin `2.3.1.<rev>` under Sparkle's version comparator.
 > - `build.sh` validates `--version` against the root `Cargo.toml` workspace version and refuses mismatches.
 > - Release builds strip non-global symbols by default (`--strip`; pass `--no-strip` to keep symbols), bundle `LICENSE` + `LICENSE-material-symbols.txt`, and sign `Sparkle.framework` (`Downloader.xpc`, `Installer.xpc`, `Autoupdate`, `Updater.app`, framework), `crosspaste-cli`, `CrossPaste.app` (with `apps/macos/packaging/CrossPaste.entitlements`), and `.dmg` in strict inside-out Hardened Runtime order.

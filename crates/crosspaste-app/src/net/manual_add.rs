@@ -7,13 +7,15 @@ use std::net::SocketAddr;
 
 use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
 
+#[cfg(test)]
 use crate::config::DEFAULT_PORT;
 use crate::device::is_self_sync_info;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::{
-    HostAndPort, is_valid_host, is_valid_ip, normalize_host, normalize_routable_ipv4,
-    resolve_hostname_to_ipv4s,
+    HostAndPort, is_valid_ip, normalize_host, normalize_routable_ipv4, resolve_hostname_to_ipv4s,
 };
+
+pub use crosspaste_cli_protocol::manual_add::parse_manual_address;
 
 /// Outcome of probing a manually specified `host:port` via `GET /sync/syncInfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,65 +29,6 @@ pub enum ManualAddFetchOutcome {
     NotDiscoverable,
     /// Target peer could not be reached over TCP/HTTP(S).
     Unreachable,
-}
-
-/// Parses a user-supplied `<host>[:port]` manual target into a normalized [`HostAndPort`].
-///
-/// Accepts IPv4 literals (stripping leading octet zeros, e.g. `192.168.001.010` ->
-/// `192.168.1.10`) or RFC 1123 hostnames (`myhost.local`, `ubuntu.orb.local`, `localhost`),
-/// with an optional `:port` in `1..=65535` (defaulting to [`DEFAULT_PORT`]).
-///
-/// Rejects schemes (`http://...`), paths, credentials, whitespace, IPv6 literals, and
-/// non-digit or out-of-range ports.
-pub fn parse_manual_address(input: &str) -> Result<HostAndPort, String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("address must not be empty; expected <host>[:port]".to_owned());
-    }
-    if trimmed.contains("://") {
-        return Err(format!(
-            "invalid address '{trimmed}': omit the scheme and pass <host>[:port]"
-        ));
-    }
-
-    let (raw_host, raw_port) = match trimmed.split_once(':') {
-        Some((host, port)) => {
-            if port.contains(':') {
-                return Err(format!(
-                    "invalid address '{trimmed}': expected <host>[:port] with an IPv4 address or hostname"
-                ));
-            }
-            (host, Some(port))
-        }
-        None => (trimmed, None),
-    };
-
-    if raw_host.is_empty() || !is_valid_host(raw_host) {
-        return Err(format!(
-            "invalid host in '{trimmed}': expected an IPv4 address or hostname"
-        ));
-    }
-
-    let port = match raw_port {
-        None => DEFAULT_PORT,
-        Some(port_str) => {
-            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!(
-                    "invalid port in '{trimmed}': expected a port number between 1 and 65535"
-                ));
-            }
-            match port_str.parse::<u16>() {
-                Ok(p) if p > 0 => p,
-                _ => {
-                    return Err(format!(
-                        "invalid port in '{trimmed}': expected a port number between 1 and 65535"
-                    ));
-                }
-            }
-        }
-    };
-
-    Ok(HostAndPort::new(normalize_host(raw_host), port))
 }
 
 /// Fetches `/sync/syncInfo` for manual device add, with a connected/resolved-IPv4 fallback for
