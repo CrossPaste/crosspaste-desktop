@@ -509,7 +509,7 @@ impl NativeMessagingHostService {
     /// Computes the current [`NativeHostState`] from live `CloudSession` and `ConfigManager`.
     pub fn current_state(&self) -> NativeHostState {
         let snapshot = self.cloud_session.current_snapshot();
-        let cloud_sync_enabled = self.config_manager.current().sync.enable_cloud_sync;
+        let cloud_sync_enabled = self.config_manager.current().sync.is_cloud_sync_active();
         native_host_state_from_runtime(std::process::id(), &snapshot, cloud_sync_enabled)
     }
 
@@ -618,7 +618,7 @@ impl NativeMessagingHostService {
         loop {
             let live_state = {
                 let snapshot = session_rx.borrow_and_update().clone();
-                let cfg_enabled = config_rx.borrow_and_update().1.sync.enable_cloud_sync;
+                let cfg_enabled = config_rx.borrow_and_update().1.sync.is_cloud_sync_active();
                 native_host_state_from_runtime(std::process::id(), &snapshot, cfg_enabled)
             };
             if last_written.as_ref() != Some(&live_state) && self.write_state_files(&live_state) {

@@ -52,14 +52,19 @@ struct DeviceCardContainer<Content: View>: View {
 struct LocalDeviceRowCard: View {
     @ObservedObject var localeStore: LocaleStore
     let localDevice: LocalDeviceViewModel
-    let onClick: () -> Void
+    var isClickable: Bool = true
+    let onClick: (() -> Void)?
 
     @Environment(\.crossPasteTheme) private var theme
 
     var body: some View {
-        DeviceCardContainer(isClickable: true, onClick: onClick) {
+        let cloudVisual = resolveLocalCloudStatusPresentation(local: localDevice)
+            .map { SyncStateVisual.from(presentation: $0, theme: theme) }
+
+        DeviceCardContainer(isClickable: isClickable, onClick: onClick) {
             HStack(spacing: CrossPasteUISize.medium) {
                 DevicePlatformBadge(icon: localDevice.platformKind.icon, tint: theme.primary)
+                    .fixedSize()
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: CrossPasteUISize.tiny) {
@@ -81,8 +86,14 @@ struct LocalDeviceRowCard: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(0)
 
-                Spacer(minLength: 0)
+                if let cloudVisual {
+                    SyncStateTagView(localeStore: localeStore, style: cloudVisual.tag)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
+                }
             }
         }
     }
@@ -106,11 +117,14 @@ struct PairedDeviceRowCard: View {
     }
 
     var body: some View {
-        let visual = SyncStateVisual.resolve(
+        let localDevice = devicesStore.snapshot.localDevice
+        let presentation = resolvePeerStatusPresentation(
             device: device,
             connecting: connectingVisible,
-            theme: theme
+            localCloudAllowSend: localDevice.cloudAllowSend,
+            localCloudAllowReceive: localDevice.cloudAllowReceive
         )
+        let visual = SyncStateVisual.from(presentation: presentation, theme: theme)
 
         DeviceCardContainer(isClickable: isClickable, onClick: onClick) {
             HStack(spacing: CrossPasteUISize.medium) {
@@ -124,23 +138,16 @@ struct PairedDeviceRowCard: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    HStack(spacing: 6) {
-                        let osLabel = [device.platformDisplayName, device.platformVersion]
-                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                            .filter { !$0.isEmpty }
-                            .joined(separator: " ")
-                        if !osLabel.isEmpty {
-                            Text(osLabel)
-                                .font(theme.font(size: 12, weight: .regular))
-                                .foregroundStyle(theme.onSurfaceVariant)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                        DeviceChannelBadgeView(
-                            localeStore: localeStore,
-                            channel: device.channel,
-                            cloudOnline: device.cloudOnline
-                        )
+                    let osLabel = [device.platformDisplayName, device.platformVersion]
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
+                    if !osLabel.isEmpty {
+                        Text(osLabel)
+                            .font(theme.font(size: 12, weight: .regular))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
 
                     if device.lan?.isLegacyTransport == true {
@@ -330,163 +337,84 @@ struct DevicePlatformBadge: View {
 
 struct SyncStateTagStyle {
     let labelKey: String
+    let tooltipStatusKey: String
+    let tooltipChannelKey: String?
     let containerColor: Color
     let contentColor: Color
     let icon: CrossPasteIcon
-}
-
-struct DeviceChannelBadgeView: View {
-    @ObservedObject var localeStore: LocaleStore
-    let channel: DeviceTransportChannel
-    let cloudOnline: Bool
-
-    @Environment(\.crossPasteTheme) private var theme
-
-    var body: some View {
-        let badge = resolveDeviceChannelBadge(channel: channel, cloudOnline: cloudOnline)
-        let label = localeStore.t(deviceChannelBadgeI18nKey(badge: badge))
-        let (icon, container, content): (CrossPasteIcon, Color, Color) = {
-            switch badge {
-            case .lanDirect:
-                return (.link, theme.neutralContainer, theme.neutralOnContainer)
-            case .cloudOnline:
-                return (.cloud, theme.infoContainer, theme.infoOnContainer)
-            case .cloudOffline:
-                return (.cloud, theme.neutralContainer, theme.neutralOnContainer)
-            case .dualChannel:
-                return (.syncAlt, theme.primaryContainer, theme.onPrimaryContainer)
-            }
-        }()
-
-        HStack(spacing: 3) {
-            CrossPasteIconView(icon, size: 11)
-                .foregroundStyle(content)
-            Text(label)
-                .font(theme.font(size: 10.5, weight: .medium))
-                .foregroundStyle(content)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(Capsule().fill(container))
-        .fixedSize(horizontal: true, vertical: false)
-    }
 }
 
 struct SyncStateVisual {
     let iconColor: Color
     let tag: SyncStateTagStyle
 
-    static func resolve(
-        device: DeviceUiModel,
-        connecting: Bool,
+    static func from(
+        presentation: DeviceStatusPresentation,
         theme: CrossPasteTheme
     ) -> SyncStateVisual {
-        if connecting {
-            return SyncStateVisual(
-                iconColor: theme.primary,
-                tag: SyncStateTagStyle(
-                    labelKey: "sync_status_connecting",
-                    containerColor: theme.primary,
-                    contentColor: theme.onPrimary,
-                    icon: .autorenew
-                )
+        let (containerColor, contentColor) = tagColors(
+            tone: presentation.tagTone,
+            solidFill: presentation.solidFill,
+            theme: theme
+        )
+        return SyncStateVisual(
+            iconColor: iconTint(tone: presentation.platformIconTone, theme: theme),
+            tag: SyncStateTagStyle(
+                labelKey: presentation.labelKey,
+                tooltipStatusKey: presentation.tooltipStatusKey,
+                tooltipChannelKey: presentation.tooltipChannelKey,
+                containerColor: containerColor,
+                contentColor: contentColor,
+                icon: mapIcon(presentation.icon)
             )
+        )
+    }
+
+    private static func iconTint(tone: DeviceStatusTone, theme: CrossPasteTheme) -> Color {
+        switch tone {
+        case .success: return theme.successColor
+        case .info: return theme.infoColor
+        case .primary: return theme.primary
+        case .warning: return theme.warningColor
+        case .error: return theme.error
+        case .neutral: return theme.neutralColor
         }
-        if device.online {
-            if device.allowSend && device.allowReceive {
-                return SyncStateVisual(
-                    iconColor: theme.successColor,
-                    tag: SyncStateTagStyle(
-                        labelKey: "sync_status_synced",
-                        containerColor: theme.successContainer,
-                        contentColor: theme.successOnContainer,
-                        icon: .syncAlt
-                    )
-                )
-            } else if device.allowSend {
-                return SyncStateVisual(
-                    iconColor: theme.infoColor,
-                    tag: SyncStateTagStyle(
-                        labelKey: "sync_status_outgoing_only",
-                        containerColor: theme.infoContainer,
-                        contentColor: theme.infoOnContainer,
-                        icon: .arrowForward
-                    )
-                )
-            } else if device.allowReceive {
-                return SyncStateVisual(
-                    iconColor: theme.infoColor,
-                    tag: SyncStateTagStyle(
-                        labelKey: "sync_status_incoming_only",
-                        containerColor: theme.infoContainer,
-                        contentColor: theme.infoOnContainer,
-                        icon: .arrowBack
-                    )
-                )
-            } else {
-                return SyncStateVisual(
-                    iconColor: theme.neutralColor,
-                    tag: SyncStateTagStyle(
-                        labelKey: "sync_status_paused",
-                        containerColor: theme.neutralContainer,
-                        contentColor: theme.neutralOnContainer,
-                        icon: .pause
-                    )
-                )
+    }
+
+    private static func tagColors(
+        tone: DeviceStatusTone,
+        solidFill: Bool,
+        theme: CrossPasteTheme
+    ) -> (Color, Color) {
+        if solidFill {
+            switch tone {
+            case .primary: return (theme.primary, theme.onPrimary)
+            case .error: return (theme.error, theme.onError)
+            default: break
             }
         }
-        switch device.lan?.connectState {
-        case .unmatched:
-            return SyncStateVisual(
-                iconColor: theme.warningColor,
-                tag: SyncStateTagStyle(
-                    labelKey: "sync_status_unmatched",
-                    containerColor: theme.warningContainer,
-                    contentColor: theme.warningOnContainer,
-                    icon: .warning
-                )
-            )
-        case .unverified:
-            return SyncStateVisual(
-                iconColor: theme.infoColor,
-                tag: SyncStateTagStyle(
-                    labelKey: "sync_status_unverified",
-                    containerColor: theme.warningContainer,
-                    contentColor: theme.warningOnContainer,
-                    icon: .shield
-                )
-            )
-        case .incompatible:
-            return SyncStateVisual(
-                iconColor: theme.error,
-                tag: SyncStateTagStyle(
-                    labelKey: "sync_status_incompatible",
-                    containerColor: theme.error,
-                    contentColor: theme.onError,
-                    icon: .close
-                )
-            )
-        case .connecting:
-            return SyncStateVisual(
-                iconColor: theme.primary,
-                tag: SyncStateTagStyle(
-                    labelKey: "sync_status_connecting",
-                    containerColor: theme.primary,
-                    contentColor: theme.onPrimary,
-                    icon: .autorenew
-                )
-            )
-        case .connected, .disconnected, .none:
-            return SyncStateVisual(
-                iconColor: theme.error,
-                tag: SyncStateTagStyle(
-                    labelKey: "sync_status_disconnected",
-                    containerColor: theme.errorContainer,
-                    contentColor: theme.onErrorContainer,
-                    icon: .linkOff
-                )
-            )
+        switch tone {
+        case .success: return (theme.successContainer, theme.successOnContainer)
+        case .info: return (theme.infoContainer, theme.infoOnContainer)
+        case .primary: return (theme.primaryContainer, theme.onPrimaryContainer)
+        case .warning: return (theme.warningContainer, theme.warningOnContainer)
+        case .error: return (theme.errorContainer, theme.onErrorContainer)
+        case .neutral: return (theme.neutralContainer, theme.neutralOnContainer)
+        }
+    }
+
+    private static func mapIcon(_ icon: DeviceStatusIcon) -> CrossPasteIcon {
+        switch icon {
+        case .syncAlt: return .syncAlt
+        case .arrowForward: return .arrowForward
+        case .arrowBack: return .arrowBack
+        case .pause: return .pause
+        case .autorenew: return .autorenew
+        case .linkOff: return .linkOff
+        case .cloud: return .cloud
+        case .warning: return .warning
+        case .shield: return .shield
+        case .close: return .close
         }
     }
 }
@@ -495,6 +423,15 @@ struct SyncStateTagView: View {
     @ObservedObject var localeStore: LocaleStore
     let style: SyncStateTagStyle
     @Environment(\.crossPasteTheme) private var theme
+
+    private var tooltipText: String {
+        let status = localeStore.t(style.tooltipStatusKey)
+        if let channelKey = style.tooltipChannelKey {
+            let channel = localeStore.t(channelKey)
+            return "\(status) · \(channel)"
+        }
+        return status
+    }
 
     var body: some View {
         HStack(spacing: CrossPasteUISize.tiny3X) {
@@ -513,6 +450,7 @@ struct SyncStateTagView: View {
         .background(style.containerColor)
         .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.tiny, style: .continuous))
         .shadow(color: Color.black.opacity(0.08), radius: 1.5, x: 0, y: 1)
+        .help(tooltipText)
     }
 }
 

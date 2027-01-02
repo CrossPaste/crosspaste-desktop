@@ -758,6 +758,30 @@ public struct AccountView: View {
                     if settings.enableCloudSync {
                         SettingRowDivider()
                         SettingSwitchRow(
+                            title: localeStore.t("cloud_allow_send"),
+                            subtitle: localeStore.t("cloud_allow_send_desc"),
+                            icon: .arrowForward,
+                            iconColor: theme.iconColors.blue,
+                            isSmall: true,
+                            isOn: settings.cloudAllowSend
+                        ) { enabled in
+                            _ = settingsStore.update(SettingsPatch(cloudAllowSend: enabled))
+                        }
+
+                        SettingRowDivider()
+                        SettingSwitchRow(
+                            title: localeStore.t("cloud_allow_receive"),
+                            subtitle: localeStore.t("cloud_allow_receive_desc"),
+                            icon: .arrowBack,
+                            iconColor: theme.iconColors.green,
+                            isSmall: true,
+                            isOn: settings.cloudAllowReceive
+                        ) { enabled in
+                            _ = settingsStore.update(SettingsPatch(cloudAllowReceive: enabled))
+                        }
+
+                        SettingRowDivider()
+                        SettingSwitchRow(
                             title: localeStore.t("cloud_sync_always_backup"),
                             subtitle: localeStore.t("cloud_sync_always_backup_desc"),
                             icon: .upload,
@@ -767,6 +791,8 @@ public struct AccountView: View {
                         ) { enabled in
                             _ = settingsStore.update(SettingsPatch(enableCloudHistoryBackup: enabled))
                         }
+                        .disabled(!settings.cloudAllowSend)
+                        .opacity(settings.cloudAllowSend ? 1.0 : 0.6)
 
                         SettingRowDivider()
                         SettingSwitchRow(
@@ -781,6 +807,8 @@ public struct AccountView: View {
                                 SettingsPatch(autoDownloadCloudOriginalImage: enabled)
                             )
                         }
+                        .disabled(!settings.cloudAllowReceive)
+                        .opacity(settings.cloudAllowReceive ? 1.0 : 0.6)
 
                         SettingRowDivider()
                         SettingCounterRow(
@@ -794,7 +822,7 @@ public struct AccountView: View {
                             maximum: 100,
                             step: 1,
                             unit: "MB",
-                            isEnabled: snapshot.hasCloudEntitlement
+                            isEnabled: snapshot.hasCloudEntitlement && settings.cloudAllowSend
                         ) { value in
                             _ = settingsStore.update(
                                 SettingsPatch(cloudAutoUploadMaxSizeMib: value)

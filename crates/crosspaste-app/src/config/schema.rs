@@ -254,6 +254,10 @@ pub struct SyncConfig {
     pub enable_remote_show_pairing_code: bool,
     #[serde(default = "default_true")]
     pub enable_cloud_sync: bool,
+    #[serde(default = "default_true")]
+    pub cloud_allow_send: bool,
+    #[serde(default = "default_true")]
+    pub cloud_allow_receive: bool,
     #[serde(default)]
     pub enable_cloud_history_backup: bool,
     #[serde(default = "default_true")]
@@ -426,6 +430,18 @@ impl SyncConfig {
 
     pub fn allows_paste(&self, paste: &PasteData) -> bool {
         self.paste_sync_policy().allows_paste(paste)
+    }
+
+    pub fn effective_cloud_allow_send(&self) -> bool {
+        self.enable_cloud_sync && self.cloud_allow_send
+    }
+
+    pub fn effective_cloud_allow_receive(&self) -> bool {
+        self.enable_cloud_sync && self.cloud_allow_receive
+    }
+
+    pub fn is_cloud_sync_active(&self) -> bool {
+        self.enable_cloud_sync && (self.cloud_allow_send || self.cloud_allow_receive)
     }
 }
 
@@ -682,6 +698,8 @@ impl Default for SyncConfig {
             enable_auto_pull_write_clipboard: false,
             enable_remote_show_pairing_code: true,
             enable_cloud_sync: true,
+            cloud_allow_send: true,
+            cloud_allow_receive: true,
             enable_cloud_history_backup: false,
             auto_download_cloud_original_image: true,
             cloud_auto_upload_max_size_mib: default_cloud_auto_upload_max_size_mib(),

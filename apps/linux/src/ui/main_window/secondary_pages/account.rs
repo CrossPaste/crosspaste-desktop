@@ -49,6 +49,8 @@ impl ActiveAccountCounters {
 /// Returns `true` when any cloud sync setting surfaced on the Account page changed.
 pub fn account_cloud_settings_changed(prev: &SettingsSnapshot, next: &SettingsSnapshot) -> bool {
     prev.enable_cloud_sync != next.enable_cloud_sync
+        || prev.cloud_allow_send != next.cloud_allow_send
+        || prev.cloud_allow_receive != next.cloud_allow_receive
         || prev.enable_cloud_history_backup != next.enable_cloud_history_backup
         || prev.auto_download_cloud_original_image != next.auto_download_cloud_original_image
         || prev.cloud_auto_upload_max_size_mib != next.cloud_auto_upload_max_size_mib
@@ -60,6 +62,8 @@ pub fn account_settings_only_counters_changed(
     next: &SettingsSnapshot,
 ) -> bool {
     prev.enable_cloud_sync == next.enable_cloud_sync
+        && prev.cloud_allow_send == next.cloud_allow_send
+        && prev.cloud_allow_receive == next.cloud_allow_receive
         && prev.enable_cloud_history_backup == next.enable_cloud_history_backup
         && prev.auto_download_cloud_original_image == next.auto_download_cloud_original_image
         && prev.cloud_auto_upload_max_size_mib != next.cloud_auto_upload_max_size_mib
@@ -599,13 +603,15 @@ fn build_cloud_sync_settings_card(
 ) -> gtk4::Widget {
     let entitled = snapshot.has_cloud_entitlement;
     let cloud_active = entitled && settings.enable_cloud_sync;
+    let cloud_send_active = cloud_active && settings.cloud_allow_send;
+    let cloud_receive_active = cloud_active && settings.cloud_allow_receive;
     let opts = SettingRowOptions {
         is_small: true,
         subtitle_max_lines: 2,
         ..SettingRowOptions::small()
     };
 
-    let mut rows: Vec<gtk4::Widget> = Vec::with_capacity(4);
+    let mut rows: Vec<gtk4::Widget> = Vec::with_capacity(6);
 
     // 1. Master Cloud Clipboard Sync switch
     {
@@ -626,7 +632,45 @@ fn build_cloud_sync_settings_card(
         ));
     }
 
-    // 2. Always back up to cloud history
+    // 2. Allow send to cloud
+    {
+        let c = ctrl.clone();
+        rows.push(setting_switch_item_with_options(
+            Some((CrossPasteIcon::ArrowForward, palette.icon_colors.blue)),
+            &ctrl.translate("cloud_allow_send"),
+            Some(&ctrl.translate("cloud_allow_send_desc")),
+            settings.cloud_allow_send,
+            cloud_active,
+            opts,
+            Box::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    cloud_allow_send: Some(v),
+                    ..Default::default()
+                });
+            }),
+        ));
+    }
+
+    // 3. Allow receive from cloud
+    {
+        let c = ctrl.clone();
+        rows.push(setting_switch_item_with_options(
+            Some((CrossPasteIcon::ArrowBack, palette.icon_colors.green)),
+            &ctrl.translate("cloud_allow_receive"),
+            Some(&ctrl.translate("cloud_allow_receive_desc")),
+            settings.cloud_allow_receive,
+            cloud_active,
+            opts,
+            Box::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    cloud_allow_receive: Some(v),
+                    ..Default::default()
+                });
+            }),
+        ));
+    }
+
+    // 4. Always back up to cloud history
     {
         let c = ctrl.clone();
         rows.push(setting_switch_item_with_options(
@@ -634,7 +678,7 @@ fn build_cloud_sync_settings_card(
             &ctrl.translate("cloud_sync_always_backup"),
             Some(&ctrl.translate("cloud_sync_always_backup_desc")),
             settings.enable_cloud_history_backup,
-            cloud_active,
+            cloud_send_active,
             opts,
             Box::new(move |v| {
                 c.update_settings_patch(SettingsPatch {
@@ -645,7 +689,7 @@ fn build_cloud_sync_settings_card(
         ));
     }
 
-    // 3. Auto-download original images
+    // 5. Auto-download original images
     {
         let c = ctrl.clone();
         rows.push(setting_switch_item_with_options(
@@ -653,7 +697,7 @@ fn build_cloud_sync_settings_card(
             &ctrl.translate("cloud_sync_auto_download_original"),
             Some(&ctrl.translate("cloud_sync_auto_download_original_desc")),
             settings.auto_download_cloud_original_image,
-            cloud_active,
+            cloud_receive_active,
             opts,
             Box::new(move |v| {
                 c.update_settings_patch(SettingsPatch {
@@ -664,7 +708,7 @@ fn build_cloud_sync_settings_card(
         ));
     }
 
-    // 4. Auto-upload max size (1..=100 MB)
+    // 6. Auto-upload max size (1..=100 MB)
     {
         let c = ctrl.clone();
         let initial_mib = settings.cloud_auto_upload_max_size_mib.clamp(
@@ -677,7 +721,7 @@ fn build_cloud_sync_settings_card(
             Some(MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB),
             1,
             "MB",
-            cloud_active,
+            cloud_send_active,
             Rc::new(move |v| {
                 let clamped = v.clamp(
                     MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
@@ -701,7 +745,7 @@ fn build_cloud_sync_settings_card(
             opts,
             None,
         );
-        if !cloud_active {
+        if !cloud_send_active {
             row.set_opacity(0.60);
         }
         rows.push(row);

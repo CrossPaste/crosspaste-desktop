@@ -3710,3 +3710,205 @@ async fn e2e_mid_upload_target_scope_expansion_resumes_and_patches_recipients() 
     desktop_b.app.shutdown().await;
     desktop_c.app.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_disabling_cloud_receive_blocks_background_recovery_and_preserves_fallback() {
+    let server = MockStageBServer::start().await;
+    let mut desktop_b = TestDesktop::start_with_cloud(&server.api_base_url, |_| {}).await;
+    desktop_b.sign_in(&server.state.email).await;
+    desktop_b.wait_ws_connected().await;
+
+    let lan_peer_id = "peer-lan-pause-sender";
+    register_lan_peer_in_db(&desktop_b, lan_peer_id);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let uuid_paused = "uuid-e2e-cloud-receive-paused-fallback";
+    let expected_data = b"preserve-fallback-while-cloud-receive-paused";
+    let plain_path = tmp.path().join("paused.txt");
+    fs::write(&plain_path, expected_data).unwrap();
+    let (plain_sha, plain_size) =
+        compute_sha256_hex_and_size(&mut File::open(&plain_path).unwrap()).unwrap();
+    let file_info = get_file_info_tree(&plain_path).unwrap();
+    let items = create::files(
+        vec!["public.file-url".into()],
+        None,
+        vec!["paused.txt".to_owned()],
+        IndexMap::from([("paused.txt".to_owned(), file_info)]),
+        None,
+    );
+    let lan_paste = PasteData {
+        id: 201,
+        app_instance_id: lan_peer_id.to_owned(),
+        remote: true,
+        paste_type: PasteType::FILE.code,
+        source: Some("Finder".into()),
+        size: items.size,
+        hash: items.hash.clone(),
+        paste_appear_item: Some(PasteItem::Files(items.clone())),
+        paste_uuid: uuid_paused.to_owned(),
+        ..PasteData::default()
+    };
+    let cipher_path = tmp.path().join("paused.enc");
+    encrypt_blob_v2(
+        &server.state.content_key,
+        &server.state.account_id,
+        uuid_paused,
+        0,
+        &mut File::open(&plain_path).unwrap(),
+        &mut File::create(&cipher_path).unwrap(),
+        DEFAULT_CHUNK_SIZE_BYTES,
+        None,
+    )
+    .unwrap();
+    let payload = CloudItemPayloadV1 {
+        schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+        paste_uuid: uuid_paused.to_owned(),
+        paste_type: PasteType::FILE.code,
+        source: Some("Finder".into()),
+        size: plain_size as i64,
+        hash: items.hash.clone(),
+        origin_create_time: 1_700_000_002_000,
+        target_scope: Some(CloudTargetScope::All),
+        appear_item: Some(PasteItem::Files(items)),
+        collection: PasteCollection::default(),
+        thumbnail_base64: None,
+        blobs: vec![CloudBlobDescriptor {
+            idx: 0,
+            kind: CloudBlobKind::File,
+            file_name: "paused.txt".to_owned(),
+            relative_path: Some("paused.txt".to_owned()),
+            mime_type: None,
+            size: plain_size as i64,
+            chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
+            sha256: plain_sha,
+        }],
+        content_revision: None,
+    };
+
+    // Stage a LAN LOADING row so CloudListener records a pending fallback without downloading yet.
+    let prep = desktop_b.app.push_sessions().prepare(lan_paste).unwrap();
+    server.state.reset_counters();
+    let seq = server.state.inject_ready_item_with_blobs(
+        "dev-other",
+        lan_peer_id,
+        "file",
+        &payload,
+        vec![(0, cipher_path)],
+    );
+    wait_until(
+        "Desktop B persists CloudPendingFallbackEntity",
+        Duration::from_secs(10),
+        || async {
+            desktop_b
+                .app
+                .cloud_sync_store()
+                .sync_state()
+                .get(&server.state.account_id)
+                .unwrap()
+                .is_some_and(|st| st.last_seq >= seq)
+        },
+    )
+    .await;
+    assert_eq!(server.state.downloads_api_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state.r2_get_calls.load(Ordering::SeqCst), 0);
+
+    // Disable local cloud receive while cloud sending remains enabled.
+    desktop_b
+        .app
+        .config_manager()
+        .update(|cfg| cfg.sync.cloud_allow_receive = false)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Simulate LAN receive failure + concurrent/direct recovery and download calls while paused.
+    desktop_b.app.push_sessions().recover_interrupted().unwrap();
+    let manager = desktop_b
+        .app
+        .cloud_sync_coordinator()
+        .blob_download_manager()
+        .cloned()
+        .expect("blob download manager must be wired");
+    manager
+        .recover_pending_fallbacks(&server.state.account_id)
+        .await;
+    let outcome = manager
+        .download_pending_fallback(&server.state.account_id, uuid_paused, false, false, false)
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            crosspaste_app::sync::cloud::blob_download::CloudBlobDownloadOutcome::SkippedByPolicy
+        ),
+        "expected SkippedByPolicy when cloud receive is disabled, got {outcome:?}"
+    );
+    manager.enqueue_fallback(&server.state.account_id, uuid_paused, false, false, false);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Zero downloads, zero local history writes, AND the fallback record stays intact.
+    assert_eq!(server.state.downloads_api_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state.r2_get_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        desktop_b
+            .app
+            .paste_dao()
+            .get_loaded_paste_data_by_uuid(uuid_paused)
+            .unwrap()
+            .is_none(),
+        "disabled cloud receive must not write cloud files into local history"
+    );
+    let preserved = desktop_b
+        .app
+        .cloud_sync_store()
+        .pending_fallbacks()
+        .get(&server.state.account_id, uuid_paused)
+        .unwrap()
+        .expect("pending fallback must remain persisted while cloud receive is disabled");
+    assert_eq!(preserved.local_paste_id, Some(prep.paste_id));
+
+    // Re-enabling cloud receive resumes coordinator recovery and downloads the preserved fallback.
+    desktop_b
+        .app
+        .config_manager()
+        .update(|cfg| cfg.sync.cloud_allow_receive = true)
+        .unwrap();
+
+    wait_until(
+        "re-enabling cloud receive recovers and commits preserved fallback",
+        Duration::from_secs(15),
+        || async {
+            desktop_b
+                .app
+                .paste_dao()
+                .get_loaded_paste_data_by_uuid(uuid_paused)
+                .unwrap()
+                .is_some()
+        },
+    )
+    .await;
+
+    assert_eq!(server.state.downloads_api_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.r2_get_calls.load(Ordering::SeqCst), 1);
+    let loaded = desktop_b
+        .app
+        .paste_dao()
+        .get_loaded_paste_data_by_uuid(uuid_paused)
+        .unwrap()
+        .unwrap();
+    let paths = get_file_paths(
+        loaded.paste_appear_item.as_ref().unwrap(),
+        desktop_b.app.user_data_path_provider(),
+    );
+    assert_eq!(fs::read(&paths[0]).unwrap(), expected_data);
+    assert!(
+        desktop_b
+            .app
+            .cloud_sync_store()
+            .pending_fallbacks()
+            .get(&server.state.account_id, uuid_paused)
+            .unwrap()
+            .is_none(),
+        "pending fallback must be cleaned up after recovery succeeds"
+    );
+
+    desktop_b.app.shutdown().await;
+}

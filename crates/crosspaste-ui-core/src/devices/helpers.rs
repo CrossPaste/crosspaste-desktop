@@ -17,9 +17,12 @@ use crosspaste_app::sync::SyncRuntimeInfo;
 use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
 use crosspaste_core::dto::sync::SyncInfo;
 
+use crate::model::ConnectedDeviceViewModel;
+
 use super::models::{
     CloudAccountDevice, CloudDevicesState, CloudLinkState, DeviceChannelBadgeKind, DeviceCloudInfo,
-    DeviceConnectState, DeviceLanInfo, DevicePlatformKind, DeviceTransportChannel, DeviceUiModel,
+    DeviceConnectState, DeviceLanInfo, DevicePlatformKind, DeviceStatusIcon,
+    DeviceStatusPresentation, DeviceStatusTone, DeviceTransportChannel, DeviceUiModel,
     LocalDeviceViewModel, NearbyDeviceViewModel, PairingRole, PairingSessionState,
     PairingSessionViewModel, PairingV3Recovery, PairingV3UiError, PairingV3UiResult,
 };
@@ -587,6 +590,232 @@ pub fn device_channel_badge_i18n_key(badge: DeviceChannelBadgeKind) -> &'static 
         DeviceChannelBadgeKind::DualChannel => "device_channel_dual",
     }
 }
+
+/// Resolves the preferred active transport channel label for the Device Detail info table,
+/// always prioritizing LAN over Cloud (never displaying a "Dual Channel" label).
+pub fn resolve_device_preferred_channel_detail_i18n_key(device: &DeviceUiModel) -> &'static str {
+    if device.lan_online {
+        "device_channel_lan_direct"
+    } else if device.cloud_online {
+        "device_channel_cloud"
+    } else if device.lan.is_some() {
+        "device_channel_lan_direct"
+    } else {
+        "device_channel_cloud"
+    }
+}
+
+/// Resolves the single unified status pill presentation for a peer device row.
+///
+/// - Online states encode sync direction/pause via icon + tone and display the currently active
+///   priority transport (`LAN` over `Cloud`, never `Dual Channel`).
+/// - Non-online / error states preserve explicit status text (`Offline`, `Connecting`, `Pending`,
+///   `Pairing error`, `Incompatible`) while distinguishing pure-cloud offline rows via `Cloud`.
+pub fn resolve_peer_status_presentation(
+    device: &DeviceUiModel,
+    connecting: bool,
+    local_cloud_allow_send: bool,
+    local_cloud_allow_receive: bool,
+) -> DeviceStatusPresentation {
+    if connecting {
+        return DeviceStatusPresentation {
+            platform_icon_tone: DeviceStatusTone::Primary,
+            tag_tone: DeviceStatusTone::Primary,
+            solid_fill: true,
+            icon: DeviceStatusIcon::Autorenew,
+            label_key: "sync_status_connecting".to_owned(),
+            tooltip_status_key: "sync_status_connecting".to_owned(),
+            tooltip_channel_key: Some("device_channel_lan".to_owned()),
+        };
+    }
+
+    if device.online {
+        let via_lan = device.lan_online;
+        let channel_key = if via_lan {
+            "device_channel_lan"
+        } else {
+            "device_channel_cloud"
+        };
+        let (effective_send, effective_receive) = if via_lan {
+            (device.allow_send, device.allow_receive)
+        } else {
+            (
+                local_cloud_allow_send && device.allow_send,
+                local_cloud_allow_receive && device.allow_receive,
+            )
+        };
+        let (tone, icon, status_key) = match (effective_send, effective_receive) {
+            (true, true) => (
+                DeviceStatusTone::Success,
+                DeviceStatusIcon::SyncAlt,
+                "sync_status_synced",
+            ),
+            (true, false) => (
+                DeviceStatusTone::Info,
+                DeviceStatusIcon::ArrowForward,
+                "sync_status_outgoing_only",
+            ),
+            (false, true) => (
+                DeviceStatusTone::Info,
+                DeviceStatusIcon::ArrowBack,
+                "sync_status_incoming_only",
+            ),
+            (false, false) => (
+                DeviceStatusTone::Neutral,
+                DeviceStatusIcon::Pause,
+                "sync_status_paused",
+            ),
+        };
+        return DeviceStatusPresentation {
+            platform_icon_tone: tone,
+            tag_tone: tone,
+            solid_fill: false,
+            icon,
+            label_key: channel_key.to_owned(),
+            tooltip_status_key: status_key.to_owned(),
+            tooltip_channel_key: Some(channel_key.to_owned()),
+        };
+    }
+
+    match device.lan_connect_state() {
+        Some(DeviceConnectState::Unmatched) => DeviceStatusPresentation {
+            platform_icon_tone: DeviceStatusTone::Warning,
+            tag_tone: DeviceStatusTone::Warning,
+            solid_fill: false,
+            icon: DeviceStatusIcon::Warning,
+            label_key: "sync_status_unmatched".to_owned(),
+            tooltip_status_key: "sync_status_unmatched".to_owned(),
+            tooltip_channel_key: Some("device_channel_lan".to_owned()),
+        },
+        Some(DeviceConnectState::Unverified) => DeviceStatusPresentation {
+            platform_icon_tone: DeviceStatusTone::Info,
+            tag_tone: DeviceStatusTone::Warning,
+            solid_fill: false,
+            icon: DeviceStatusIcon::Shield,
+            label_key: "sync_status_unverified".to_owned(),
+            tooltip_status_key: "sync_status_unverified".to_owned(),
+            tooltip_channel_key: Some("device_channel_lan".to_owned()),
+        },
+        Some(DeviceConnectState::Incompatible) => DeviceStatusPresentation {
+            platform_icon_tone: DeviceStatusTone::Error,
+            tag_tone: DeviceStatusTone::Error,
+            solid_fill: true,
+            icon: DeviceStatusIcon::Close,
+            label_key: "sync_status_incompatible".to_owned(),
+            tooltip_status_key: "sync_status_incompatible".to_owned(),
+            tooltip_channel_key: Some("device_channel_lan".to_owned()),
+        },
+        Some(DeviceConnectState::Connecting) => DeviceStatusPresentation {
+            platform_icon_tone: DeviceStatusTone::Primary,
+            tag_tone: DeviceStatusTone::Primary,
+            solid_fill: true,
+            icon: DeviceStatusIcon::Autorenew,
+            label_key: "sync_status_connecting".to_owned(),
+            tooltip_status_key: "sync_status_connecting".to_owned(),
+            tooltip_channel_key: Some("device_channel_lan".to_owned()),
+        },
+        Some(DeviceConnectState::Connected | DeviceConnectState::Disconnected) | None => {
+            let pure_cloud = device.lan.is_none();
+            DeviceStatusPresentation {
+                platform_icon_tone: DeviceStatusTone::Error,
+                tag_tone: DeviceStatusTone::Error,
+                solid_fill: false,
+                icon: if pure_cloud {
+                    DeviceStatusIcon::Cloud
+                } else {
+                    DeviceStatusIcon::LinkOff
+                },
+                label_key: "sync_status_disconnected".to_owned(),
+                tooltip_status_key: "sync_status_disconnected".to_owned(),
+                tooltip_channel_key: Some(
+                    if pure_cloud {
+                        "device_channel_cloud"
+                    } else {
+                        "device_channel_lan"
+                    }
+                    .to_owned(),
+                ),
+            }
+        }
+    }
+}
+
+/// Resolves the unified Cloud status pill shown on the trailing edge of the local device row
+/// when the signed-in account has an active CrossPaste Cloud entitlement.
+pub fn resolve_local_cloud_status_presentation(
+    local: &LocalDeviceViewModel,
+) -> Option<DeviceStatusPresentation> {
+    if !local.cloud_entitled {
+        return None;
+    }
+
+    if !local.cloud_allow_send && !local.cloud_allow_receive {
+        return Some(DeviceStatusPresentation {
+            platform_icon_tone: DeviceStatusTone::Primary,
+            tag_tone: DeviceStatusTone::Neutral,
+            solid_fill: false,
+            icon: DeviceStatusIcon::Pause,
+            label_key: "device_channel_cloud".to_owned(),
+            tooltip_status_key: "sync_status_paused".to_owned(),
+            tooltip_channel_key: Some("device_channel_cloud".to_owned()),
+        });
+    }
+
+    Some(match local.cloud_link_state {
+        CloudLinkState::Connected => {
+            let (tone, icon, status_key) = match (local.cloud_allow_send, local.cloud_allow_receive)
+            {
+                (true, true) => (
+                    DeviceStatusTone::Success,
+                    DeviceStatusIcon::SyncAlt,
+                    "sync_status_synced",
+                ),
+                (true, false) => (
+                    DeviceStatusTone::Info,
+                    DeviceStatusIcon::ArrowForward,
+                    "sync_status_outgoing_only",
+                ),
+                (false, true) => (
+                    DeviceStatusTone::Info,
+                    DeviceStatusIcon::ArrowBack,
+                    "sync_status_incoming_only",
+                ),
+                (false, false) => (
+                    DeviceStatusTone::Neutral,
+                    DeviceStatusIcon::Pause,
+                    "sync_status_paused",
+                ),
+            };
+            DeviceStatusPresentation {
+                platform_icon_tone: DeviceStatusTone::Primary,
+                tag_tone: tone,
+                solid_fill: false,
+                icon,
+                label_key: "device_channel_cloud".to_owned(),
+                tooltip_status_key: status_key.to_owned(),
+                tooltip_channel_key: Some("device_channel_cloud".to_owned()),
+            }
+        }
+        CloudLinkState::Connecting => DeviceStatusPresentation {
+            platform_icon_tone: DeviceStatusTone::Primary,
+            tag_tone: DeviceStatusTone::Primary,
+            solid_fill: true,
+            icon: DeviceStatusIcon::Autorenew,
+            label_key: "sync_status_connecting".to_owned(),
+            tooltip_status_key: "sync_status_connecting".to_owned(),
+            tooltip_channel_key: Some("device_channel_cloud".to_owned()),
+        },
+        CloudLinkState::Disconnected => DeviceStatusPresentation {
+            platform_icon_tone: DeviceStatusTone::Primary,
+            tag_tone: DeviceStatusTone::Error,
+            solid_fill: false,
+            icon: DeviceStatusIcon::Cloud,
+            label_key: "sync_status_disconnected".to_owned(),
+            tooltip_status_key: "sync_status_disconnected".to_owned(),
+            tooltip_channel_key: Some("device_channel_cloud".to_owned()),
+        },
+    })
+}
 /// Resolves a human-readable origin device display name for `app_instance_id` across the local
 /// device and unified [`DeviceUiModel`] peers (LAN, Cloud, or Dual) without querying
 /// LAN-only `SyncRuntimeInfo` directly.
@@ -698,6 +927,24 @@ fn start_recovery(code: PairingV3ErrorCode) -> PairingV3Recovery {
         | PairingV3ErrorCode::PairingDisabled => PairingV3Recovery::RetryStart,
         _ => PairingV3Recovery::None,
     }
+}
+
+/// Filters merged peer devices down to currently reachable manual "Sync to" targets.
+///
+/// Always keeps LAN-online devices (including dual-channel peers reachable over LAN) and only
+/// includes peers reachable solely over CrossPaste Cloud when local cloud sending is enabled.
+pub fn filter_connected_sync_targets(
+    devices: Vec<DeviceUiModel>,
+    cloud_allow_send: bool,
+) -> Vec<ConnectedDeviceViewModel> {
+    devices
+        .into_iter()
+        .filter(|device| device.lan_online || (device.cloud_online && cloud_allow_send))
+        .map(|device| ConnectedDeviceViewModel {
+            app_instance_id: device.app_instance_id,
+            display_name: device.display_name,
+        })
+        .collect()
 }
 
 fn pin_recovery(code: PairingV3ErrorCode) -> PairingV3Recovery {

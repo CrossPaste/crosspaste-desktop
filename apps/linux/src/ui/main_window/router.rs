@@ -57,6 +57,7 @@ pub enum MainWindowRoute {
     ChangeLog,
 
     // Devices sub-pages
+    LocalDeviceDetail,
     DeviceDetail,
     NearbyDeviceDetail,
 
@@ -92,6 +93,7 @@ impl MainWindowRoute {
             Self::Share => "share",
             Self::About => "about",
             Self::ChangeLog => "change_log",
+            Self::LocalDeviceDetail => "current_device",
             Self::DeviceDetail => "device_detail",
             Self::NearbyDeviceDetail => "nearby_device_detail",
             Self::AppearanceSettings => "appearance_settings",
@@ -111,7 +113,9 @@ impl MainWindowRoute {
     /// Root sidebar destination highlighted for this route (mirrors Kotlin `getRootRouteName`).
     pub const fn sidebar_root(self) -> Self {
         match self {
-            Self::DeviceDetail | Self::NearbyDeviceDetail => Self::Devices,
+            Self::LocalDeviceDetail | Self::DeviceDetail | Self::NearbyDeviceDetail => {
+                Self::Devices
+            }
             Self::AppearanceSettings
             | Self::PasteboardSettings
             | Self::SourceControl

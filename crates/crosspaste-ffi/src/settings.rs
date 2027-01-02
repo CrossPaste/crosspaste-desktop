@@ -97,6 +97,8 @@ pub struct SettingsSnapshot {
     pub enable_auto_pull_write_clipboard: bool,
     pub enable_remote_show_pairing_code: bool,
     pub enable_cloud_sync: bool,
+    pub cloud_allow_send: bool,
+    pub cloud_allow_receive: bool,
     pub enable_cloud_history_backup: bool,
     pub auto_download_cloud_original_image: bool,
     pub cloud_auto_upload_max_size_mib: i64,
@@ -179,6 +181,8 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             enable_auto_pull_write_clipboard: s.enable_auto_pull_write_clipboard,
             enable_remote_show_pairing_code: s.enable_remote_show_pairing_code,
             enable_cloud_sync: s.enable_cloud_sync,
+            cloud_allow_send: s.cloud_allow_send,
+            cloud_allow_receive: s.cloud_allow_receive,
             enable_cloud_history_backup: s.enable_cloud_history_backup,
             auto_download_cloud_original_image: s.auto_download_cloud_original_image,
             cloud_auto_upload_max_size_mib: s.cloud_auto_upload_max_size_mib,
@@ -295,6 +299,10 @@ pub struct SettingsPatch {
     #[uniffi(default = None)]
     pub enable_cloud_sync: Option<bool>,
     #[uniffi(default = None)]
+    pub cloud_allow_send: Option<bool>,
+    #[uniffi(default = None)]
+    pub cloud_allow_receive: Option<bool>,
+    #[uniffi(default = None)]
     pub enable_cloud_history_backup: Option<bool>,
     #[uniffi(default = None)]
     pub auto_download_cloud_original_image: Option<bool>,
@@ -398,6 +406,8 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             enable_auto_pull_write_clipboard: p.enable_auto_pull_write_clipboard,
             enable_remote_show_pairing_code: p.enable_remote_show_pairing_code,
             enable_cloud_sync: p.enable_cloud_sync,
+            cloud_allow_send: p.cloud_allow_send,
+            cloud_allow_receive: p.cloud_allow_receive,
             enable_cloud_history_backup: p.enable_cloud_history_backup,
             auto_download_cloud_original_image: p.auto_download_cloud_original_image,
             cloud_auto_upload_max_size_mib: p.cloud_auto_upload_max_size_mib,

@@ -8,6 +8,10 @@ import XCTest
 final class DevicesAndPairingTests: XCTestCase {
     @MainActor
     func testDeviceRoutesAndNotificationStoreLifecycle() {
+        let localRoute = MainWindowRoute.localDeviceDetail
+        XCTAssertEqual(localRoute.titleKey, "current_device")
+        XCTAssertEqual(localRoute.sidebarRoot, .devices)
+
         let deviceRoute = MainWindowRoute.deviceDetail("peer-1")
         XCTAssertEqual(deviceRoute.titleKey, "device_detail")
         XCTAssertEqual(deviceRoute.sidebarRoot, .devices)

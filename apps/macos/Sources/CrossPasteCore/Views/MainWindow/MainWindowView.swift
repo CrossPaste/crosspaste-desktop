@@ -506,6 +506,12 @@ public struct MainWindowView: View {
                 devicesStore: devicesStore,
                 router: router
             )
+        case .localDeviceDetail:
+            LocalDeviceDetailPageView(
+                localeStore: localeStore,
+                devicesStore: devicesStore,
+                settingsStore: settingsStore
+            )
         case let .deviceDetail(appInstanceId):
             DeviceDetailPageView(
                 localeStore: localeStore,

@@ -228,6 +228,15 @@ impl CloudBlobDownloadManager {
         seq >= latest
     }
 
+    fn is_background_receive_allowed(&self, account_id: &str) -> bool {
+        self.is_account_entitled(account_id)
+            && self
+                .config_manager
+                .current()
+                .sync
+                .effective_cloud_allow_receive()
+    }
+
     /// Schedules an asynchronous R2 download for `(account_id, paste_uuid)` (coalesced if active).
     pub fn enqueue_fallback(
         self: &Arc<Self>,
@@ -238,6 +247,9 @@ impl CloudBlobDownloadManager {
         user_initiated: bool,
     ) {
         if account_id.trim().is_empty() || paste_uuid.trim().is_empty() {
+            return;
+        }
+        if !user_initiated && !self.is_background_receive_allowed(account_id) {
             return;
         }
         let Ok(handle) = Handle::try_current() else {
@@ -322,7 +334,12 @@ impl CloudBlobDownloadManager {
         let CloudSessionState::SignedIn { account_id, .. } = snapshot.state else {
             return;
         };
-        if !self.config_manager.current().sync.enable_cloud_sync {
+        if !self
+            .config_manager
+            .current()
+            .sync
+            .effective_cloud_allow_receive()
+        {
             return;
         }
         let candidates =
@@ -346,7 +363,12 @@ impl CloudBlobDownloadManager {
         let CloudSessionState::SignedIn { account_id, .. } = snapshot.state else {
             return None;
         };
-        if !self.config_manager.current().sync.enable_cloud_sync {
+        if !self
+            .config_manager
+            .current()
+            .sync
+            .effective_cloud_allow_receive()
+        {
             return None;
         }
         let this = Arc::clone(self);
@@ -439,7 +461,7 @@ impl CloudBlobDownloadManager {
     /// Scans `CloudPendingFallbackEntity` on startup or network wake and dispatches R2 downloads
     /// for orphaned / startup-interrupted LAN receives and pending auto-download originals.
     pub async fn recover_pending_fallbacks(self: &Arc<Self>, account_id: &str) {
-        if !self.is_account_entitled(account_id) {
+        if !self.is_background_receive_allowed(account_id) {
             return;
         }
         let store = Arc::clone(&self.cloud_sync_store);
@@ -462,7 +484,7 @@ impl CloudBlobDownloadManager {
         let now = (self.clock_ms)();
 
         for mut fallback in fallbacks {
-            if !self.is_account_entitled(account_id) {
+            if !self.is_background_receive_allowed(account_id) {
                 return;
             }
             let uuid = fallback.paste_uuid.clone();
@@ -490,6 +512,9 @@ impl CloudBlobDownloadManager {
                         // `discard_interrupted_receives` with `settle_receipts = false`).
                         if self.is_row_marked_deleted_preview(bound_id).await {
                             continue;
+                        }
+                        if !self.is_background_receive_allowed(account_id) {
+                            return;
                         }
                         // Interrupted LAN LOADING row was discarded on startup: detach and take over.
                         fallback.local_paste_id = None;
@@ -599,6 +624,15 @@ impl CloudBlobDownloadManager {
                 retryable: false,
             };
         }
+        if !user_initiated
+            && !self
+                .config_manager
+                .current()
+                .sync
+                .effective_cloud_allow_receive()
+        {
+            return CloudBlobDownloadOutcome::SkippedByPolicy;
+        }
 
         // 1. Strict pre-R2 tombstone guard.
         if self.is_tombstoned(account_id, paste_uuid).await {
@@ -660,9 +694,18 @@ impl CloudBlobDownloadManager {
         });
 
         // 4. Pre-download allowReceive policy guard: never pull R2 bytes or leave temp files for
-        //    senders whose `allowReceive` is disabled (unless the user explicitly requested an
-        //    already-accepted thumbnail preview's original image).
+        //    senders whose `allowReceive` is disabled or when local cloud receive is paused
+        //    (unless the user explicitly requested an already-accepted thumbnail preview's
+        //    original image).
         if !user_initiated {
+            if !self
+                .config_manager
+                .current()
+                .sync
+                .effective_cloud_allow_receive()
+            {
+                return CloudBlobDownloadOutcome::SkippedByPolicy;
+            }
             let dao = Arc::clone(&self.paste_dao);
             let acc = account_id.to_owned();
             let origin_id = fallback.origin_app_instance_id.clone();

@@ -202,6 +202,7 @@ impl MainWindowController {
         } else if matches!(
             route,
             MainWindowRoute::Devices
+                | MainWindowRoute::LocalDeviceDetail
                 | MainWindowRoute::DeviceDetail
                 | MainWindowRoute::NearbyDeviceDetail
                 | MainWindowRoute::NetworkSettings

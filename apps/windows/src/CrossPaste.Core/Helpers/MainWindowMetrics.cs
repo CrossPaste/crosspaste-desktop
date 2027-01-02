@@ -119,6 +119,7 @@ public enum MainWindowRoute
     ChangeLog,
 
     // Devices sub-pages
+    LocalDeviceDetail,
     DeviceDetail,
     NearbyDeviceDetail,
 
@@ -156,6 +157,7 @@ public static class MainWindowRouteMetadata
         MainWindowRoute.Share => "share",
         MainWindowRoute.About => "about",
         MainWindowRoute.ChangeLog => "change_log",
+        MainWindowRoute.LocalDeviceDetail => "current_device",
         MainWindowRoute.DeviceDetail => "device_detail",
         MainWindowRoute.NearbyDeviceDetail => "nearby_device_detail",
         MainWindowRoute.AppearanceSettings => "appearance_settings",
@@ -177,7 +179,8 @@ public static class MainWindowRouteMetadata
     /// </summary>
     public static MainWindowRoute SidebarRoot(MainWindowRoute route) => route switch
     {
-        MainWindowRoute.DeviceDetail
+        MainWindowRoute.LocalDeviceDetail
+            or MainWindowRoute.DeviceDetail
             or MainWindowRoute.NearbyDeviceDetail => MainWindowRoute.Devices,
         MainWindowRoute.AppearanceSettings
             or MainWindowRoute.PasteboardSettings

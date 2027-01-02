@@ -52,6 +52,8 @@ fn dummy_settings_snapshot() -> SettingsSnapshot {
         enable_auto_pull_write_clipboard: false,
         enable_remote_show_pairing_code: true,
         enable_cloud_sync: true,
+        cloud_allow_send: true,
+        cloud_allow_receive: true,
         enable_cloud_history_backup: false,
         auto_download_cloud_original_image: true,
         cloud_auto_upload_max_size_mib: 25,
@@ -105,6 +107,10 @@ fn dummy_devices_snapshot(qr_expires_at: i64, acceptance_open_until: i64) -> Dev
             platform_version: "6.0".to_owned(),
             arch: "x86_64".to_owned(),
             port: 13135,
+            cloud_entitled: false,
+            cloud_link_state: crosspaste_ui_core::CloudLinkState::Disconnected,
+            cloud_allow_send: true,
+            cloud_allow_receive: true,
         },
         online_devices: Vec::new(),
         offline_devices: Vec::new(),
@@ -595,18 +601,6 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
             .into_iter()
             .find(|b| b.has_css_class("cp-device-card-main"))
             .expect("local device card must wrap its primary action in a GtkButton");
-        let mut paired_card_btns: Vec<gtk4::Button> = Vec::new();
-        collect_widgets(device_cards[1].upcast_ref(), &mut paired_card_btns);
-        let paired_main_btn = paired_card_btns
-            .iter()
-            .find(|b| b.has_css_class("cp-device-card-main"))
-            .cloned()
-            .expect("paired device card must expose its primary action as a GtkButton");
-        let paired_trailing_btn = paired_card_btns
-            .iter()
-            .find(|b| b.has_css_class("cp-device-circle-btn"))
-            .cloned()
-            .expect("paired device card must keep trailing circular buttons as sibling GtkButtons");
 
         // Regression (P1): real GTK4 TabForward traversal across Devices page must visit
         // the local card button, the paired card primary button, AND its trailing button.
@@ -633,13 +627,29 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
             initial_card_heights.push(h);
         }
 
-        // Regression: clicking local device card opens CurrentDeviceDialog; the modal card
-        // must NOT attach a GestureClick that steals presses from its close button.
+        // Clicking local device card navigates to LocalDeviceDetail (with non-clickable header
+        // and device info), and back navigation returns cleanly to Devices.
         local_main_btn.emit_clicked();
+        while ctx.iteration(false) {}
+        assert_eq!(
+            ctrl.router.borrow().current_route(),
+            MainWindowRoute::LocalDeviceDetail,
+            "clicking local device card must navigate to LocalDeviceDetail"
+        );
+        ctrl.navigate_back();
+        while ctx.iteration(false) {}
+        assert_eq!(
+            ctrl.router.borrow().current_route(),
+            MainWindowRoute::Devices
+        );
+
+        // Regression: CurrentDeviceDialog modal card (retained for explicit modal opens)
+        // must NOT attach a GestureClick that steals presses from its close button.
+        ctrl.open_devices_dialog(devices_pages::ActiveDevicesDialog::CurrentDevice);
         while ctx.iteration(false) {}
         assert!(
             ctrl.devices_modal_host.is_visible(),
-            "clicking local device card must open CurrentDeviceDialog"
+            "opening CurrentDeviceDialog must show modal host"
         );
         let mut current_modal_boxes: Vec<gtk4::Box> = Vec::new();
         collect_widgets(
@@ -679,6 +689,32 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
             !ctrl.devices_modal_host.is_visible(),
             "clicking CurrentDeviceDialog close button must dismiss the modal"
         );
+
+        // Re-collect buttons after navigating back to Devices cleanly.
+        let mut refreshed_cards: Vec<gtk4::Box> = Vec::new();
+        collect_widgets(ctrl.content_container.upcast_ref(), &mut refreshed_cards);
+        let refreshed_device_cards: Vec<gtk4::Box> = refreshed_cards
+            .into_iter()
+            .filter(|b| b.has_css_class("cp-device-card"))
+            .collect();
+        let mut local_btns: Vec<gtk4::Button> = Vec::new();
+        collect_widgets(refreshed_device_cards[0].upcast_ref(), &mut local_btns);
+        let local_main_btn = local_btns
+            .into_iter()
+            .find(|b| b.has_css_class("cp-device-card-main"))
+            .expect("local main button after navigating back");
+        let mut paired_btns: Vec<gtk4::Button> = Vec::new();
+        collect_widgets(refreshed_device_cards[1].upcast_ref(), &mut paired_btns);
+        let paired_main_btn = paired_btns
+            .iter()
+            .find(|b| b.has_css_class("cp-device-card-main"))
+            .cloned()
+            .expect("paired main button after navigating back");
+        let paired_trailing_btn = paired_btns
+            .iter()
+            .find(|b| b.has_css_class("cp-device-circle-btn"))
+            .cloned()
+            .expect("paired trailing button after navigating back");
 
         assert!(local_main_btn.grab_focus());
         let mut reached_paired_main = false;

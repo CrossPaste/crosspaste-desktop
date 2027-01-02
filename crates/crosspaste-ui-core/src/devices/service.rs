@@ -41,15 +41,15 @@ use crate::notifications::{
 use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 use super::helpers::{
-    StickyDeviceGroups, filter_nearby_devices, is_legacy_transport_state, map_pin_result,
-    map_refresh_result, map_start_result, merge_device_ui_models,
-    resolve_origin_device_display_name, sync_info_to_nearby_vm,
+    StickyDeviceGroups, filter_connected_sync_targets, filter_nearby_devices,
+    is_legacy_transport_state, map_pin_result, map_refresh_result, map_start_result,
+    merge_device_ui_models, resolve_origin_device_display_name, sync_info_to_nearby_vm,
 };
 use super::models::{
-    AddDeviceOutcome, CloudDeviceSource, DeviceConnectState, DevicePlatformKind, DeviceUiModel,
-    DevicesListener, DevicesSnapshot, DevicesSubscriptionHandle, EmptyCloudDeviceSource,
-    LocalDeviceViewModel, NearbyDeviceViewModel, PairingSessionViewModel, PairingV3Recovery,
-    PairingV3UiError, PairingV3UiResult,
+    AddDeviceOutcome, CloudDeviceSource, CloudDevicesState, DeviceConnectState, DevicePlatformKind,
+    DeviceUiModel, DevicesListener, DevicesSnapshot, DevicesSubscriptionHandle,
+    EmptyCloudDeviceSource, LocalDeviceViewModel, NearbyDeviceViewModel, PairingSessionViewModel,
+    PairingV3Recovery, PairingV3UiError, PairingV3UiResult,
 };
 
 /// Minimum visible execution time for a manual per-device refresh
@@ -145,8 +145,15 @@ impl DevicesService {
         runtime: Handle,
     ) -> Arc<Self> {
         let app_version = app_version.into();
-        let initial_local =
-            Self::build_local_device(&app_info, &app_version, *server_port.borrow());
+        let initial_cloud_state = cloud_source.current_state();
+        let initial_sync_cfg = config_manager.current().sync;
+        let initial_local = Self::build_local_device(
+            &app_info,
+            &app_version,
+            *server_port.borrow(),
+            &initial_cloud_state,
+            &initial_sync_cfg,
+        );
         let initial_window = *pairing_service.acceptance_window().subscribe().borrow();
         let initial_show_seq = *show_pairing_code_rx.borrow();
         let initial_qr = qr_token_service.current_state();
@@ -205,6 +212,8 @@ impl DevicesService {
         app_info: &AppInfo,
         app_version: &str,
         port: u16,
+        cloud_state: &CloudDevicesState,
+        sync_cfg: &crosspaste_app::config::SyncConfig,
     ) -> LocalDeviceViewModel {
         let plat = platform();
         LocalDeviceViewModel {
@@ -218,6 +227,10 @@ impl DevicesService {
             platform_version: plat.version.clone(),
             arch: plat.arch.clone(),
             port,
+            cloud_entitled: cloud_state.signed_in && cloud_state.has_cloud_entitlement,
+            cloud_link_state: cloud_state.link_state,
+            cloud_allow_send: sync_cfg.effective_cloud_allow_send(),
+            cloud_allow_receive: sync_cfg.effective_cloud_allow_receive(),
         }
     }
 
@@ -332,6 +345,14 @@ impl DevicesService {
     /// Computes the live merged [`DeviceUiModel`] list across LAN pairings and cloud-account
     /// devices without relying on watch lag.
     pub fn current_devices(&self) -> Vec<DeviceUiModel> {
+        let cloud_state = self.cloud_source.current_state();
+        self.current_devices_with_cloud_state(&cloud_state)
+    }
+
+    fn current_devices_with_cloud_state(
+        &self,
+        cloud_state: &CloudDevicesState,
+    ) -> Vec<DeviceUiModel> {
         let local_device_id = self.sync_manager.local_device_id();
         let runtime_infos = self.sync_manager.current_real_time_sync_runtime_infos();
         let handlers = self.sync_manager.get_sync_handlers();
@@ -349,19 +370,21 @@ impl DevicesService {
                 (info, version_relation, min_transport_version)
             })
             .collect();
-        let cloud_state = self.cloud_source.current_state();
         merge_device_ui_models(
             &lan_entries,
-            &cloud_state,
+            cloud_state,
             &self.app_info.app_instance_id,
             &local_device_id,
         )
     }
 
     /// Computes a lightweight merged [`DeviceUiModel`] list from in-memory LAN runtime infos and
-    /// cloud state without cloning the sync handler map or reading per-peer [`SecureStore`]
-    /// transport metadata.
-    fn current_devices_lightweight(&self) -> Vec<DeviceUiModel> {
+    /// an already-loaded cloud state without cloning the sync handler map or reading per-peer
+    /// [`SecureStore`] transport metadata.
+    fn current_devices_lightweight_with_cloud_state(
+        &self,
+        cloud_state: &CloudDevicesState,
+    ) -> Vec<DeviceUiModel> {
         let local_device_id = self.sync_manager.local_device_id();
         let lan_entries: Vec<_> = self
             .sync_manager
@@ -369,13 +392,17 @@ impl DevicesService {
             .into_iter()
             .map(|info| (info, VersionRelation::EqualTo, None))
             .collect();
-        let cloud_state = self.cloud_source.current_state();
         merge_device_ui_models(
             &lan_entries,
-            &cloud_state,
+            cloud_state,
             &self.app_info.app_instance_id,
             &local_device_id,
         )
+    }
+
+    fn current_devices_lightweight(&self) -> Vec<DeviceUiModel> {
+        let cloud_state = self.cloud_source.current_state();
+        self.current_devices_lightweight_with_cloud_state(&cloud_state)
     }
 
     /// Resolves a peer device by `app_instance_id` across LAN, Cloud, and Dual channels.
@@ -401,7 +428,15 @@ impl DevicesService {
     /// and remote LAN/Cloud/Dual devices (with cold-start DAO fallback for historical cloud peers).
     pub fn resolve_origin_display_name(&self, app_instance_id: &str) -> Option<String> {
         let port = *self.server_port.borrow();
-        let local_device = Self::build_local_device(&self.app_info, &self.app_version, port);
+        let cloud_state = self.cloud_source.current_state();
+        let sync_cfg = self.config_manager.current().sync;
+        let local_device = Self::build_local_device(
+            &self.app_info,
+            &self.app_version,
+            port,
+            &cloud_state,
+            &sync_cfg,
+        );
         let devices = self.current_devices_lightweight();
         resolve_origin_device_display_name(app_instance_id, &local_device, &devices).or_else(|| {
             self.cloud_source
@@ -410,16 +445,20 @@ impl DevicesService {
         })
     }
 
-    /// Returns currently online devices available as "Sync to" targets via [`DeviceUiModel`].
+    /// Returns currently reachable devices available as "Sync to" targets via [`DeviceUiModel`].
+    ///
+    /// Keeps LAN-online devices (including dual-channel peers reachable over LAN) and only
+    /// includes peers reachable solely via CrossPaste Cloud when cloud sending is active.
     pub fn connected_devices(&self) -> Vec<ConnectedDeviceViewModel> {
-        self.current_devices_lightweight()
-            .into_iter()
-            .filter(|device| device.online)
-            .map(|device| ConnectedDeviceViewModel {
-                app_instance_id: device.app_instance_id,
-                display_name: device.display_name,
-            })
-            .collect()
+        let cloud_state = self.cloud_source.current_state();
+        let cloud_allow_send = cloud_state.has_cloud_entitlement
+            && self
+                .config_manager
+                .current()
+                .sync
+                .effective_cloud_allow_send();
+        let devices = self.current_devices_lightweight_with_cloud_state(&cloud_state);
+        filter_connected_sync_targets(devices, cloud_allow_send)
     }
 
     /// Returns `true` when any known peer device (LAN or Cloud) is an Apple device.
@@ -431,11 +470,19 @@ impl DevicesService {
 
     fn recompute_and_publish(&self) {
         let port = *self.server_port.borrow();
-        let local_device = Self::build_local_device(&self.app_info, &self.app_version, port);
+        let cloud_state = self.cloud_source.current_state();
+        let sync_cfg = self.config_manager.current().sync;
+        let local_device = Self::build_local_device(
+            &self.app_info,
+            &self.app_version,
+            port,
+            &cloud_state,
+            &sync_cfg,
+        );
 
         let local_device_id = self.sync_manager.local_device_id();
         let ignore_verify = self.sync_manager.current_ignore_verify();
-        let device_models = self.current_devices();
+        let device_models = self.current_devices_with_cloud_state(&cloud_state);
 
         let unverified_device = device_models
             .iter()
@@ -459,7 +506,7 @@ impl DevicesService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .partition(device_models);
 
-        let blacklist_entries = self.config_manager.current().sync.blacklist;
+        let blacklist_entries = sync_cfg.blacklist;
         let blacklisted_ids: HashSet<String> = blacklist_entries
             .iter()
             .map(|info| info.app_info.app_instance_id.clone())

@@ -194,6 +194,8 @@ pub struct SettingsSnapshot {
     pub enable_auto_pull_write_clipboard: bool,
     pub enable_remote_show_pairing_code: bool,
     pub enable_cloud_sync: bool,
+    pub cloud_allow_send: bool,
+    pub cloud_allow_receive: bool,
     pub enable_cloud_history_backup: bool,
     pub auto_download_cloud_original_image: bool,
     pub cloud_auto_upload_max_size_mib: i64,
@@ -272,6 +274,8 @@ pub struct SettingsPatch {
     pub enable_auto_pull_write_clipboard: Option<bool>,
     pub enable_remote_show_pairing_code: Option<bool>,
     pub enable_cloud_sync: Option<bool>,
+    pub cloud_allow_send: Option<bool>,
+    pub cloud_allow_receive: Option<bool>,
     pub enable_cloud_history_backup: Option<bool>,
     pub auto_download_cloud_original_image: Option<bool>,
     pub cloud_auto_upload_max_size_mib: Option<i64>,
@@ -529,6 +533,8 @@ impl SettingsService {
             || patch.enable_auto_pull_write_clipboard.is_some()
             || patch.enable_remote_show_pairing_code.is_some()
             || patch.enable_cloud_sync.is_some()
+            || patch.cloud_allow_send.is_some()
+            || patch.cloud_allow_receive.is_some()
             || patch.enable_cloud_history_backup.is_some()
             || patch.auto_download_cloud_original_image.is_some()
             || patch.cloud_auto_upload_max_size_mib.is_some()
@@ -605,6 +611,8 @@ impl SettingsService {
             enable_auto_pull_write_clipboard,
             enable_remote_show_pairing_code,
             enable_cloud_sync,
+            cloud_allow_send,
+            cloud_allow_receive,
             enable_cloud_history_backup,
             auto_download_cloud_original_image,
             cloud_auto_upload_max_size_mib,
@@ -756,8 +764,36 @@ impl SettingsService {
             if let Some(v) = enable_remote_show_pairing_code {
                 cfg.sync.enable_remote_show_pairing_code = v;
             }
+            let was_cloud_sync_enabled = cfg.sync.enable_cloud_sync;
             if let Some(v) = enable_cloud_sync {
                 cfg.sync.enable_cloud_sync = v;
+                // Re-enabling the master toggle when both directions were turned off restores
+                // bidirectional defaults so toggling the master switch is never a no-op.
+                if v && !cfg.sync.cloud_allow_send
+                    && !cfg.sync.cloud_allow_receive
+                    && cloud_allow_send.is_none()
+                    && cloud_allow_receive.is_none()
+                {
+                    cfg.sync.cloud_allow_send = true;
+                    cfg.sync.cloud_allow_receive = true;
+                }
+            }
+            if enable_cloud_sync.is_none()
+                && !was_cloud_sync_enabled
+                && (cloud_allow_send == Some(true) || cloud_allow_receive == Some(true))
+            {
+                // Enabling one direction from Local Device Detail while the master switch was off
+                // re-activates cloud sync with only the explicitly requested direction(s).
+                cfg.sync.enable_cloud_sync = true;
+                cfg.sync.cloud_allow_send = cloud_allow_send.unwrap_or(false);
+                cfg.sync.cloud_allow_receive = cloud_allow_receive.unwrap_or(false);
+            } else {
+                if let Some(v) = cloud_allow_send {
+                    cfg.sync.cloud_allow_send = v;
+                }
+                if let Some(v) = cloud_allow_receive {
+                    cfg.sync.cloud_allow_receive = v;
+                }
             }
             if let Some(v) = enable_cloud_history_backup {
                 cfg.sync.enable_cloud_history_backup = v;
@@ -1189,6 +1225,8 @@ fn snapshot_from_config(
         enable_auto_pull_write_clipboard: cfg.sync.enable_auto_pull_write_clipboard,
         enable_remote_show_pairing_code: cfg.sync.enable_remote_show_pairing_code,
         enable_cloud_sync: cfg.sync.enable_cloud_sync,
+        cloud_allow_send: cfg.sync.cloud_allow_send,
+        cloud_allow_receive: cfg.sync.cloud_allow_receive,
         enable_cloud_history_backup: cfg.sync.enable_cloud_history_backup,
         auto_download_cloud_original_image: cfg.sync.auto_download_cloud_original_image,
         cloud_auto_upload_max_size_mib: cfg.sync.cloud_auto_upload_max_size_mib.clamp(
@@ -1631,6 +1669,8 @@ mod tests {
 
         let initial = service.current_snapshot();
         assert!(initial.enable_cloud_sync);
+        assert!(initial.cloud_allow_send);
+        assert!(initial.cloud_allow_receive);
         assert!(!initial.enable_cloud_history_backup);
         assert!(initial.auto_download_cloud_original_image);
         assert_eq!(initial.cloud_auto_upload_max_size_mib, 25);
@@ -1648,6 +1688,47 @@ mod tests {
         assert!(updated.enable_cloud_history_backup);
         assert!(!updated.auto_download_cloud_original_image);
         assert_eq!(updated.cloud_auto_upload_max_size_mib, 50);
+
+        // Enabling only cloud_allow_receive while master switch was off re-enables cloud sync
+        // with only receive active (never silently re-enabling send).
+        let recv_only = service
+            .update(SettingsPatch {
+                cloud_allow_receive: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(recv_only.enable_cloud_sync);
+        assert!(!recv_only.cloud_allow_send);
+        assert!(recv_only.cloud_allow_receive);
+
+        // Disabling both directions pauses cloud sync, then toggling master back on restores both.
+        let paused = service
+            .update(SettingsPatch {
+                cloud_allow_receive: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(paused.enable_cloud_sync);
+        assert!(!paused.cloud_allow_send);
+        assert!(!paused.cloud_allow_receive);
+
+        let restored = service
+            .update(SettingsPatch {
+                enable_cloud_sync: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(restored.enable_cloud_sync);
+        assert!(restored.cloud_allow_send);
+        assert!(restored.cloud_allow_receive);
+
+        // Leave disabled to verify final persistence matches below assertions.
+        service
+            .update(SettingsPatch {
+                enable_cloud_sync: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
 
         assert!(matches!(
             service.update(SettingsPatch {
