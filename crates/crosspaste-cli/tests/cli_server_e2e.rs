@@ -2291,6 +2291,26 @@ fn cli_history_reports_tagged_by_paste_id_and_edit_uses_unified_validation() {
         );
         assert!(tagged_row.tagged, "tagged paste #2 must be marked tagged");
 
+        // CLI tag creation preserves non-blank whitespace verbatim so history tag filter round-trips.
+        let spaced_body = serde_json::to_string(&CliTagCreateRequest {
+            name: " Spaced ".into(),
+        })
+        .unwrap();
+        let spaced_tag: CliTagDto = client
+            .post_json("/cli/tags", &spaced_body, None)
+            .await
+            .unwrap();
+        assert_eq!(spaced_tag.name, " Spaced ");
+        paste_service
+            .toggle_paste_tag(tagged_id, spaced_tag.id)
+            .unwrap();
+        let spaced_history: CliPasteListDto = client
+            .get_json("/cli/history?tag=%20Spaced%20", None)
+            .await
+            .unwrap();
+        assert_eq!(spaced_history.items.len(), 1);
+        assert_eq!(spaced_history.items[0].id, tagged_id);
+
         // Color edit accepts CSS rgb() via shared color_parser::to_color and rejects invalid color.
         let color_ok = serde_json::to_string(&CliPasteUpdateRequest {
             content: "rgb(0, 128, 255)".into(),

@@ -231,10 +231,19 @@ async fn handle_paste_latest(
 ) -> Response {
     let include_raw = query.include_raw.as_deref() == Some("true");
     let paste_service = state.paste_service.clone();
-    let detail =
-        tokio::task::spawn_blocking(move || paste_service.get_latest_loaded_paste_detail()).await;
+    let detail = tokio::task::spawn_blocking(move || {
+        let Some(record) = paste_service.get_latest_loaded_paste_detail()? else {
+            return Ok::<_, PasteServiceError>(None);
+        };
+        Ok(Some(detail_record_to_dto(
+            &record,
+            include_raw,
+            paste_service.asset_resolver(),
+        )))
+    })
+    .await;
     match detail {
-        Ok(Ok(Some(record))) => respond_paste_detail(&state, record, include_raw),
+        Ok(Ok(Some(dto))) => Json(dto).into_response(),
         Ok(Ok(None)) => msg(StatusCode::NOT_FOUND, "Paste not found."),
         Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
@@ -252,9 +261,17 @@ async fn handle_paste_by_id(
     };
     let include_raw = query.include_raw.as_deref() == Some("true");
     let paste_service = state.paste_service.clone();
-    let detail = tokio::task::spawn_blocking(move || paste_service.get_paste_detail(id)).await;
+    let detail = tokio::task::spawn_blocking(move || {
+        let record = paste_service.get_paste_detail(id)?;
+        Ok::<_, PasteServiceError>(detail_record_to_dto(
+            &record,
+            include_raw,
+            paste_service.asset_resolver(),
+        ))
+    })
+    .await;
     match detail {
-        Ok(Ok(record)) => respond_paste_detail(&state, record, include_raw),
+        Ok(Ok(dto)) => Json(dto).into_response(),
         Ok(Err(PasteServiceError::PasteNotFound { .. })) => {
             msg(StatusCode::NOT_FOUND, "Paste not found.")
         }
@@ -263,18 +280,17 @@ async fn handle_paste_by_id(
     }
 }
 
-fn respond_paste_detail(
-    state: &CliRouterState,
-    record: PasteDetailRecord,
+fn detail_record_to_dto(
+    record: &PasteDetailRecord,
     include_raw: bool,
-) -> Response {
-    let dto = to_detail_dto(
+    assets: &PasteAssetResolver,
+) -> CliPasteDetailDto {
+    to_detail_dto(
         &record.paste,
         !record.tag_ids.is_empty(),
         include_raw,
-        state.paste_service.asset_resolver(),
-    );
-    Json(dto).into_response()
+        assets,
+    )
 }
 
 #[derive(Deserialize, Default)]

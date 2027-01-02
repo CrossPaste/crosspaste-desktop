@@ -1066,7 +1066,24 @@ impl PasteService {
                 "tag name cannot be empty".into(),
             ));
         }
-        let id = self.paste_tag_dao.create_paste_tag(trimmed, color)?;
+        self.create_tag_validated(trimmed, color)
+    }
+
+    /// Creates a tag using the next default palette color while preserving non-blank leading or
+    /// trailing whitespace verbatim (matching CLI / Kotlin `POST /cli/tags` round-trip semantics).
+    pub fn create_tag_with_default_color(&self, name: &str) -> Result<PasteTag, PasteServiceError> {
+        if name.trim().is_empty() {
+            return Err(PasteServiceError::InvalidInput(
+                "tag name cannot be empty".into(),
+            ));
+        }
+        let next_sort = self.paste_tag_dao.get_max_sort_order()? + 1;
+        let color = PasteTag::color_for(next_sort);
+        self.create_tag_validated(name, color)
+    }
+
+    fn create_tag_validated(&self, name: &str, color: i64) -> Result<PasteTag, PasteServiceError> {
+        let id = self.paste_tag_dao.create_paste_tag(name, color)?;
         let tag = self
             .paste_tag_dao
             .get_all_tags()?
@@ -1074,17 +1091,11 @@ impl PasteService {
             .find(|tag| tag.id == id)
             .unwrap_or(PasteTag {
                 id,
-                name: trimmed.to_owned(),
+                name: name.to_owned(),
                 color,
                 sort_order: 0,
             });
         Ok(tag)
-    }
-
-    pub fn create_tag_with_default_color(&self, name: &str) -> Result<PasteTag, PasteServiceError> {
-        let next_sort = self.paste_tag_dao.get_max_sort_order()? + 1;
-        let color = PasteTag::color_for(next_sort);
-        self.create_tag(name, color)
     }
 
     pub fn rename_tag(&self, tag_id: i64, name: &str) -> Result<(), PasteServiceError> {
