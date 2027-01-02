@@ -142,6 +142,7 @@ fn start_test_host_with_pasteboard(
             apply_launch_at_login: false,
             pasteboard: Some(pasteboard),
             allow_storage_migration: !cfg!(debug_assertions),
+            init_logging: false,
         },
     )
     .expect("test AppHost should start")
@@ -372,6 +373,7 @@ fn negative_search_window_height_clamps_to_minimum() {
             apply_launch_at_login: false,
             pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
             allow_storage_migration: !cfg!(debug_assertions),
+            init_logging: false,
         },
     )
     .unwrap();
@@ -1139,6 +1141,7 @@ fn concurrent_import_and_migration_preserves_all_reported_imported_records() {
                 apply_launch_at_login: false,
                 pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
                 allow_storage_migration: true,
+                init_logging: false,
             },
         )
         .expect("host with migration enabled should start"),
@@ -1311,6 +1314,7 @@ fn universal_clipboard_saves_one_time_hint_when_apple_peer_is_paired() {
             apply_launch_at_login: false,
             pasteboard: Some(pasteboard.clone()),
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .unwrap();
@@ -1442,6 +1446,7 @@ fn consume_dropped_content_records_paste_and_warns_when_oversized() {
             apply_launch_at_login: false,
             pasteboard: None,
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .unwrap();
@@ -1518,6 +1523,7 @@ fn mcp_server_settings_start_restart_preserve_on_busy_port_and_stop() {
             apply_launch_at_login: false,
             pasteboard: None,
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .unwrap();
@@ -1611,6 +1617,7 @@ fn concurrent_storage_statistics_and_migration_preserves_uncheckpointed_wal_reco
                 apply_launch_at_login: false,
                 pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
                 allow_storage_migration: true,
+                init_logging: false,
             },
         )
         .expect("host with migration enabled should start"),
@@ -1728,6 +1735,7 @@ fn first_launch_seeds_guide_cards_and_locale_switch_updates_them() {
             apply_launch_at_login: false,
             pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .expect("first-launch AppHost should start");
@@ -1806,6 +1814,7 @@ fn startup_installs_crosspaste_source_icon_and_supports_color_rtf_and_ocr_record
             apply_launch_at_login: false,
             pasteboard: Some(pasteboard.clone()),
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .expect("AppHost should start");
@@ -2437,8 +2446,8 @@ fn legacy_transport_flag_tracks_connect_state_and_live_v4_pin_upgrade() {
         .iter()
         .find(|d| d.app_instance_id == "legacy-offline")
         .unwrap();
-    assert!(online.is_legacy_transport);
-    assert!(!offline.is_legacy_transport);
+    assert!(online.lan.as_ref().unwrap().is_legacy_transport);
+    assert!(!offline.lan.as_ref().unwrap().is_legacy_transport);
 
     // Saving a v4 TLS pin without changing connect_state must reactively clear the flag.
     {
@@ -2453,13 +2462,16 @@ fn legacy_transport_flag_tracks_connect_state_and_live_v4_pin_upgrade() {
         s.online_devices
             .iter()
             .find(|d| d.app_instance_id == "legacy-online")
-            .is_some_and(|d| !d.is_legacy_transport)
+            .is_some_and(|d| !d.lan.as_ref().unwrap().is_legacy_transport)
     });
     assert!(
         !upgraded
             .online_devices
             .iter()
             .find(|d| d.app_instance_id == "legacy-online")
+            .unwrap()
+            .lan
+            .as_ref()
             .unwrap()
             .is_legacy_transport
     );

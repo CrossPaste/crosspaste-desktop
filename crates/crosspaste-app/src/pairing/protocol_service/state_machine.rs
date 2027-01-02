@@ -837,6 +837,7 @@ mod tests {
             role: PakeRole::Acceptor,
             mode: crate::pairing::session::PairingMode::ManualPin,
             qr_token_id: None,
+            qr_generation: None,
             request_id: "req".into(),
             peer_app_instance_id: "initiator".into(),
             peer_display_name: "Phone".into(),

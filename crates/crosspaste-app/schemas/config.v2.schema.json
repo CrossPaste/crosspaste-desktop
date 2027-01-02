@@ -217,7 +217,19 @@
           "properties": {
             "enabled": { "type": "boolean", "default": true },
             "imageCleanTimeIndex": { "type": "integer", "default": 6 },
-            "fileCleanTimeIndex": { "type": "integer", "default": 6 }
+            "fileCleanTimeIndex": { "type": "integer", "default": 6 },
+            "textRetentionMinutes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 525600,
+              "default": 0,
+              "description": "Auto-expiration window in minutes for untagged text-based items (text, links, HTML, rich text, colors). 0 disables text expiration."
+            },
+            "clearSystemClipboard": {
+              "type": "boolean",
+              "default": false,
+              "description": "Also clear the OS system clipboard when an expired text item is still the unmodified clipboard content."
+            }
           }
         },
         "thresholdCleanup": {

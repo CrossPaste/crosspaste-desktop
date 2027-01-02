@@ -59,12 +59,43 @@ pub enum SyncEvent {
     RemoveDevice { sync_runtime_info: SyncRuntimeInfo },
 }
 
+/// Origin of a [`DiscoveryHint`] so unauthenticated inbound HTTP headers cannot exert the same
+/// state-machine privileges as local mDNS discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoverySource {
+    /// Local mDNS / Bonjour service discovery.
+    Mdns,
+    /// Unauthenticated inbound HTTP `GET /sync/telnet` discovery header.
+    TelnetHeader,
+}
+
 /// Discovery data used for probing. Other advertised metadata remains unverified.
 #[derive(Debug)]
 pub struct DiscoveryHint {
     pub peer: String,
     pub port: u16,
     pub addresses: Vec<IpAddr>,
+    pub source: DiscoverySource,
+}
+
+impl DiscoveryHint {
+    pub fn mdns(peer: String, port: u16, addresses: Vec<IpAddr>) -> Self {
+        Self {
+            peer,
+            port,
+            addresses,
+            source: DiscoverySource::Mdns,
+        }
+    }
+
+    pub fn telnet_header(peer: String, port: u16, addresses: Vec<IpAddr>) -> Self {
+        Self {
+            peer,
+            port,
+            addresses,
+            source: DiscoverySource::TelnetHeader,
+        }
+    }
 }
 
 impl SyncEvent {

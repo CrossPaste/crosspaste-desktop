@@ -55,6 +55,35 @@ pub fn hash_reader(mut reader: impl Read) -> io::Result<String> {
     Ok(hex128(h1, h2))
 }
 
+/// Bounded variant of [`hash_reader`]: hashes bytes from `reader` until EOF, failing with
+/// [`io::ErrorKind::InvalidData`] as soon as more than `max_bytes` bytes are read.
+/// Returns `(bytes_read, hash)`.
+pub fn hash_reader_bounded(mut reader: impl Read, max_bytes: u64) -> io::Result<(u64, String)> {
+    let mut streaming = murmur3::StreamingMurmurHash3::new(CROSSPASTE_SEED);
+    let mut buffer = vec![0; FILE_BUFFER_SIZE];
+    let mut total_read = 0u64;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let next = total_read.saturating_add(read as u64);
+                if next > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("File exceeds maximum allowed size of {max_bytes} bytes"),
+                    ));
+                }
+                streaming.update(&buffer[..read]);
+                total_read = next;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let (h1, h2) = streaming.finish();
+    Ok((total_read, hex128(h1, h2)))
+}
+
 /// Kotlin `appendHex(h1)` then `appendHex(h2)`: each half's bytes little-endian, lowercase.
 fn hex128(h1: u64, h2: u64) -> String {
     let mut out = String::with_capacity(32);

@@ -15,9 +15,9 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use serde::Serialize;
 
-use crosspaste_app::cli::api::{CLI_API_VERSION, CliMessageDto};
-use crosspaste_app::net::manual_add::parse_manual_address;
-use crosspaste_app::paths::{USER_DATA_DIR_ENV, user_data_dir_override};
+use crosspaste_cli_protocol::api::{CLI_API_VERSION, CliMessageDto};
+use crosspaste_cli_protocol::manual_add::parse_manual_address;
+use crosspaste_cli_protocol::paths::{USER_DATA_DIR_ENV, user_data_dir_override};
 
 use crate::discovery::{
     AppLiveness, CliConfigReader, is_gui_environment, launch_app, probe_liveness,

@@ -491,7 +491,21 @@ async fn direct_file_pull_enforces_type_and_file_size_policy() {
         Code::SYNC_NOT_ALLOW_SEND_BY_APP,
     );
 
-    // Explicit manual-send grants for CALLER bypass auto-sync type and file-size filters on
+    // Policy-bound grants (used by MCP `sync_paste_to_device`) must NOT bypass live sync policy.
+    use crate::sync::file_push_service::grant_explicit_file_pull_with_policy;
+    grant_explicit_file_pull_with_policy(
+        f.routing.paste_dao.user_data_path_provider(),
+        CALLER,
+        image,
+        false,
+    )
+    .unwrap();
+    assert_failure(
+        f.file_chunk(image, 0).await,
+        Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+    );
+
+    // Explicit human manual-send grants for CALLER bypass auto-sync type and file-size filters on
     // `/pull/file` while keeping automatic history pull closed.
     grant_explicit_file_pull(f.routing.paste_dao.user_data_path_provider(), CALLER, image).unwrap();
     grant_explicit_file_pull(f.routing.paste_dao.user_data_path_provider(), CALLER, file).unwrap();
@@ -504,6 +518,23 @@ async fn direct_file_pull_enforces_type_and_file_size_policy() {
         (StatusCode::OK, Bytes::from(bytes.clone()))
     );
     assert!(f.batch("/pull/pasteBatchById?afterId=0").await.is_empty());
+
+    // MCP-originated files must NEVER receive `manual_local_override` on `/pull/file`, even if an
+    // explicit pull grant exists while `enable_sync_image == false`.
+    let mcp_image = f.insert(PasteData {
+        source: Some("MCP".into()),
+        ..f.source_files(&[("mcp-image.png", b"mcp")], true)
+    });
+    grant_explicit_file_pull(
+        f.routing.paste_dao.user_data_path_provider(),
+        CALLER,
+        mcp_image,
+    )
+    .unwrap();
+    assert_failure(
+        f.file_chunk(mcp_image, 0).await,
+        Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+    );
 
     // Relayed remote pastes remain subject to live auto-sync policy even with a relay grant.
     let remote_image = f.insert(PasteData {

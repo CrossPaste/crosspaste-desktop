@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
 using Windows.UI.Text;
 using Windows.UI.ViewManagement;
+using FontWeights = Microsoft.UI.Text.FontWeights;
 
 namespace CrossPaste.Windows;
 

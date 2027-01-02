@@ -11,6 +11,7 @@ pub mod paste_sync_queue;
 pub mod paste_sync_service;
 pub mod progress;
 pub mod push_session_manager;
+pub mod remote_paste_ingest;
 pub mod source_icon_pull;
 pub mod sync_device_manager;
 pub mod sync_event;
@@ -18,8 +19,14 @@ pub mod sync_handler;
 pub mod sync_manager;
 pub mod sync_polling_manager;
 pub mod sync_resolver;
+pub mod target_planner;
 
 pub use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
+pub use remote_paste_ingest::{
+    LiveFileAdmission, NoOpRemoteIngestGuard, PulledFileLandingOptions, RemoteFilePushPrepare,
+    RemoteIngestDecision, RemoteIngestGuard, RemoteOrigin, RemotePasteIngest, RemoteSuppressReason,
+};
+pub use target_planner::{SyncTargetPlanner, TargetSelection};
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -37,6 +44,7 @@ mod sans_io_boundary_tests {
         "src/sync/sync_resolver/state_machine.rs",
         "src/sync/paste_sync_service/policy.rs",
         "src/sync/sync_manager/policy.rs",
+        "src/sync/target_planner.rs",
         "src/routing/sync/policy.rs",
     ];
 

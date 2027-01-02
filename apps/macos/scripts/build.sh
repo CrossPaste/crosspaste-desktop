@@ -66,7 +66,7 @@ Options:
   --bundled-crossmouse-repo <r> GitHub repo for --bundled-crossmouse-tag (default: CrossPaste/crossmouse).
   --bundled-crossmouse-metadata-out <p>
                                 Optional output path for bundled-plugins metadata JSON.
-  --strip / --no-strip          Strip non-global symbols from release binaries (default: strip on release).
+  --strip / --no-strip          Strip unneeded symbols from release binaries (default: strip on release).
   --dist-dir <dir>              Output directory for .zip/.dmg packages (default: apps/macos/dist).
   -h, --help                    Show this help.
 EOF
@@ -375,24 +375,24 @@ fi
 build_cli_binary() {
     case "${ARCH}" in
         native)
-            echo "==> Building Rust CLI binary (${PROFILE}, native)..."
-            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
+            echo "==> Building thin Rust CLI binary (${PROFILE}, native)..."
+            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --no-default-features --bin crosspaste ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
             CLI_BIN_PATH="${REPO_ROOT}/target/${PROFILE}/crosspaste"
             ;;
         arm64)
-            echo "==> Building Rust CLI binary (${PROFILE}, aarch64-apple-darwin)..."
-            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste --target aarch64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
+            echo "==> Building thin Rust CLI binary (${PROFILE}, aarch64-apple-darwin)..."
+            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --no-default-features --bin crosspaste --target aarch64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
             CLI_BIN_PATH="${REPO_ROOT}/target/aarch64-apple-darwin/${PROFILE}/crosspaste"
             ;;
         x86_64)
-            echo "==> Building Rust CLI binary (${PROFILE}, x86_64-apple-darwin)..."
-            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste --target x86_64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
+            echo "==> Building thin Rust CLI binary (${PROFILE}, x86_64-apple-darwin)..."
+            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --no-default-features --bin crosspaste --target x86_64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
             CLI_BIN_PATH="${REPO_ROOT}/target/x86_64-apple-darwin/${PROFILE}/crosspaste"
             ;;
         universal)
-            echo "==> Building Rust CLI binaries (${PROFILE}, arm64 + x86_64)..."
-            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste --target aarch64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
-            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste --target x86_64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
+            echo "==> Building thin Rust CLI binaries (${PROFILE}, arm64 + x86_64)..."
+            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --no-default-features --bin crosspaste --target aarch64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
+            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --no-default-features --bin crosspaste --target x86_64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
             mkdir -p "${REPO_ROOT}/target/universal-apple-darwin/${PROFILE}"
             CLI_BIN_PATH="${REPO_ROOT}/target/universal-apple-darwin/${PROFILE}/crosspaste"
             echo "==> Combining arm64 + x86_64 CLI binaries with lipo..."
@@ -437,9 +437,9 @@ cp "${CLI_BIN_PATH}" "${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/CrossPaste" "${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
 
 if [[ "${STRIP_BINARIES}" == "yes" ]]; then
-    echo "==> Stripping non-global symbols from release binaries..."
-    strip -x "${APP_BUNDLE}/Contents/MacOS/CrossPaste"
-    strip -x "${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
+    echo "==> Stripping symbols from release binaries..."
+    strip "${APP_BUNDLE}/Contents/MacOS/CrossPaste"
+    strip "${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
 fi
 
 cp "${MACOS_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
@@ -575,13 +575,12 @@ if [[ "${FORMATS}" == "dmg" || "${FORMATS}" == "all" ]]; then
     ditto "${APP_BUNDLE}" "${DMG_STAGE}/CrossPaste.app"
     ln -s /Applications "${DMG_STAGE}/Applications"
 
-    echo "==> Creating compressed UDZO disk image: ${DMG_PATH}..."
+    echo "==> Creating compressed ULMO (LZMA) disk image: ${DMG_PATH}..."
     hdiutil create \
         -volname "CrossPaste ${APP_VERSION}" \
         -srcfolder "${DMG_STAGE}" \
         -ov \
-        -format UDZO \
-        -imagekey zlib-level=9 \
+        -format ULMO \
         "${DMG_PATH}" >/dev/null
 
     "${SCRIPT_DIR}/sign-and-notarize.sh" dmg "${DMG_PATH}" ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"}

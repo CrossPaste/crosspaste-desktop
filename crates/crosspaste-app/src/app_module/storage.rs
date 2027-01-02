@@ -70,6 +70,7 @@ impl StorageContext {
             Arc::new(bootstrap.tls_identity.clone()),
             Arc::new(SqlSecureDao::new(database.clone())),
         ));
+        secure_store.warm_caches()?;
 
         Ok(Self {
             database,

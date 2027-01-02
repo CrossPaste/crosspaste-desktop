@@ -162,7 +162,7 @@ impl<'a> PasteCollector<'a> {
         match self.release_service.release_local_paste_data_with_options(
             id,
             items,
-            self.source_context.target_app_instance_ids.clone(),
+            self.source_context.target_selection.clone(),
             content_types,
             native_formats,
         ) {
@@ -290,7 +290,7 @@ mod tests {
             PasteSourceContext {
                 source: Some("source".into()),
                 remote: false,
-                target_app_instance_ids: None,
+                target_selection: crate::sync::TargetSelection::AllEligible,
                 drag_and_drop: false,
             },
         );
@@ -381,7 +381,7 @@ mod tests {
             PasteSourceContext {
                 source: Some("Finder".into()),
                 remote: false,
-                target_app_instance_ids: None,
+                target_selection: crate::sync::TargetSelection::AllEligible,
                 drag_and_drop: true,
             },
         );

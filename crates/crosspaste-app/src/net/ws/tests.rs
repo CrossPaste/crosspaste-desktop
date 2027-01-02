@@ -943,11 +943,7 @@ async fn discovery_session_can_exchange_pastes_and_keeps_its_endpoint() {
         a.sync_info_factory.clone(),
         a_ws.clone(),
     );
-    let hint = |port| DiscoveryHint {
-        peer: b.id().into(),
-        port,
-        addresses: vec![LOOPBACK.parse().unwrap()],
-    };
+    let hint = |port| DiscoveryHint::mdns(b.id().into(), port, vec![LOOPBACK.parse().unwrap()]);
     resolver.refresh_discovered_peer(hint(server.port)).await;
     wait_until(|| a_ws.sessions.is_connected(b.id())).await;
     let first_session = a_ws.sessions.session(b.id()).unwrap();
@@ -1018,11 +1014,11 @@ async fn discovery_refreshes_stale_http_while_preserving_the_inbound_session() {
         local_ws.clone(),
     );
     resolver
-        .refresh_discovered_peer(DiscoveryHint {
-            peer: peer.id().into(),
-            port: candidate.port,
-            addresses: vec![LOOPBACK.parse().unwrap()],
-        })
+        .refresh_discovered_peer(DiscoveryHint::mdns(
+            peer.id().into(),
+            candidate.port,
+            vec![LOOPBACK.parse().unwrap()],
+        ))
         .await;
 
     let refreshed = local.stored(peer.id());

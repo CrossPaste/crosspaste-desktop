@@ -342,6 +342,44 @@ jobs:
 
           apps/linux/scripts/verify-package.sh "${VERIFY_FLAGS[@]}" apps/linux/dist/crosspaste_*.deb
 
+      - name: Check Linux release binary & package size budgets (${{ matrix.arch }})
+        env:
+          BUNDLED_CM: ${{ needs.prepare.outputs.bundled_crossmouse }}
+        run: |
+          set -euo pipefail
+          if [[ "${BUNDLED_CM}" == "true" ]]; then
+            # Always enforce strict budgets on the core CrossPaste binaries; bundled packages
+            # include CrossMouse and are logged in warn-only mode against pure-AGPL package budgets.
+            python3 tools/perf/binary_size_report.py \
+              --profile "linux-${{ matrix.arch }}" \
+              --markdown \
+              target-el9/release/crosspaste-thin \
+              target-el9/release/crosspaste-standalone \
+              target-el9/release/crosspaste-linux \
+              | tee -a "${GITHUB_STEP_SUMMARY}"
+            python3 tools/perf/binary_size_report.py \
+              --profile "linux-${{ matrix.arch }}" \
+              --markdown \
+              --warn-only \
+              apps/linux/dist/crosspaste-*-linux-${{ matrix.arch }}.tar.gz \
+              apps/linux/dist/crosspaste_*_${{ matrix.deb_arch }}.deb \
+              apps/linux/dist/crosspaste-*.${{ matrix.rpm_arch }}.rpm \
+              apps/linux/dist/crosspaste-*-linux-${{ matrix.arch }}.AppImage \
+              | tee -a "${GITHUB_STEP_SUMMARY}"
+          else
+            python3 tools/perf/binary_size_report.py \
+              --profile "linux-${{ matrix.arch }}" \
+              --markdown \
+              target-el9/release/crosspaste-thin \
+              target-el9/release/crosspaste-standalone \
+              target-el9/release/crosspaste-linux \
+              apps/linux/dist/crosspaste-*-linux-${{ matrix.arch }}.tar.gz \
+              apps/linux/dist/crosspaste_*_${{ matrix.deb_arch }}.deb \
+              apps/linux/dist/crosspaste-*.${{ matrix.rpm_arch }}.rpm \
+              apps/linux/dist/crosspaste-*-linux-${{ matrix.arch }}.AppImage \
+              | tee -a "${GITHUB_STEP_SUMMARY}"
+          fi
+
       - name: Upload ${{ matrix.arch }} Linux artifacts
         uses: actions/upload-artifact@v7
         with:

@@ -803,7 +803,17 @@ impl ShellController {
     fn handle_lifecycle_state(self: &Rc<Self>, state: HostLifecycleState) {
         match state {
             HostLifecycleState::Idle | HostLifecycleState::Starting => {}
-            HostLifecycleState::Running { .. } => {
+            HostLifecycleState::Running {
+                ref app_instance_id,
+                sync_status,
+            } => {
+                let is_first_launch = self.shell_coordinator.is_first_launch();
+                info!(
+                    app_instance_id = %app_instance_id,
+                    first_launch = is_first_launch,
+                    sync_status = ?sync_status,
+                    "Host running"
+                );
                 self.attach_host_subscriptions();
                 if let Some(handle) = self.tray_handle.borrow().as_ref() {
                     handle.update_labels(self.build_tray_labels());
@@ -811,7 +821,6 @@ impl ShellController {
                 // First-launch onboarding: record completion unconditionally on brand-new
                 // installs so tutorial entry points stay available even for `--trigger` starts,
                 // while only auto-opening the Main Window on direct non-minimized launches.
-                let is_first_launch = self.shell_coordinator.is_first_launch();
                 if is_first_launch
                     && !self.first_launch_completed.replace(true)
                     && let Some(mw) = self.main_window.borrow().as_ref().cloned()
@@ -826,6 +835,7 @@ impl ShellController {
                 }
                 self.start_periodic_update_checks();
                 self.flush_pending_cli_trigger_if_ready();
+                perf_scenario::on_host_ready(self, is_first_launch);
             }
             HostLifecycleState::AlreadyRunning { running_pid } => {
                 let message = match running_pid {

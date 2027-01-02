@@ -30,6 +30,16 @@ impl AppHost {
         Ok(self.settings.current_snapshot())
     }
 
+    /// Reconciles `enable_auto_start_up` with the live OS login-item / StartupTask state
+    /// (read-only OS probe; never calls `register()` / `unregister()`) and returns the latest
+    /// settings snapshot.
+    pub fn refresh_launch_at_login(&self) -> Result<SettingsSnapshot, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.settings.refresh_launch_at_login())
+    }
+
     /// Applies a partial settings update through the abstracted [`ConfigManager`] / [`ConfigStore`]
     /// and notifies all settings subscribers.
     ///
@@ -78,20 +88,27 @@ impl AppHost {
         let next_port = patch.mcp_server_port.unwrap_or(prev.mcp_server_port);
 
         if next_enabled {
+            tracing::info!(
+                port = next_port,
+                "Applying MCP server start/restart from settings"
+            );
             runtime
                 .block_on(mcp_server.restart(i32::from(next_port)))
                 .map_err(|e| {
+                    tracing::warn!(port = next_port, error = %e, "MCP server failed to bind");
                     UiError::InvalidInput(format!(
                         "MCP server failed to bind 127.0.0.1:{next_port}: {e}"
                     ))
                 })?;
         } else {
+            tracing::info!("Stopping MCP server from settings");
             runtime.block_on(mcp_server.stop());
         }
 
         match self.settings.update(patch) {
             Ok(snapshot) => Ok(snapshot),
             Err(error) => {
+                tracing::warn!(%error, prev_running_port, "Persisting MCP settings failed; rolling back server state");
                 // Roll back the live MCP server if persisting the config failed.
                 if prev_running_port != 0 {
                     let _ = runtime.block_on(mcp_server.restart(i32::from(prev_running_port)));
@@ -168,6 +185,7 @@ impl AppHost {
 
     /// Notifies the host that the OS reported a network state change (e.g. macOS `NWPathMonitor`).
     pub fn notify_network_changed(&self) -> Result<(), UiError> {
+        tracing::info!("OS network change notification received");
         let guard = self
             .service_host
             .read()
@@ -185,6 +203,7 @@ impl AppHost {
     /// Notifies the host that the machine woke from sleep (e.g. macOS `NSWorkspace.didWakeNotification`):
     /// refreshes live interfaces, forces an mDNS daemon rebuild, and triggers peer reconnection.
     pub fn notify_system_wake(&self) -> Result<(), UiError> {
+        tracing::info!("OS system wake notification received");
         let guard = self
             .service_host
             .read()

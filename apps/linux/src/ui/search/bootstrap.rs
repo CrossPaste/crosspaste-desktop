@@ -442,6 +442,7 @@ impl ShellController {
             shown_limited_capture_toast: Cell::new(false),
             allow_first_launch_main_window,
             main_window: RefCell::new(None),
+            perf_scenario: RefCell::new(perf_scenario::PerfScenarioState::from_env()),
             height_preview_override: Cell::new(None),
             first_launch_completed: Cell::new(false),
             update_startup_source: RefCell::new(None),

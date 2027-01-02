@@ -698,6 +698,46 @@ impl ShellController {
     }
 
     pub(super) fn trigger_check_for_updates(&self, mode: UpdateCheckMode) {
+        // Fail closed until persisted settings have loaded so a slow or failed startup can never
+        // bypass a saved manual proxy configuration, and reject malformed manual proxy settings
+        // (matching macOS `UpdateCheckStore.hasValidManualProxy` and Windows `ResolveManualProxy`).
+        let Some(settings) = self.stores.settings.borrow().snapshot().cloned() else {
+            if mode == UpdateCheckMode::Manual {
+                let msg = self.translate("loading");
+                self.notify_visible_or_desktop(
+                    "update-check",
+                    &msg,
+                    None,
+                    NotificationMessageType::Info,
+                    3_000,
+                );
+            }
+            return;
+        };
+
+        let proxy_arg = match resolve_manual_proxy_url(
+            settings.use_manual_proxy,
+            &settings.proxy_type,
+            &settings.proxy_host,
+            &settings.proxy_port,
+        ) {
+            ManualProxyResolution::Disabled => None,
+            ManualProxyResolution::Valid(url) => Some(url),
+            ManualProxyResolution::Invalid => {
+                if mode == UpdateCheckMode::Manual {
+                    let msg = self.translate("add_device_check_address");
+                    self.notify_visible_or_desktop(
+                        "update-check",
+                        &msg,
+                        None,
+                        NotificationMessageType::Error,
+                        4_000,
+                    );
+                }
+                return;
+            }
+        };
+
         let should_spawn = self.stores.update_check.borrow_mut().begin_check(mode);
         if mode == UpdateCheckMode::Manual {
             let checking = self.translate("update_checking");
@@ -714,23 +754,13 @@ impl ShellController {
             return;
         }
 
-        let current_version = self
-            .stores
-            .settings
-            .borrow()
-            .snapshot()
-            .map(|s| s.app_version.clone())
-            .or_else(|| self.shell_coordinator.app_version())
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-
-        let proxy_arg = self.stores.settings.borrow().snapshot().and_then(|s| {
-            build_manual_proxy_url(
-                s.use_manual_proxy,
-                &s.proxy_type,
-                &s.proxy_host,
-                &s.proxy_port,
-            )
-        });
+        let current_version = if !settings.app_version.is_empty() {
+            settings.app_version
+        } else {
+            self.shell_coordinator
+                .app_version()
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+        };
 
         let events = self.events.clone();
         std::thread::spawn(move || {

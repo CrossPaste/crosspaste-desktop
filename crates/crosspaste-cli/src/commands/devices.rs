@@ -3,21 +3,22 @@
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
 
-use crosspaste_app::cli::api::{
+use crosspaste_cli_protocol::api::{
     CliDeviceAddRequest, CliDeviceAddResultDto, CliDeviceDto, CliMessageDto, CliNearbyDeviceDto,
     CliPairCancelRequest, CliPairInitiateRequest, CliPairSessionDto, CliPairSubmitRequest,
     CliPairSubmitResultDto, CliPairTokenDto,
 };
 
 use crate::format::{
-    DeviceIdResolution, read_line_no_echo, resolve_device_id, sanitize_terminal_text,
+    DeviceIdResolution, HiddenLineRead, read_line_no_echo, resolve_device_id,
+    sanitize_terminal_text,
 };
 use crate::token::{StdTokenIo, TOKEN_POLL_INTERVAL, execute_token};
 use crate::transport::{CliClient, CliClientError};
 
 use super::{
-    CliRunContext, DevicesArgs, DevicesSubcommand, EXIT_ERROR, EXIT_OK, EXIT_USAGE, TokenArgs,
-    colorize, print_json, print_message, run_cli,
+    CliRunContext, DevicesArgs, DevicesSubcommand, EXIT_CANCELLED, EXIT_ERROR, EXIT_OK, EXIT_USAGE,
+    TokenArgs, colorize, print_json, print_message, run_cli,
 };
 
 const ADD_DEVICE_TIMEOUT: Duration = Duration::from_secs(25);
@@ -293,15 +294,24 @@ pub(super) async fn cmd_pair(ctx: CliRunContext, target: PairTarget) -> u8 {
             }
 
             let mut paired = false;
+            let mut interrupted = false;
             let mut attempts = 0usize;
             while attempts < MAX_CODE_ATTEMPTS {
                 eprint!("Enter the {code_label} (input hidden, q to cancel): ");
                 let _ = io::stderr().flush();
                 let input = read_line_no_echo();
                 eprintln!();
-                let Some(raw) = input else {
-                    eprintln!("Pairing cancelled.");
-                    break;
+                let raw = match input {
+                    HiddenLineRead::Line(raw) => raw,
+                    HiddenLineRead::Interrupted => {
+                        interrupted = true;
+                        eprintln!("Pairing cancelled.");
+                        break;
+                    }
+                    HiddenLineRead::EofOrError => {
+                        eprintln!("Pairing cancelled.");
+                        break;
+                    }
                 };
                 let trimmed = raw.trim();
                 if trimmed.eq_ignore_ascii_case("q") {
@@ -347,7 +357,11 @@ pub(super) async fn cmd_pair(ctx: CliRunContext, target: PairTarget) -> u8 {
                         .post_json::<CliMessageDto>("/cli/pair/cancel", &cancel_body, None)
                         .await;
                 }
-                return Ok(EXIT_ERROR);
+                return Ok(if interrupted {
+                    EXIT_CANCELLED
+                } else {
+                    EXIT_ERROR
+                });
             }
             Ok(EXIT_OK)
         }

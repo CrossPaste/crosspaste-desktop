@@ -18,14 +18,15 @@ pub mod tls;
 pub mod ws;
 
 use std::collections::HashMap;
-use std::fmt;
-use std::net::{Ipv4Addr, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::{Semaphore, watch};
 
-/// Maximum length of an RFC 1123 hostname (matching Kotlin `NetUtils.MAX_HOSTNAME_LENGTH`).
-pub const MAX_HOSTNAME_LENGTH: usize = 253;
+use crosspaste_cli_protocol::manual_add::parse_lenient_ipv4;
+pub use crosspaste_cli_protocol::manual_add::{
+    HostAndPort, MAX_HOSTNAME_LENGTH, is_valid_host, is_valid_hostname, is_valid_ip, normalize_host,
+};
 
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 4;
 
@@ -39,75 +40,6 @@ fn dns_semaphore() -> &'static Arc<Semaphore> {
 fn in_flight_dns_lookups() -> &'static Arc<Mutex<InFlightDnsMap>> {
     static MAP: OnceLock<Arc<Mutex<InFlightDnsMap>>> = OnceLock::new();
     MAP.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
-}
-
-/// Parses an IPv4 literal matching Kotlin `NetUtils.isValidIp`, accepting 1–3 digit decimal
-/// octets (`0..=255`, including leading zeros such as `192.168.001.010`).
-fn parse_lenient_ipv4(host: &str) -> Option<Ipv4Addr> {
-    let mut parts = host.split('.');
-    let mut octets = [0u8; 4];
-    for slot in &mut octets {
-        let part = parts.next()?;
-        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let value: u16 = part.parse().ok()?;
-        if value > 255 {
-            return None;
-        }
-        *slot = value as u8;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(Ipv4Addr::from(octets))
-}
-
-/// Returns `true` if `host` is a valid IPv4 literal (matching Kotlin `NetUtils.isValidIp`).
-pub fn is_valid_ip(host: &str) -> bool {
-    parse_lenient_ipv4(host).is_some()
-}
-
-/// Returns `true` if `host` is a valid RFC 1123 hostname (not an IP literal).
-///
-/// Requires at least one ASCII letter so a malformed all-numeric string like `"999.1.2.3"` is
-/// never mistaken for a hostname (matching Kotlin `NetUtils.isValidHostname`).
-pub fn is_valid_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > MAX_HOSTNAME_LENGTH {
-        return false;
-    }
-    let mut has_letter = false;
-    for label in host.split('.') {
-        let bytes = label.as_bytes();
-        if bytes.is_empty() || bytes.len() > 63 {
-            return false;
-        }
-        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
-            return false;
-        }
-        for &b in bytes {
-            if b.is_ascii_alphabetic() {
-                has_letter = true;
-            } else if !b.is_ascii_digit() && b != b'-' {
-                return false;
-            }
-        }
-    }
-    has_letter
-}
-
-/// Accepts either an IPv4 literal or an RFC 1123 hostname (matching Kotlin `NetUtils.isValidHost`).
-pub fn is_valid_host(host: &str) -> bool {
-    is_valid_ip(host) || is_valid_hostname(host)
-}
-
-/// Canonicalizes a validated host string for dialing and interface matching: strips leading
-/// zeros from IPv4 octets (`192.168.001.010` -> `192.168.1.10`) while leaving hostnames untouched.
-pub fn normalize_host(host: &str) -> String {
-    match parse_lenient_ipv4(host) {
-        Some(ipv4) => ipv4.to_string(),
-        None => host.to_owned(),
-    }
 }
 
 /// Normalizes an observed peer IP string into a non-loopback, non-unspecified IPv4 literal
@@ -205,52 +137,6 @@ where
         }
         if rx.changed().await.is_err() {
             return Vec::new();
-        }
-    }
-}
-
-/// Kotlin `HostAndPort`: where a peer's paste server listens.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct HostAndPort {
-    pub host: String,
-    pub port: u16,
-}
-
-impl HostAndPort {
-    pub fn new(host: impl Into<String>, port: u16) -> Self {
-        Self {
-            host: host.into(),
-            port,
-        }
-    }
-
-    /// `http://host:port/<path>` (Kotlin `buildUrl(hostAndPort)` then `buildUrl(paths)`).
-    pub fn url(&self, path: &str) -> String {
-        format!("http://{self}/{path}")
-    }
-
-    /// `https://host:port/<path>`.
-    pub fn https_url(&self, path: &str) -> String {
-        format!("https://{self}/{path}")
-    }
-
-    /// `https://host:port/<path>` when `use_tls` is `true`, otherwise `http://host:port/<path>`.
-    pub fn url_for_tls(&self, path: &str, use_tls: bool) -> String {
-        if use_tls {
-            self.https_url(path)
-        } else {
-            self.url(path)
-        }
-    }
-}
-
-/// `host:port`, with an IPv6 literal in brackets.
-impl fmt::Display for HostAndPort {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.host.contains(':') && !self.host.starts_with('[') {
-            write!(f, "[{}]:{}", self.host, self.port)
-        } else {
-            write!(f, "{}:{}", self.host, self.port)
         }
     }
 }

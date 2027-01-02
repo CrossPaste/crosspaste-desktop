@@ -89,6 +89,29 @@ impl OneFilePersist {
     }
 }
 
+/// Outcome of loading a primary file through [`AtomicJsonFile::load_or_recover_or_reset`].
+#[derive(Debug)]
+pub enum LoadOrResetOutcome<T> {
+    /// Primary file existed and decoded cleanly.
+    Loaded(T),
+    /// Neither primary nor `.bak` existed on disk.
+    Missing,
+    /// Primary was corrupt or missing, and a valid `.bak` was restored cleanly.
+    RecoveredFromBackup {
+        value: T,
+        corrupt_backup: Option<PathBuf>,
+        reason: String,
+    },
+    /// Primary (or sole `.bak` when primary was missing) was corrupt with no valid backup;
+    /// corrupt artifacts were quarantined and clean default bytes were written atomically under
+    /// the same lock.
+    ResetToDefault {
+        value: T,
+        corrupt_backup: Option<PathBuf>,
+        reason: String,
+    },
+}
+
 /// Outcome of loading a primary file through [`AtomicJsonFile::load_or_recover`].
 #[derive(Debug)]
 pub enum LoadOutcome<T> {
@@ -331,13 +354,84 @@ impl AtomicJsonFile {
                             reason: "primary file missing; restored from backup".into(),
                         })
                     }
-                    BackupLoad::MissingOrCorrupt => Ok(LoadOutcome::Missing),
+                    BackupLoad::Missing | BackupLoad::Corrupt(_) => Ok(LoadOutcome::Missing),
                 }
             }
             Err(ReadError::Io(e)) => Err(e),
             Err(ReadError::Corrupt(parse_err)) => {
                 self.recover_corrupt_locked(parse_err.to_string(), decode)
             }
+        }
+    }
+
+    /// Loads and decodes the file while holding both in-process and cross-process locks, and
+    /// atomically resets the primary file to `default_value()` **under the same lock** when the
+    /// primary file (or a lone `.bak` with primary absent) is corrupt and no valid backup exists.
+    ///
+    /// Unlike [`Self::load_or_recover`] followed by an unlocked `save_raw`, this eliminates the
+    /// lock-release window between quarantining a corrupt file and writing clean defaults,
+    /// propagates reset write errors instead of silently swallowing them, and distinguishes a
+    /// truly absent file pair from a missing primary with a corrupt `.bak`.
+    pub fn load_or_recover_or_reset<T, E, F, D, S>(
+        &self,
+        mut decode: F,
+        default_value: D,
+        encode: S,
+    ) -> io::Result<LoadOrResetOutcome<T>>
+    where
+        F: FnMut(Value) -> Result<T, E>,
+        E: std::fmt::Display,
+        D: FnOnce() -> T,
+        S: FnOnce(&T) -> io::Result<Value>,
+    {
+        let _mem_guard = self
+            .in_process_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _file_guard = self.acquire_file_lock()?;
+
+        match read_json_bytes_and_value(&self.path) {
+            Ok(Some((_bytes, raw))) => match decode(raw) {
+                Ok(value) => Ok(LoadOrResetOutcome::Loaded(value)),
+                Err(decode_err) => self.recover_or_reset_corrupt_locked(
+                    decode_err.to_string(),
+                    decode,
+                    default_value,
+                    encode,
+                ),
+            },
+            Ok(None) => match self.read_backup_typed(&mut decode)? {
+                BackupLoad::Valid { bytes, value } => {
+                    write_bytes_atomically(&self.path, &bytes, self.private)?;
+                    Ok(LoadOrResetOutcome::RecoveredFromBackup {
+                        value,
+                        corrupt_backup: None,
+                        reason: "primary file missing; restored from backup".into(),
+                    })
+                }
+                BackupLoad::Missing => Ok(LoadOrResetOutcome::Missing),
+                BackupLoad::Corrupt(bak_reason) => {
+                    let corrupt_backup = quarantine_file(&self.bak_path)?;
+                    let defaults = default_value();
+                    let encoded = encode(&defaults)?;
+                    let bytes = encode_pretty_json(&encoded)?;
+                    write_bytes_atomically(&self.path, &bytes, self.private)?;
+                    Ok(LoadOrResetOutcome::ResetToDefault {
+                        value: defaults,
+                        corrupt_backup,
+                        reason: format!(
+                            "primary file missing and backup is corrupt ({bak_reason})"
+                        ),
+                    })
+                }
+            },
+            Err(ReadError::Io(e)) => Err(e),
+            Err(ReadError::Corrupt(parse_err)) => self.recover_or_reset_corrupt_locked(
+                parse_err.to_string(),
+                decode,
+                default_value,
+                encode,
+            ),
         }
     }
 
@@ -445,7 +539,7 @@ impl AtomicJsonFile {
                             recovered_bak_bytes = Some(bytes);
                             value
                         }
-                        BackupLoad::MissingOrCorrupt => default_value(true),
+                        BackupLoad::Missing | BackupLoad::Corrupt(_) => default_value(true),
                     }
                 }
             },
@@ -458,7 +552,7 @@ impl AtomicJsonFile {
                     recovered_bak_bytes = Some(bytes);
                     value
                 }
-                BackupLoad::MissingOrCorrupt => default_value(false),
+                BackupLoad::Missing | BackupLoad::Corrupt(_) => default_value(false),
             },
             Err(ReadError::Io(e)) => return Err(SyncedBackupUpdateError::RolledBack(e)),
             Err(ReadError::Corrupt(err)) => {
@@ -472,7 +566,7 @@ impl AtomicJsonFile {
                         recovered_bak_bytes = Some(bytes);
                         value
                     }
-                    BackupLoad::MissingOrCorrupt => default_value(true),
+                    BackupLoad::Missing | BackupLoad::Corrupt(_) => default_value(true),
                 }
             }
         };
@@ -668,7 +762,7 @@ impl AtomicJsonFile {
                             recovered_from_backup = true;
                             value
                         }
-                        BackupLoad::MissingOrCorrupt => default_value(true),
+                        BackupLoad::Missing | BackupLoad::Corrupt(_) => default_value(true),
                     }
                 }
             },
@@ -677,7 +771,7 @@ impl AtomicJsonFile {
                     recovered_from_backup = true;
                     value
                 }
-                BackupLoad::MissingOrCorrupt => default_value(false),
+                BackupLoad::Missing | BackupLoad::Corrupt(_) => default_value(false),
             },
             Err(ReadError::Io(e)) => return Err(e),
             Err(ReadError::Corrupt(err)) => {
@@ -687,7 +781,7 @@ impl AtomicJsonFile {
                         recovered_from_backup = true;
                         value
                     }
-                    BackupLoad::MissingOrCorrupt => default_value(true),
+                    BackupLoad::Missing | BackupLoad::Corrupt(_) => default_value(true),
                 }
             }
         };
@@ -844,13 +938,15 @@ impl AtomicJsonFile {
     fn read_backup_typed<T, E, F>(&self, decode: &mut F) -> io::Result<BackupLoad<T>>
     where
         F: FnMut(Value) -> Result<T, E>,
+        E: std::fmt::Display,
     {
         match read_json_bytes_and_value(&self.bak_path) {
             Ok(Some((bytes, bak_raw))) => match decode(bak_raw) {
                 Ok(value) => Ok(BackupLoad::Valid { bytes, value }),
-                Err(_) => Ok(BackupLoad::MissingOrCorrupt),
+                Err(err) => Ok(BackupLoad::Corrupt(err.to_string())),
             },
-            Ok(None) | Err(ReadError::Corrupt(_)) => Ok(BackupLoad::MissingOrCorrupt),
+            Ok(None) => Ok(BackupLoad::Missing),
+            Err(ReadError::Corrupt(err)) => Ok(BackupLoad::Corrupt(err.to_string())),
             Err(ReadError::Io(e)) => Err(e),
         }
     }
@@ -877,10 +973,62 @@ impl AtomicJsonFile {
                     reason,
                 })
             }
-            BackupLoad::MissingOrCorrupt => Ok(LoadOutcome::CorruptNoBackup {
+            BackupLoad::Missing | BackupLoad::Corrupt(_) => Ok(LoadOutcome::CorruptNoBackup {
                 corrupt_backup,
                 reason,
             }),
+        }
+    }
+
+    fn recover_or_reset_corrupt_locked<T, E, F, D, S>(
+        &self,
+        reason: String,
+        mut decode: F,
+        default_value: D,
+        encode: S,
+    ) -> io::Result<LoadOrResetOutcome<T>>
+    where
+        F: FnMut(Value) -> Result<T, E>,
+        E: std::fmt::Display,
+        D: FnOnce() -> T,
+        S: FnOnce(&T) -> io::Result<Value>,
+    {
+        // Read `.bak` BEFORE quarantining primary so a transient I/O error on `.bak` aborts
+        // cleanly without disturbing the primary file.
+        let backup = self.read_backup_typed(&mut decode)?;
+        let corrupt_backup = quarantine_file(&self.path)?;
+        match backup {
+            BackupLoad::Valid { bytes, value } => {
+                write_bytes_atomically(&self.path, &bytes, self.private)?;
+                Ok(LoadOrResetOutcome::RecoveredFromBackup {
+                    value,
+                    corrupt_backup,
+                    reason,
+                })
+            }
+            BackupLoad::Missing => {
+                let defaults = default_value();
+                let encoded = encode(&defaults)?;
+                let bytes = encode_pretty_json(&encoded)?;
+                write_bytes_atomically(&self.path, &bytes, self.private)?;
+                Ok(LoadOrResetOutcome::ResetToDefault {
+                    value: defaults,
+                    corrupt_backup,
+                    reason,
+                })
+            }
+            BackupLoad::Corrupt(_) => {
+                let _ = quarantine_file(&self.bak_path);
+                let defaults = default_value();
+                let encoded = encode(&defaults)?;
+                let bytes = encode_pretty_json(&encoded)?;
+                write_bytes_atomically(&self.path, &bytes, self.private)?;
+                Ok(LoadOrResetOutcome::ResetToDefault {
+                    value: defaults,
+                    corrupt_backup,
+                    reason,
+                })
+            }
         }
     }
 
@@ -911,7 +1059,8 @@ impl AtomicJsonFile {
 
 enum BackupLoad<T> {
     Valid { bytes: Vec<u8>, value: T },
-    MissingOrCorrupt,
+    Missing,
+    Corrupt(String),
 }
 
 struct FileLockGuard {
@@ -1636,5 +1785,68 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn load_or_recover_or_reset_writes_defaults_under_lock_and_handles_missing_primary_with_corrupt_backup()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AtomicJsonFile::new(dir.path().join("config.json"));
+
+        // 1. Corrupt primary with no backup: quarantines primary and atomically writes clean
+        // defaults under the same lock.
+        fs::write(store.path(), b"{broken").unwrap();
+        let outcome = store
+            .load_or_recover_or_reset(
+                serde_json::from_value::<Payload>,
+                || payload("clean-default"),
+                |p| serde_json::to_value(p).map_err(io::Error::other),
+            )
+            .unwrap();
+        match outcome {
+            LoadOrResetOutcome::ResetToDefault {
+                value,
+                corrupt_backup,
+                ..
+            } => {
+                assert_eq!(value, payload("clean-default"));
+                assert!(corrupt_backup.unwrap().exists());
+            }
+            other => panic!("expected ResetToDefault, got {other:?}"),
+        }
+        assert_eq!(
+            serde_json::from_slice::<Payload>(&fs::read(store.path()).unwrap()).unwrap(),
+            payload("clean-default")
+        );
+
+        // 2. Missing primary with a corrupt `.bak`: must NOT return `Missing`; must quarantine
+        // the corrupt `.bak` and write clean defaults atomically.
+        fs::remove_file(store.path()).unwrap();
+        fs::write(store.bak_path(), b"{corrupt-bak").unwrap();
+        let outcome = store
+            .load_or_recover_or_reset(
+                serde_json::from_value::<Payload>,
+                || payload("reset-from-corrupt-bak"),
+                |p| serde_json::to_value(p).map_err(io::Error::other),
+            )
+            .unwrap();
+        match outcome {
+            LoadOrResetOutcome::ResetToDefault {
+                value,
+                corrupt_backup,
+                ..
+            } => {
+                assert_eq!(value, payload("reset-from-corrupt-bak"));
+                assert!(corrupt_backup.unwrap().exists());
+            }
+            other => {
+                panic!("expected ResetToDefault for missing primary + corrupt bak, got {other:?}")
+            }
+        }
+        assert!(!store.bak_path().exists());
+        assert_eq!(
+            serde_json::from_slice::<Payload>(&fs::read(store.path()).unwrap()).unwrap(),
+            payload("reset-from-corrupt-bak")
+        );
     }
 }

@@ -177,6 +177,10 @@ impl TransferableConsumer {
         if let Some(filter) = options.content_types
             && filter.is_all_disabled()
         {
+            tracing::debug!(
+                source = ?source_context.source,
+                "Skipping clipboard capture because all content types are disabled"
+            );
             return Ok(None);
         }
 
@@ -210,6 +214,8 @@ impl TransferableConsumer {
                 .collect(),
         };
 
+        let source = source_context.source.clone();
+        let drag_and_drop = source_context.drag_and_drop;
         let mut collector = PasteCollector::new(
             representations.len(),
             &self.app_instance_id,
@@ -268,11 +274,21 @@ impl TransferableConsumer {
                 })
                 .collect()
         };
-        Ok(collector.complete_collect_with_native_formats(
+        let released = collector.complete_collect_with_native_formats(
             id,
             options.content_types,
             &native_formats,
-        ))
+        );
+        tracing::debug!(
+            pre_paste_id = id,
+            released_paste_id = ?released,
+            source = ?source,
+            drag_and_drop,
+            representation_count = representations.len(),
+            native_format_count = native_formats.len(),
+            "Completed clipboard capture pipeline"
+        );
+        Ok(released)
     }
 }
 

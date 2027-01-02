@@ -13,10 +13,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
-    DeviceConnectState, DevicePlatformKind, DeviceVersionRelation, DevicesSnapshot,
-    LocalDeviceViewModel, NearbyDeviceViewModel, PairedDeviceViewModel, PairingSessionState,
-    PairingSessionViewModel, PairingV3Recovery, PairingV3UiError, PairingV3UiResult, SettingsPatch,
-    ThemePalette,
+    DeviceConnectState, DevicePlatformKind, DeviceUiModel, DeviceVersionRelation, DevicesSnapshot,
+    LocalDeviceViewModel, NearbyDeviceViewModel, PairingSessionState, PairingSessionViewModel,
+    PairingV3Recovery, PairingV3UiError, PairingV3UiResult, SettingsPatch, ThemePalette,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -43,8 +42,8 @@ const QR_DISPLAY_SIZE: i32 = 240;
 pub enum ActiveDevicesDialog {
     CurrentDevice,
     AddDevice,
-    EditNote(PairedDeviceViewModel),
-    RemoveDevice(PairedDeviceViewModel),
+    EditNote(DeviceUiModel),
+    RemoveDevice(DeviceUiModel),
 }
 
 mod cards;
@@ -190,37 +189,46 @@ pub fn build_device_detail_page(
     // 1. Header row card (non-clickable, same status tag + action button + overflow menu)
     root.append(&build_paired_device_row_card(ctrl, &dev, false, None));
 
-    // 2. Conditional IncompatibleDeviceSection
-    if dev.version_relation != DeviceVersionRelation::EqualTo {
-        root.append(&build_incompatible_section(ctrl, dev.version_relation));
+    // 2. Conditional IncompatibleDeviceSection (LAN version compatibility)
+    if let Some(lan) = &dev.lan
+        && lan.version_relation != DeviceVersionRelation::EqualTo
+    {
+        root.append(&build_incompatible_section(ctrl, lan.version_relation));
     }
 
     // 3. SyncControlSection
     root.append(&build_sync_control_section(ctrl, &dev));
 
-    // 4. DeviceInfoSection (exact 6 rows matching Kotlin `DeviceInfoSection.kt`)
+    // 4. DeviceInfoSection (exact 6 rows for LAN-paired peers matching Kotlin `DeviceInfoSection.kt`)
     let unknown = ctrl.translate("unknown");
-    let rows = vec![
-        (ctrl.translate("app_version"), dev.app_version.clone()),
-        (ctrl.translate("user_name"), dev.user_name.clone()),
-        (ctrl.translate("device_id"), dev.device_id.clone()),
-        (ctrl.translate("arch"), dev.arch.clone()),
-        (
-            ctrl.translate("connect_host"),
-            dev.connect_host_address
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| unknown.clone()),
-        ),
-        (
-            ctrl.translate("port"),
-            if dev.port == 0 {
-                unknown
-            } else {
-                dev.port.to_string()
-            },
-        ),
-    ];
+    let rows = if let Some(lan) = &dev.lan {
+        vec![
+            (ctrl.translate("app_version"), lan.app_version.clone()),
+            (ctrl.translate("user_name"), lan.user_name.clone()),
+            (ctrl.translate("device_id"), dev.device_id.clone()),
+            (ctrl.translate("arch"), dev.arch.clone()),
+            (
+                ctrl.translate("connect_host"),
+                lan.connect_host_address
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| unknown.clone()),
+            ),
+            (
+                ctrl.translate("port"),
+                if lan.port == 0 {
+                    unknown
+                } else {
+                    lan.port.to_string()
+                },
+            ),
+        ]
+    } else {
+        vec![
+            (ctrl.translate("device_id"), dev.device_id.clone()),
+            (ctrl.translate("arch"), dev.arch.clone()),
+        ]
+    };
     root.append(&build_device_info_section(ctrl, &rows));
 
     root.upcast()

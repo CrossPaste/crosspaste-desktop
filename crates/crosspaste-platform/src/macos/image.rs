@@ -13,8 +13,8 @@ use std::ffi::c_void;
 use std::path::Path;
 
 use objc2_core_foundation::{
-    CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFURL, CFURLPathStyle,
-    CGAffineTransform, CGPoint, CGRect, CGSize,
+    CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType, CFURL,
+    CFURLPathStyle, CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGColorSpaceModel, CGContext,
@@ -42,27 +42,27 @@ fn srgb_color_space() -> Option<CFRetained<CGColorSpace>> {
         .or_else(CGColorSpace::new_device_rgb)
 }
 
-fn cf_number_u64(dict: &CFDictionary, key: &CFString) -> Option<u64> {
+fn cf_number<'a>(dict: &'a CFDictionary, key: &CFString) -> Option<&'a CFNumber> {
     let key_ptr: *const c_void = std::ptr::from_ref(key).cast();
     // SAFETY: `dict` is a valid CFDictionary and `key` is a valid CFString.
     let val_ptr = unsafe { dict.value(key_ptr) };
     if val_ptr.is_null() {
         return None;
     }
-    // SAFETY: ImageIO numeric property values are CFNumber instances.
-    let num: &CFNumber = unsafe { &*val_ptr.cast::<CFNumber>() };
-    num.as_i64().and_then(|v| u64::try_from(v).ok())
+    // SAFETY: ImageIO property dictionaries hold CoreFoundation objects owned by `dict`;
+    // `CFType::downcast_ref` verifies `CFGetTypeID` before casting to `&CFNumber`.
+    let cf_val: &CFType = unsafe { &*val_ptr.cast::<CFType>() };
+    cf_val.downcast_ref::<CFNumber>()
+}
+
+fn cf_number_u64(dict: &CFDictionary, key: &CFString) -> Option<u64> {
+    cf_number(dict, key)?
+        .as_i64()
+        .and_then(|v| u64::try_from(v).ok())
 }
 
 fn cf_number_f64(dict: &CFDictionary, key: &CFString) -> Option<f64> {
-    let key_ptr: *const c_void = std::ptr::from_ref(key).cast();
-    // SAFETY: `dict` is a valid CFDictionary and `key` is a valid CFString.
-    let val_ptr = unsafe { dict.value(key_ptr) };
-    if val_ptr.is_null() {
-        return None;
-    }
-    // SAFETY: ImageIO numeric property values are CFNumber instances.
-    let num: &CFNumber = unsafe { &*val_ptr.cast::<CFNumber>() };
+    let num = cf_number(dict, key)?;
     num.as_f64()
         .or_else(|| num.as_i64().map(|v| v as f64))
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -106,37 +106,12 @@ fn apply_exif_orientation(image: &CGImage, orientation: u32) -> Option<CFRetaine
     } else {
         (src_w, src_h)
     };
-    let pixel_count = dst_w.checked_mul(dst_h)?;
-    if pixel_count > MAX_PIXELS {
-        return None;
-    }
-    let len = pixel_count.checked_mul(4)?;
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(len).ok()?;
-    pixels.resize(len, 0u8);
-
     let opaque = !cg_image_has_alpha(image);
-    let alpha = if opaque {
-        CGImageAlphaInfo::NoneSkipLast
-    } else {
-        CGImageAlphaInfo::PremultipliedLast
-    };
-    let space = srgb_color_space()?;
-    // SAFETY: `pixels` holds `dst_h` rows of `dst_w * 4` bytes and outlives `context`.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            pixels.as_mut_ptr().cast::<c_void>(),
-            dst_w,
-            dst_h,
-            8,
-            dst_w * 4,
-            Some(&space),
-            alpha.0 | CGImageByteOrderInfo::Order32Big.0,
-        )
-    }?;
+    let bitmap = OwnedBitmapContext::new(dst_w, dst_h, opaque)?;
+    let context = bitmap.context();
     if opaque {
-        CGContext::set_rgb_fill_color(Some(&context), 0.0, 0.0, 0.0, 1.0);
-        CGContext::fill_rect(Some(&context), rect(dst_w, dst_h));
+        CGContext::set_rgb_fill_color(Some(context), 0.0, 0.0, 0.0, 1.0);
+        CGContext::fill_rect(Some(context), rect(dst_w, dst_h));
     }
 
     let w = src_w as f64;
@@ -207,9 +182,9 @@ fn apply_exif_orientation(image: &CGImage, orientation: u32) -> Option<CFRetaine
         },
         _ => unreachable!(),
     };
-    CGContext::concat_ctm(Some(&context), transform);
-    CGContext::draw_image(Some(&context), rect(src_w, src_h), Some(image));
-    CGBitmapContextCreateImage(Some(&context))
+    CGContext::concat_ctm(Some(context), transform);
+    CGContext::draw_image(Some(context), rect(src_w, src_h), Some(image));
+    bitmap.into_image()
 }
 
 fn color_space_needs_srgb_normalization(space: &CGColorSpace) -> bool {
@@ -356,49 +331,94 @@ fn rect(width: usize, height: usize) -> CGRect {
 /// image is not drawn.
 const MAX_PIXELS: usize = 16384 * 16384;
 
+/// Owns a `CGContext` bitmap context together with its backing RGBA pixel buffer.
+///
+/// Field declaration order is load-bearing: Rust drops struct fields in declaration order,
+/// guaranteeing `context` is `CFRelease`d before `pixels` is deallocated.
+struct OwnedBitmapContext {
+    context: CFRetained<CGContext>,
+    pixels: Vec<u8>,
+}
+
+impl OwnedBitmapContext {
+    fn new(width: usize, height: usize, opaque: bool) -> Option<Self> {
+        let pixel_count = width.checked_mul(height)?;
+        if pixel_count == 0 || pixel_count > MAX_PIXELS {
+            return None;
+        }
+        // An allocation failure aborts the process, so it is tried first.
+        let len = pixel_count.checked_mul(4)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(len).ok()?;
+        pixels.resize(len, 0u8);
+        Self::from_pixels(width, height, pixels, opaque)
+    }
+
+    fn from_pixels(width: usize, height: usize, mut pixels: Vec<u8>, opaque: bool) -> Option<Self> {
+        let pixel_count = width.checked_mul(height)?;
+        let len = pixel_count.checked_mul(4)?;
+        if pixel_count == 0 || pixel_count > MAX_PIXELS || pixels.len() != len {
+            return None;
+        }
+        let alpha = if opaque {
+            CGImageAlphaInfo::NoneSkipLast
+        } else {
+            CGImageAlphaInfo::PremultipliedLast
+        };
+        let space = srgb_color_space()?;
+        // SAFETY: `pixels` holds `height` rows of `width * 4` bytes, its heap allocation address
+        // remains stable when moved into `Self`, and `context` is declared before `pixels` so
+        // `CFRelease(context)` always runs before `pixels` is freed.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast::<c_void>(),
+                width,
+                height,
+                8,
+                width * 4,
+                Some(&space),
+                alpha.0 | CGImageByteOrderInfo::Order32Big.0,
+            )
+        }?;
+        Some(Self { context, pixels })
+    }
+
+    fn context(&self) -> &CGContext {
+        &self.context
+    }
+
+    /// Snapshots the bitmap into a `CGImage`, releasing `CGContext` before the backing pixels.
+    fn into_image(self) -> Option<CFRetained<CGImage>> {
+        let image = CGBitmapContextCreateImage(Some(&self.context));
+        drop(self.context);
+        drop(self.pixels);
+        image
+    }
+
+    /// Releases `CGContext` first, then returns exclusive ownership of the backing pixel buffer.
+    fn into_pixels(self) -> Vec<u8> {
+        drop(self.context);
+        self.pixels
+    }
+}
+
 /// An 8-bit RGBA bitmap of `image`'s size, drawn over opaque black when `opaque`, and its
 /// pixels (premultiplied when not opaque).
-fn draw(image: &CGImage, opaque: bool) -> Option<(CFRetained<CGContext>, Vec<u8>)> {
+fn draw(image: &CGImage, opaque: bool) -> Option<OwnedBitmapContext> {
     let width = CGImage::width(Some(image));
     let height = CGImage::height(Some(image));
-    let pixel_count = width.checked_mul(height)?;
-    if pixel_count > MAX_PIXELS {
-        return None;
-    }
-    // An allocation failure aborts the process, so it is tried first.
-    let len = pixel_count.checked_mul(4)?;
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(len).ok()?;
-    pixels.resize(len, 0u8);
-    let alpha = if opaque {
-        CGImageAlphaInfo::NoneSkipLast
-    } else {
-        CGImageAlphaInfo::PremultipliedLast
-    };
-    let space = srgb_color_space()?;
-    // SAFETY: `pixels` holds `height` rows of `width * 4` bytes and outlives the context, which
-    // is only used inside this function and by the caller while `pixels` is alive.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            pixels.as_mut_ptr().cast::<c_void>(),
-            width,
-            height,
-            8,
-            width * 4,
-            Some(&space),
-            alpha.0 | CGImageByteOrderInfo::Order32Big.0,
-        )
-    }?;
+    let bitmap = OwnedBitmapContext::new(width, height, opaque)?;
+    let context = bitmap.context();
     if opaque {
-        CGContext::set_rgb_fill_color(Some(&context), 0.0, 0.0, 0.0, 1.0);
-        CGContext::fill_rect(Some(&context), rect(width, height));
+        CGContext::set_rgb_fill_color(Some(context), 0.0, 0.0, 0.0, 1.0);
+        CGContext::fill_rect(Some(context), rect(width, height));
     }
-    CGContext::draw_image(Some(&context), rect(width, height), Some(image));
-    Some((context, pixels))
+    CGContext::draw_image(Some(context), rect(width, height), Some(image));
+    Some(bitmap)
 }
 
 fn rgba(image: &CGImage) -> Option<RgbaImage> {
-    let (_context, mut pixels) = draw(image, false)?;
+    let mut pixels = draw(image, false)?.into_pixels();
     unpremultiply(&mut pixels);
     Some(RgbaImage {
         width: u32::try_from(CGImage::width(Some(image))).ok()?,
@@ -427,12 +447,10 @@ fn encode(image: &CGImage, format: &str, dpi: Option<(f64, f64)>) -> Option<Vec<
     let identifier = type_identifier(format)?;
     let converted;
     let image = if !has_alpha(format) {
-        let (context, _pixels) = draw(image, true)?;
-        converted = CGBitmapContextCreateImage(Some(&context))?;
+        converted = draw(image, true)?.into_image()?;
         &converted
     } else if needs_srgb_normalization(image) {
-        let (context, _pixels) = draw(image, !cg_image_has_alpha(image))?;
-        converted = CGBitmapContextCreateImage(Some(&context))?;
+        converted = draw(image, !cg_image_has_alpha(image))?.into_image()?;
         &converted
     } else {
         image
@@ -505,21 +523,8 @@ impl ImageWriter for MacosImageWriter {
                 premultiplied.push(((u32::from(px[2]) * a + 127) / 255) as u8);
                 premultiplied.push(px[3]);
             }
-            let space = srgb_color_space()?;
-            // SAFETY: `premultiplied` holds `height` rows of `width * 4` bytes and outlives
-            // `context`.
-            let context = unsafe {
-                CGBitmapContextCreate(
-                    premultiplied.as_mut_ptr().cast::<c_void>(),
-                    width,
-                    height,
-                    8,
-                    width * 4,
-                    Some(&space),
-                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
-                )
-            }?;
-            let cg_image = CGBitmapContextCreateImage(Some(&context))?;
+            let bitmap = OwnedBitmapContext::from_pixels(width, height, premultiplied, false)?;
+            let cg_image = bitmap.into_image()?;
             encode(&cg_image, "png", None)
         })
     }
@@ -580,39 +585,15 @@ fn downscale_cg_image(image: &CGImage, max_edge: u32, opaque: bool) -> Option<CF
     let scale = (f64::from(max_edge) / longest).min(1.0);
     let dst_w = ((src_w as f64 * scale).round() as usize).max(1);
     let dst_h = ((src_h as f64 * scale).round() as usize).max(1);
-    let pixel_count = dst_w.checked_mul(dst_h)?;
-    if pixel_count > MAX_PIXELS {
-        return None;
-    }
-    let len = pixel_count.checked_mul(4)?;
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(len).ok()?;
-    pixels.resize(len, 0u8);
-    let alpha = if opaque {
-        CGImageAlphaInfo::NoneSkipLast
-    } else {
-        CGImageAlphaInfo::PremultipliedLast
-    };
-    let space = srgb_color_space()?;
-    // SAFETY: `pixels` holds `dst_h` rows of `dst_w * 4` bytes and outlives `context`.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            pixels.as_mut_ptr().cast::<c_void>(),
-            dst_w,
-            dst_h,
-            8,
-            dst_w * 4,
-            Some(&space),
-            alpha.0 | CGImageByteOrderInfo::Order32Big.0,
-        )
-    }?;
-    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::Medium);
+    let bitmap = OwnedBitmapContext::new(dst_w, dst_h, opaque)?;
+    let context = bitmap.context();
+    CGContext::set_interpolation_quality(Some(context), CGInterpolationQuality::Medium);
     if opaque {
-        CGContext::set_rgb_fill_color(Some(&context), 0.0, 0.0, 0.0, 1.0);
-        CGContext::fill_rect(Some(&context), rect(dst_w, dst_h));
+        CGContext::set_rgb_fill_color(Some(context), 0.0, 0.0, 0.0, 1.0);
+        CGContext::fill_rect(Some(context), rect(dst_w, dst_h));
     }
-    CGContext::draw_image(Some(&context), rect(dst_w, dst_h), Some(image));
-    CGBitmapContextCreateImage(Some(&context))
+    CGContext::draw_image(Some(context), rect(dst_w, dst_h), Some(image));
+    bitmap.into_image()
 }
 
 fn encode_mcp_image_macos(
@@ -850,12 +831,22 @@ mod tests {
     #[test]
     fn formats_without_alpha_composite_over_black() {
         let image = decode(&written("bmp")).unwrap();
-        let (_context, pixels) = draw(&image, false).unwrap();
+        let pixels = draw(&image, false).unwrap().into_pixels();
         assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
         assert_eq!(&pixels[4..8], &[0, 0, 0, 255]);
         let image = decode(&written("png")).unwrap();
-        let (_context, pixels) = draw(&image, false).unwrap();
+        let pixels = draw(&image, false).unwrap().into_pixels();
         assert_eq!(pixels[7], 0, "PNG keeps the transparent pixel");
+    }
+
+    #[test]
+    fn cf_number_helpers_reject_non_number_cf_values() {
+        let key = CFString::from_static_str("not_a_number");
+        let val = CFString::from_static_str("hello");
+        let dict = CFDictionary::from_slices(&[&*key], &[&*val]);
+        let opaque = dict.as_opaque();
+        assert_eq!(cf_number_u64(opaque, &key), None);
+        assert_eq!(cf_number_f64(opaque, &key), None);
     }
 
     #[test]

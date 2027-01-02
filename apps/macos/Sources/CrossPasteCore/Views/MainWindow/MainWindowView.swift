@@ -342,7 +342,7 @@ public struct MainWindowView: View {
                     Text(errorMessage)
                         .font(theme.font(size: 12))
                         .foregroundStyle(theme.onErrorContainer)
-                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button {
                         settingsStore.lastErrorMessage = nil

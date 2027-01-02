@@ -176,6 +176,14 @@ fn bootstrap_in(
         OneFilePersist::new(secure_store::encrypt_dir(&user_dir).join(TLS_IDENTITY_FILE_NAME));
     let tls_identity = secure_store::load_or_create_tls_identity(&tls_persist, protector.as_ref())?;
 
+    tracing::debug!(
+        app_instance_id = %app_instance_id,
+        user_dir = %user_dir.display(),
+        data_dir = %data_dir.display(),
+        debug_mode = app_config.general.enable_debug_mode,
+        "Bootstrap completed"
+    );
+
     Ok(Bootstrap {
         user_dir,
         data_dir,
@@ -319,6 +327,20 @@ mod tests {
 
         assert!(error.to_string().contains(METADATA_FILE_NAME));
         assert!(!user_dir.join(".metadata.corrupt").exists());
+    }
+
+    #[test]
+    fn unreadable_legacy_config_fails_bootstrap_without_creating_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let user_dir = root.path().to_path_buf();
+        fs::create_dir(user_dir.join(LEGACY_CONFIG_FILE_NAME)).unwrap();
+
+        let error = bootstrap_in(user_dir.clone(), must_not_generate, plain, true)
+            .err()
+            .unwrap();
+
+        assert!(error.to_string().contains(LEGACY_CONFIG_FILE_NAME));
+        assert!(!user_dir.join(METADATA_FILE_NAME).exists());
     }
 
     #[cfg(debug_assertions)]

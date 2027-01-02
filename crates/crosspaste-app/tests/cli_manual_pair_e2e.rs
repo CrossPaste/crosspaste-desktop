@@ -125,6 +125,7 @@ struct CliTestPeer {
     tls_identity: TlsIdentity,
     config_manager: Arc<ConfigManager>,
     sync_manager: Arc<SyncManager>,
+    ws_sessions: Arc<WsSessionManager>,
     cli_app: Router,
     server: Option<PasteServer>,
     sync_worker: Option<JoinHandle<()>>,
@@ -322,6 +323,7 @@ impl CliTestPeer {
             shared_pull_client.clone(),
             paste_dao.clone(),
         ));
+        let ws_sessions_for_peer = ws_sessions.clone();
         let paste_sync = Arc::new(
             PasteSyncService::new_with_queue(
                 id.to_owned(),
@@ -477,6 +479,7 @@ impl CliTestPeer {
             tls_identity,
             config_manager,
             sync_manager,
+            ws_sessions: ws_sessions_for_peer,
             cli_app,
             server: Some(server),
             sync_worker: Some(sync_worker),
@@ -528,6 +531,7 @@ impl CliTestPeer {
 
     async fn stop_tasks(&mut self) {
         self.sync_manager.stop();
+        self.ws_sessions.stop().await;
         if let Some(worker) = self.sync_worker.take() {
             worker.abort();
         }
@@ -914,4 +918,261 @@ async fn manual_add_and_pair_enforce_discoverability_self_and_validation_guards(
 
     peer_a.stop_tasks().await;
     peer_b.stop_tasks().await;
+}
+
+/// Regression test for P1-1 + P1-2 (part 2) via `/cli/devices/add` + `/cli/pair/initiate`:
+/// - Spoofing a paired peer's `appInstanceId` via `/cli/devices/add` while the peer is CONNECTED
+///   or DISCONNECTED returns `409 Conflict` and never overwrites its stored port or state.
+/// - When a paired v4 peer is UNVERIFIED with a stale `provisional_unverified_endpoint`, an
+///   explicit `/cli/devices/add` targeting the reinstalled peer replaces the stale provisional
+///   target (without overwriting SQLite before Pairing v3), allowing two-step `pair --target` to
+///   dial the explicit target and complete re-pairing cleanly.
+#[tokio::test]
+async fn cli_manual_add_rejects_spoofed_paired_id_and_two_step_repair_clears_stale_provisional_target()
+ {
+    use crosspaste_core::app_info::AppInfo;
+    use crosspaste_core::dto::sync::{EndpointInfo, HostInfo, SyncInfo};
+    use crosspaste_core::platform::Platform;
+
+    let mut peer_a = CliTestPeer::start("daemon-sec-a", "10.200.3.10", false).await;
+    let mut peer_b = CliTestPeer::start("daemon-sec-b", "10.200.3.20", true).await;
+    let original_b_port = peer_b.port;
+
+    // 1. Pair A <-> B cleanly without mDNS.
+    let (status, _): (StatusCode, CliPairTokenDto) =
+        peer_b.cli_get("/cli/pair/token?arm=start").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, session): (StatusCode, CliPairSessionDto) = peer_a
+        .cli_post(
+            "/cli/pair/initiate",
+            &CliPairInitiateRequest {
+                app_instance_id: None,
+                address: Some(format!("127.0.0.1:{original_b_port}")),
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, token_snap): (StatusCode, CliPairTokenDto) = peer_b.cli_get("/cli/pair/token").await;
+    let pin = token_snap.requests[0].token.clone();
+    let (status, submit): (StatusCode, CliPairSubmitResultDto) = peer_a
+        .cli_post(
+            "/cli/pair/submit",
+            &CliPairSubmitRequest {
+                session_id: session.session_id,
+                code: pin,
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(submit.paired);
+
+    wait_until(
+        TEST_TIMEOUT,
+        "Peer A connected to original Peer B",
+        || async {
+            let (_, list): (StatusCode, Vec<CliDeviceDto>) = peer_a.cli_get("/cli/devices").await;
+            list.iter().any(|d| {
+                d.app_instance_id == peer_b.id
+                    && d.connect_state == sync_state::CONNECTED
+                    && d.port == i32::from(original_b_port)
+            })
+        },
+    )
+    .await;
+
+    // 2. Spoofed server claiming peer_b.id with fresh keys cannot overwrite CONNECTED peer_b.
+    let mut attacker_b = CliTestPeer::start(&peer_b.id, "10.200.3.99", true).await;
+    assert_ne!(attacker_b.port, original_b_port);
+
+    let (status, msg): (StatusCode, CliMessageDto) = peer_a
+        .cli_post(
+            "/cli/devices/add",
+            &CliDeviceAddRequest {
+                address: format!("127.0.0.1:{}", attacker_b.port),
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "message: {}", msg.message);
+    let (_, devices): (StatusCode, Vec<CliDeviceDto>) = peer_a.cli_get("/cli/devices").await;
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].port, i32::from(original_b_port));
+    assert_eq!(devices[0].connect_state, sync_state::CONNECTED);
+
+    // 3. Stop real peer_b -> DISCONNECTED; spoofed `/cli/devices/add` still returns 409 Conflict
+    //    without overwriting port or flipping to UNVERIFIED.
+    peer_b.stop_tasks().await;
+    peer_a
+        .sync_manager
+        .refresh(std::slice::from_ref(&peer_b.id))
+        .await;
+    wait_until(TEST_TIMEOUT, "Peer A observes DISCONNECTED", || async {
+        let (_, list): (StatusCode, Vec<CliDeviceDto>) = peer_a.cli_get("/cli/devices").await;
+        list.iter()
+            .any(|d| d.app_instance_id == peer_b.id && d.connect_state == sync_state::DISCONNECTED)
+    })
+    .await;
+
+    let (status, msg): (StatusCode, CliMessageDto) = peer_a
+        .cli_post(
+            "/cli/devices/add",
+            &CliDeviceAddRequest {
+                address: format!("127.0.0.1:{}", attacker_b.port),
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "message: {}", msg.message);
+    let (_, devices): (StatusCode, Vec<CliDeviceDto>) = peer_a.cli_get("/cli/devices").await;
+    assert_eq!(devices[0].port, i32::from(original_b_port));
+    assert_eq!(devices[0].connect_state, sync_state::DISCONNECTED);
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .provisional_unverified_endpoint(&peer_b.id),
+        None
+    );
+
+    // 4. Simulate stale mDNS provisional target pointing at `attacker_b` (leaving peer_b UNVERIFIED
+    //    with `provisional_unverified_endpoint == attacker_b.port`), while the truly reinstalled
+    //    `reinstalled_b` listens on a new port.
+    let stale_mdns_info = SyncInfo {
+        app_info: AppInfo {
+            app_instance_id: peer_b.id.clone(),
+            app_version: "3.0.0".into(),
+            app_revision: "cli-manual-e2e".into(),
+            user_name: "e2e-tester".into(),
+            pairing_version: Some(3),
+            max_transport_version: Some(MAX_TRANSPORT_VERSION),
+            tls_cert_spki_sha256: None,
+        },
+        endpoint_info: EndpointInfo {
+            device_id: format!("dev-{}", peer_b.id),
+            device_name: "StalePeer".into(),
+            platform: Platform {
+                name: Platform::LINUX.into(),
+                arch: "x86_64".into(),
+                bit_mode: 64,
+                version: "6.8".into(),
+            },
+            host_info_list: vec![HostInfo {
+                network_prefix_length: 8,
+                host_address: "127.0.0.1".into(),
+                last_seen: 0,
+            }],
+            port: i32::from(attacker_b.port),
+        },
+    };
+    peer_a
+        .sync_manager
+        .refresh_from_discovery(stale_mdns_info, &["127.0.0.1".parse().unwrap()]);
+    wait_until(
+        TEST_TIMEOUT,
+        "Peer A enters UNVERIFIED with stale provisional endpoint",
+        || async {
+            let (_, list): (StatusCode, Vec<CliDeviceDto>) = peer_a.cli_get("/cli/devices").await;
+            list.iter().any(|d| {
+                d.app_instance_id == peer_b.id && d.connect_state == sync_state::UNVERIFIED
+            }) && peer_a
+                .sync_manager
+                .provisional_unverified_endpoint(&peer_b.id)
+                == Some(crosspaste_app::net::HostAndPort::new(
+                    "127.0.0.1",
+                    attacker_b.port,
+                ))
+        },
+    )
+    .await;
+
+    let mut reinstalled_b = CliTestPeer::start(&peer_b.id, "10.200.3.25", true).await;
+    assert_ne!(reinstalled_b.port, original_b_port);
+    assert_ne!(reinstalled_b.port, attacker_b.port);
+
+    // 5. CLI two-step recovery: `POST /cli/devices/add` with `reinstalled_b.port` replaces the
+    //    stale provisional target (keeping SQLite port untouched until Pairing v3 succeeds), then
+    //    `POST /cli/pair/initiate { app_instance_id }` dials `reinstalled_b`, NOT `attacker_b`.
+    let (status, retargeted): (StatusCode, CliDeviceAddResultDto) = peer_a
+        .cli_post(
+            "/cli/devices/add",
+            &CliDeviceAddRequest {
+                address: format!("127.0.0.1:{}", reinstalled_b.port),
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!retargeted.already_paired);
+    assert_eq!(retargeted.connect_state, sync_state::UNVERIFIED);
+    assert_eq!(retargeted.port, i32::from(reinstalled_b.port));
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .provisional_unverified_endpoint(&peer_b.id),
+        Some(crosspaste_app::net::HostAndPort::new(
+            "127.0.0.1",
+            reinstalled_b.port
+        ))
+    );
+    // Persisted SQLite port remains original_b_port until Pairing v3 completes.
+    let (_, devices): (StatusCode, Vec<CliDeviceDto>) = peer_a.cli_get("/cli/devices").await;
+    assert_eq!(devices[0].port, i32::from(original_b_port));
+
+    let (status, _): (StatusCode, CliPairTokenDto) =
+        reinstalled_b.cli_get("/cli/pair/token?arm=start").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _): (StatusCode, CliPairTokenDto) =
+        attacker_b.cli_get("/cli/pair/token?arm=start").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, repair_session): (StatusCode, CliPairSessionDto) = peer_a
+        .cli_post(
+            "/cli/pair/initiate",
+            &CliPairInitiateRequest {
+                app_instance_id: Some(peer_b.id.clone()),
+                address: None,
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, attacker_tokens): (StatusCode, CliPairTokenDto) =
+        attacker_b.cli_get("/cli/pair/token").await;
+    assert!(
+        attacker_tokens.requests.is_empty(),
+        "stale provisional endpoint must not receive pairing intent after manual re-target"
+    );
+    let (_, real_tokens): (StatusCode, CliPairTokenDto) =
+        reinstalled_b.cli_get("/cli/pair/token").await;
+    assert_eq!(real_tokens.requests.len(), 1);
+    let repair_pin = real_tokens.requests[0].token.clone();
+
+    let (status, repair_submit): (StatusCode, CliPairSubmitResultDto) = peer_a
+        .cli_post(
+            "/cli/pair/submit",
+            &CliPairSubmitRequest {
+                session_id: repair_session.session_id,
+                code: repair_pin,
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(repair_submit.paired, "{repair_submit:?}");
+
+    wait_until(
+        TEST_TIMEOUT,
+        "Peer A re-paired and CONNECTED on reinstalled_b.port",
+        || async {
+            let (_, list): (StatusCode, Vec<CliDeviceDto>) = peer_a.cli_get("/cli/devices").await;
+            list.iter().any(|d| {
+                d.app_instance_id == peer_b.id
+                    && d.connect_state == sync_state::CONNECTED
+                    && d.port == i32::from(reinstalled_b.port)
+            }) && peer_a
+                .sync_manager
+                .provisional_unverified_endpoint(&peer_b.id)
+                .is_none()
+        },
+    )
+    .await;
+
+    peer_a.stop_tasks().await;
+    attacker_b.stop_tasks().await;
+    reinstalled_b.stop_tasks().await;
 }

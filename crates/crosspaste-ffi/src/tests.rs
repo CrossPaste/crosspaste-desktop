@@ -761,6 +761,23 @@ fn glyph_scrollbar_edit_history_extensions_share_and_plugin_ffi_helpers_match_ui
     }
     assert!(glyph_record_debug_tap(tap_count, first_tap, 500).triggered);
 
+    // Shell logging bridge smoke assertions (no-op without attached subscriber, valid default path).
+    shell_log(
+        LogLevel::Info,
+        "FfiTest".into(),
+        "hello from ffi test".into(),
+    );
+    shell_log(
+        LogLevel::Debug,
+        "FfiTest".into(),
+        "debug from ffi test".into(),
+    );
+    let log_path = current_log_file_path();
+    assert!(
+        log_path.ends_with("crosspaste.log"),
+        "unexpected default log path: {log_path}"
+    );
+
     let sb = compute_scrollbar_metrics(200.0, 400.0, 800.0, 392.0, 16.0);
     assert!(sb.is_scrollable);
     assert!(

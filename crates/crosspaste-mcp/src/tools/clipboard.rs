@@ -1,9 +1,11 @@
 //! Read and creation tools for clipboard history (`search_clipboard`, `get_paste_item`,
 //! `get_clipboard_stats`, `add_to_clipboard`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crosspaste_core::file_utils::{can_preview_image, format_bytes, get_file_info_tree};
+use crosspaste_core::file_utils::{
+    FileInfoTreeLimits, can_preview_image, format_bytes, get_file_info_tree_bounded,
+};
 use crosspaste_core::html::get_html_text;
 use crosspaste_core::paste::color_parser::to_color;
 use crosspaste_core::paste::search_content::create_search_terms;
@@ -12,6 +14,7 @@ use crosspaste_core::paste::{
 };
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::PasteSearch;
+use crosspaste_storage::path::is_inside;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
@@ -24,6 +27,22 @@ use super::{McpToolProvider, primitive_string};
 const MCP_TEXT_IDENTIFIER: &str = "text/plain";
 /// Kotlin `DesktopImageTypePlugin.IMAGE` identifier stored on MCP-created image items.
 const MCP_IMAGE_IDENTIFIER: &str = "image";
+
+/// Maximum directory recursion depth indexed by MCP `add_to_clipboard(type="file")`.
+pub(super) const MCP_FILE_TREE_MAX_DEPTH: usize = 32;
+/// Maximum total filesystem entries (files + directories) indexed by MCP `add_to_clipboard`.
+pub(super) const MCP_FILE_TREE_MAX_ENTRIES: usize = 1_000;
+/// Maximum single regular file size hashed by MCP `add_to_clipboard` (256 MiB).
+pub(super) const MCP_FILE_TREE_MAX_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum cumulative bytes hashed across a directory tree by MCP `add_to_clipboard` (256 MiB).
+pub(super) const MCP_FILE_TREE_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+const MCP_FILE_TREE_LIMITS: FileInfoTreeLimits = FileInfoTreeLimits {
+    max_depth: MCP_FILE_TREE_MAX_DEPTH,
+    max_entries: MCP_FILE_TREE_MAX_ENTRIES,
+    max_single_file_bytes: MCP_FILE_TREE_MAX_SINGLE_FILE_BYTES,
+    max_total_bytes: MCP_FILE_TREE_MAX_TOTAL_BYTES,
+};
 
 impl McpToolProvider {
     pub(super) async fn search_clipboard(
@@ -265,12 +284,17 @@ impl McpToolProvider {
             .app_bridge
             .as_ref()
             .and_then(|bridge| bridge.max_non_file_paste_bytes());
+        let mut protected_paths = vec![self.path_provider.storage_root().to_path_buf()];
+        if let Some(bridge) = self.app_bridge.as_ref() {
+            protected_paths.extend(bridge.protected_paths());
+        }
         let app_instance_id = self.app_info.app_instance_id.clone();
         let dao = self.paste_dao.clone();
         let type_for_msg = type_str.clone();
 
         let created = tokio::task::spawn_blocking(move || {
-            let paste_data = build_paste_data(&app_instance_id, &content, &type_str)?;
+            let paste_data =
+                build_paste_data(&app_instance_id, &content, &type_str, &protected_paths)?;
             if !paste_data.is_file_type()
                 && let Some(limit) = max_non_file_bytes
                 && paste_data.size > limit
@@ -301,6 +325,7 @@ pub(super) fn build_paste_data(
     app_instance_id: &str,
     content: &str,
     item_type: &str,
+    protected_paths: &[PathBuf],
 ) -> Result<PasteData, String> {
     let (paste_item, paste_type) = match item_type {
         "url" => {
@@ -350,7 +375,7 @@ pub(super) fn build_paste_data(
                 PasteType::COLOR,
             )
         }
-        "file" => create_file_paste_item(content, PasteType::FILE, "File")?,
+        "file" => create_file_paste_item(content, PasteType::FILE, "File", protected_paths)?,
         "image" => {
             let path = Path::new(content);
             let ext = path
@@ -363,7 +388,7 @@ pub(super) fn build_paste_data(
                     "Unsupported image format: '{ext}'. Supported: png, jpg, jpeg, gif, bmp, webp, heic, heif, tiff, svg."
                 ));
             }
-            create_file_paste_item(content, PasteType::IMAGE, "Image file")?
+            create_file_paste_item(content, PasteType::IMAGE, "Image file", protected_paths)?
         }
         _ => (
             PasteItem::Text(create::text(
@@ -404,30 +429,80 @@ fn create_file_paste_item(
     file_path: &str,
     paste_type: PasteType,
     not_found_label: &str,
+    protected_paths: &[PathBuf],
 ) -> Result<(PasteItem, PasteType), String> {
     let path = Path::new(file_path);
     if !path.is_absolute() {
         return Err(format!("'{file_path}' is not an absolute path."));
     }
-    let parent = path.parent();
-    let metadata = std::fs::metadata(path).ok();
-    let (Some(parent), Some(metadata)) = (parent, metadata) else {
+    let Some(parent) = path.parent() else {
         return Err(format!("{not_found_label} not found: '{file_path}'."));
     };
-    if paste_type == PasteType::IMAGE && metadata.is_dir() {
-        return Err(format!("'{file_path}' is a directory, not an image file."));
-    }
-    if metadata.is_file() && metadata.len() == 0 {
-        return Err(format!(
-            "{not_found_label} '{file_path}' is empty and cannot be added to clipboard."
-        ));
-    }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("{not_found_label} not found: '{file_path}'."))?
         .to_owned();
-    let tree = get_file_info_tree(path)
+    // Reconstruct `parent.join(&file_name)` to strip any trailing path separator so POSIX
+    // `symlink_metadata` (`lstat`) inspects the link itself instead of dereferencing it.
+    let inspect_path = parent.join(&file_name);
+
+    if protected_paths
+        .iter()
+        .any(|root| !root.as_os_str().is_empty() && is_inside(&inspect_path, root))
+    {
+        return Err(format!(
+            "Access denied: '{file_path}' is inside a protected CrossPaste application directory."
+        ));
+    }
+
+    let metadata = match std::fs::symlink_metadata(&inspect_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("{not_found_label} not found: '{file_path}'."));
+        }
+        Err(err) => {
+            return Err(format!(
+                "Cannot inspect {not_found_label} '{file_path}': {err}"
+            ));
+        }
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Err(format!(
+            "Symbolic links are not supported for MCP clipboard items: '{file_path}'."
+        ));
+    }
+    if paste_type == PasteType::IMAGE {
+        if file_type.is_dir() {
+            return Err(format!("'{file_path}' is a directory, not an image file."));
+        }
+        if !file_type.is_file() {
+            return Err(format!(
+                "'{file_path}' is not a regular file and cannot be added as an image."
+            ));
+        }
+    } else if !file_type.is_file() && !file_type.is_dir() {
+        return Err(format!(
+            "'{file_path}' is not a regular file or directory and cannot be added to clipboard."
+        ));
+    }
+    if file_type.is_dir()
+        && protected_paths
+            .iter()
+            .any(|root| !root.as_os_str().is_empty() && is_inside(root, &inspect_path))
+    {
+        return Err(format!(
+            "Access denied: directory '{file_path}' contains a protected CrossPaste application directory."
+        ));
+    }
+    if file_type.is_file() && metadata.len() == 0 {
+        return Err(format!(
+            "{not_found_label} '{file_path}' is empty and cannot be added to clipboard."
+        ));
+    }
+
+    let tree = get_file_info_tree_bounded(&inspect_path, MCP_FILE_TREE_LIMITS)
         .map_err(|e| format!("Cannot read {not_found_label} '{file_path}': {e}"))?;
     let mut tree_map = IndexMap::new();
     tree_map.insert(file_name.clone(), tree);

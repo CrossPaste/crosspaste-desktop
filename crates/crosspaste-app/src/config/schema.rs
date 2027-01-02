@@ -18,7 +18,7 @@ pub const LEGACY_CONFIG_FILE_NAME: &str = "appConfig.json";
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 /// Default sync listener port (matching Kotlin `DesktopAppConfig.port`).
-pub const DEFAULT_PORT: u16 = 13129;
+pub const DEFAULT_PORT: u16 = crosspaste_cli_protocol::manual_add::DEFAULT_PORT;
 
 /// Default height in logical units of the bottom horizontal search window.
 pub const DEFAULT_SEARCH_WINDOW_HEIGHT: i32 = 332;
@@ -483,6 +483,14 @@ pub struct ExpirationCleanupConfig {
     pub image_clean_time_index: i32,
     #[serde(default = "default_clean_time_index")]
     pub file_clean_time_index: i32,
+    /// Auto-expiration retention window in minutes for untagged text-based items
+    /// (`TEXT`, `URL`, `HTML`, `RTF`, `COLOR`). `0` disables text expiration ("Forever").
+    #[serde(default)]
+    pub text_retention_minutes: i32,
+    /// When `true` and `text_retention_minutes > 0`, also clears the OS system clipboard
+    /// if the active clipboard content still matches an expired text item.
+    #[serde(default)]
+    pub clear_system_clipboard: bool,
     #[serde(flatten)]
     pub extra: IndexMap<String, Value>,
 }
@@ -712,6 +720,8 @@ impl Default for ExpirationCleanupConfig {
             enabled: true,
             image_clean_time_index: default_clean_time_index(),
             file_clean_time_index: default_clean_time_index(),
+            text_retention_minutes: 0,
+            clear_system_clipboard: false,
             extra: IndexMap::new(),
         }
     }

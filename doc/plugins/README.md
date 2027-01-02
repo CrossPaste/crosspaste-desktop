@@ -68,10 +68,10 @@ PowerShell on Windows. It is copied only once, so deleting or editing it sticks.
 | `service` | Optional `service` lifecycle tuning: `startupTimeoutMs` (`100..=60000`, default `10000`), `shutdownTimeoutMs` (`100..=30000`, default `5000`), `restartPolicy` (`onFailure` default, or `never`). |
 | `platforms` | One entry per supported OS (`macos`, `windows`, `linux`). An OS that is missing is unsupported. |
 | `platforms.*.arch` | Optional `arm64` / `x64` list; omit for architecture-independent scripts. |
-| `platforms.*.command` | argv, run **without a shell**. The working directory is the plugin directory, so `run.sh` resolves there; an executable path with a separator (`./bin/tool`) is resolved against it too. |
-| `platforms.*.requires` | Executables that must be on `PATH`; the plugin is marked unavailable while one is missing. |
+| `platforms.*.command` | argv, run **without a shell**. The working directory is the plugin directory, so `run.sh` resolves there; a relative executable with a separator (`./bin/tool`) resolves strictly inside the plugin directory (`..` traversal and symlinks escaping the plugin directory are rejected, as are UNC, device, and Windows rooted/drive-relative paths). |
+| `platforms.*.requires` | Bare executable names on `PATH` or local absolute executable paths (UNC, device, and relative paths are rejected); the plugin is marked unavailable while one is missing. |
 | `actions` | Optional. Turns the menu entry into a submenu with one item per action, in the listed order. Each has an `id` (letters, digits, `.`, `_`, `-`), unique within the plugin, and a `name` map (at least one entry, none blank, same language fallback as `name`, then the first declared label). The chosen `id` is passed as `CROSSPASTE_ACTION`. |
-| `output` | What CrossPaste does with stdout: `replaceClipboard` (put it on the clipboard), `newPaste` (add it to history without touching the clipboard), `notification` (show it), `openUrl` (open it in the browser). |
+| `output` | What CrossPaste does with stdout: `replaceClipboard` (put it on the clipboard), `newPaste` (add it to history without touching the clipboard), `notification` (show it), `openUrl` (open a well-formed `http://` or `https://` URL in the browser; other schemes, bare hosts, control characters, and malformed authorities are rejected). |
 
 ## Input and output
 
@@ -85,7 +85,28 @@ PowerShell on Windows. It is copied only once, so deleting or editing it sticks.
 
 ## Environment
 
-The plugin inherits the user's environment, plus:
+To avoid leaking host credentials, agent sockets, or runtime-injection hooks to plugin subprocesses, CrossPaste filters
+the inherited host environment through a cross-platform allowlist rather than forwarding every host variable:
+
+- **Core execution and locale**: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TMP`, `TEMP`, `TZ`, `LANG`,
+  `LANGUAGE`, `LC_*`, `TERM`, `COLORTERM`, `NO_COLOR`.
+- **Network proxy and CA trust**: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `FTP_PROXY` (and lowercase
+  equivalents), `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`.
+- **macOS / Linux desktop session and XDG**: `__CF_USER_TEXT_ENCODING`, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_CONFIG_HOME`,
+  `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`, `XDG_DATA_DIRS`, `XDG_CONFIG_DIRS`,
+  `XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP`.
+- **Windows runtime essentials**: `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `PATHEXT`, `OS`, `SYSTEMDRIVE`, `USERPROFILE`,
+  `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `ALLUSERSPROFILE`, `PUBLIC`, `PROGRAMFILES`,
+  `PROGRAMFILES(X86)`, `PROGRAMW6432`, `COMMONPROGRAMFILES`, `COMMONPROGRAMFILES(X86)`, `COMMONPROGRAMW6432`,
+  `USERNAME`, `USERDOMAIN`, `USERDOMAIN_ROAMINGPROFILE`, `COMPUTERNAME`, `NUMBER_OF_PROCESSORS`,
+  `PROCESSOR_ARCHITECTURE`, `PROCESSOR_IDENTIFIER`, `PROCESSOR_LEVEL`, `PROCESSOR_REVISION`, `PSMODULEPATH`.
+- **Isolated CLI discovery**: `CROSSPASTE_USER_DATA_DIR`, when set on the host, so `$CROSSPASTE_CLI` targets the same
+  instance.
+
+Arbitrary host variables (such as API tokens or custom shell exports) are **not** passed automatically; plugins that
+need their own configuration or secrets should read them from a plugin-managed config file or OS credential store.
+
+In addition, CrossPaste explicitly sets:
 
 - `CROSSPASTE_CLI`: absolute path of the bundled `crosspaste` CLI, when available.
 - `CROSSPASTE_LANGUAGE`: the CrossPaste UI language (`en`, `zh`, `zh_hant`, `ja`, `ko`, `de`, `es`, `fr`, `pt`, `fa`), for

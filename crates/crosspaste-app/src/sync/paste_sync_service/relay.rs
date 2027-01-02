@@ -11,11 +11,11 @@ use crosspaste_storage::sync::SyncRuntimeInfo;
 use crate::net::client_api::ClientApiResult;
 use crate::sync::paste_sync_queue::Relay;
 use crate::sync::sync_manager::SyncManager;
+use crate::sync::target_planner::{RelayPeerCandidate, RelaySubnetFilter, SyncTargetPlanner};
 
 use super::delivery::storage_error;
 use super::policy::{
-    RelayHostResolutionPlan, build_relay_seen_set, complete_relay_host_resolution,
-    is_eligible_relay_candidate, plan_relay_host_resolution, should_relay_to_peer,
+    RelayHostResolutionPlan, complete_relay_host_resolution, plan_relay_host_resolution,
 };
 use super::{MAX_RELAY_IDS, PasteSyncService};
 
@@ -42,19 +42,25 @@ impl PasteSyncService {
         let Some(paste) = paste else {
             return Ok(());
         };
-        if !self.live_paste_sync_config().allows_paste(&paste) {
+        let sync_config = self.live_paste_sync_config();
+        if !sync_config.allows_paste(&paste) {
             return Ok(());
         }
-        let Some(source) = peers
-            .iter()
-            .find(|peer| peer.app_instance_id == relay.source)
-        else {
+        let source_id = relay.origin.app_instance_id();
+        let Some(source) = peers.iter().find(|peer| peer.app_instance_id == source_id) else {
             return Ok(());
         };
         let source_is_extension = source.platform.is_extension();
+        let origin_numeric_host = relay
+            .origin
+            .connect_host_info()
+            .filter(|host| !host.is_hostname())
+            .cloned();
         let source_observed_ip = observed_outbound_ip_for(manager, source);
         let source_host_info = if source_is_extension {
             None
+        } else if let Some(host) = origin_numeric_host {
+            Some(host)
         } else {
             resolve_relay_host_info(
                 source,
@@ -64,63 +70,74 @@ impl PasteSyncService {
             )
             .await
         };
-        if !source_is_extension && source_host_info.is_none() {
+        let subnet_filter = if source_is_extension {
+            RelaySubnetFilter::NoSubnetFilter
+        } else {
+            RelaySubnetFilter::LanHost(source_host_info.as_ref())
+        };
+        if matches!(subnet_filter, RelaySubnetFilter::LanHost(None)) {
             return Ok(());
         }
-        let paste_is_file = paste.is_file_type();
-        let candidates: Vec<&SyncRuntimeInfo> = peers
+        let pre_candidates: Vec<RelayPeerCandidate<'_>> = peers
             .iter()
-            .filter(|peer| {
-                let relation = manager
+            .map(|peer| RelayPeerCandidate {
+                info: peer,
+                version_relation: manager
                     .get_sync_handler(&peer.app_instance_id)
-                    .map(|handler| handler.current_version_relation());
-                is_eligible_relay_candidate(
-                    &self.local_id,
-                    &source.app_instance_id,
-                    peer,
-                    &relay.seen,
-                    paste_is_file,
-                    relation,
-                )
+                    .map(|handler| handler.current_version_relation()),
+                resolved_host: None,
             })
             .collect();
-        let resolved_targets = futures_util::future::join_all(candidates.into_iter().map(|peer| {
-            let source_host_info = source_host_info.as_ref();
-            let target_observed_ip = observed_outbound_ip_for(manager, peer);
-            async move {
-                let target_host_info = if source_is_extension || peer.platform.is_extension() {
-                    None
-                } else {
-                    resolve_relay_host_info(
-                        peer,
-                        target_observed_ip.as_deref(),
-                        RELAY_HOSTNAME_RESOLVE_TIMEOUT,
-                        |h| async move { crate::net::resolve_hostname_to_ipv4s(&h).await },
-                    )
-                    .await
-                };
-                should_relay_to_peer(
-                    source_is_extension,
-                    peer.platform.is_extension(),
-                    source_host_info,
-                    target_host_info.as_ref(),
-                )
-                .then(|| peer.clone())
-            }
-        }))
-        .await;
-        let targets: Vec<_> = resolved_targets.into_iter().flatten().collect();
-        // Truncating would forget earlier hops and allow the paste to loop.
-        let Some(seen) = build_relay_seen_set(
-            relay.seen,
+        let eligible_peers = SyncTargetPlanner::filter_relay_candidates(
             &self.local_id,
-            &relay.source,
-            targets.iter().map(|peer| peer.app_instance_id.clone()),
+            &source.app_instance_id,
+            &paste,
+            &sync_config,
+            &relay.seen,
+            &pre_candidates,
+        );
+        let resolved_hosts: Vec<Option<HostInfo>> =
+            futures_util::future::join_all(eligible_peers.iter().map(|peer| {
+                let target_observed_ip = observed_outbound_ip_for(manager, peer);
+                async move {
+                    if source_is_extension || peer.platform.is_extension() {
+                        None
+                    } else {
+                        resolve_relay_host_info(
+                            peer,
+                            target_observed_ip.as_deref(),
+                            RELAY_HOSTNAME_RESOLVE_TIMEOUT,
+                            |h| async move { crate::net::resolve_hostname_to_ipv4s(&h).await },
+                        )
+                        .await
+                    }
+                }
+            }))
+            .await;
+        let resolved_candidates: Vec<RelayPeerCandidate<'_>> = eligible_peers
+            .iter()
+            .zip(resolved_hosts.iter())
+            .map(|(peer, host)| RelayPeerCandidate {
+                info: peer,
+                version_relation: Some(crate::net::sync_api::VersionRelation::EqualTo),
+                resolved_host: host.as_ref(),
+            })
+            .collect();
+        let plan = SyncTargetPlanner::plan_relay_sync(
+            &self.local_id,
+            source_id,
+            &paste,
+            &sync_config,
+            &relay.seen,
+            subnet_filter,
+            &resolved_candidates,
             MAX_RELAY_IDS,
-        ) else {
+        );
+        // Truncating would forget earlier hops and allow the paste to loop.
+        let Some(seen) = plan.outgoing_seen else {
             return Ok(());
         };
-        let send = targets.into_iter().map(|peer| {
+        let send = plan.targets.into_iter().map(|peer| {
             let paste = &paste;
             let seen = &seen;
             async move {

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use crosspaste_core::platform::Platform;
 
+use super::executor::{CommandExecutableKind, classify_command_executable_with_options};
 use super::manifest::{
     MAX_SHUTDOWN_TIMEOUT_MS, MAX_STARTUP_TIMEOUT_MS, MIN_SHUTDOWN_TIMEOUT_MS,
     MIN_STARTUP_TIMEOUT_MS, PluginManifest, PluginOutput, capability,
@@ -74,6 +75,18 @@ pub fn check_plugin_compatibility(
     manifest: &PluginManifest,
     environment: &PluginEnvironment,
 ) -> Option<PluginProblem> {
+    check_plugin_compatibility_for_source(manifest, environment, false)
+}
+
+/// Internal compatibility check that allows macOS app-bundled plugins under
+/// `<Bundle>.app/Contents/Resources/plugins/<plugin>` to declare bundle-internal `..` helper
+/// executables (strictly validated against `<Bundle>.app/Contents` by
+/// [`super::executor::validate_plugin_command_boundary`]).
+pub(crate) fn check_plugin_compatibility_for_source(
+    manifest: &PluginManifest,
+    environment: &PluginEnvironment,
+    allow_bundle_parent_traversal: bool,
+) -> Option<PluginProblem> {
     if let Some(problem) = validate_manifest(manifest) {
         return Some(problem);
     }
@@ -107,14 +120,32 @@ pub fn check_plugin_compatibility(
     {
         return Some(PluginProblem::UnsupportedArch(arch));
     }
-    if platform.command.is_empty()
-        || platform
-            .command
-            .first()
-            .is_some_and(|arg0| arg0.trim().is_empty())
-    {
+    let Some(arg0) = platform.command.first() else {
         return Some(PluginProblem::InvalidManifest(format!(
             "platforms.{platform_key}.command is empty"
+        )));
+    };
+    match classify_command_executable_with_options(arg0, allow_bundle_parent_traversal) {
+        Ok(CommandExecutableKind::AbsoluteUnix) if platform_key == "windows" => {
+            return Some(PluginProblem::InvalidManifest(format!(
+                "platforms.{platform_key}.command has invalid executable: POSIX absolute path on Windows"
+            )));
+        }
+        Ok(CommandExecutableKind::AbsoluteWindows) if platform_key != "windows" => {
+            return Some(PluginProblem::InvalidManifest(format!(
+                "platforms.{platform_key}.command has invalid executable: Windows drive path on {platform_key}"
+            )));
+        }
+        Ok(_) => {}
+        Err(reason) => {
+            return Some(PluginProblem::InvalidManifest(format!(
+                "platforms.{platform_key}.command: {reason}"
+            )));
+        }
+    }
+    if platform.command[1..].iter().any(|arg| arg.contains('\0')) {
+        return Some(PluginProblem::InvalidManifest(format!(
+            "platforms.{platform_key}.command contains NUL byte"
         )));
     }
     if let Some(min_app_version) = &manifest.min_app_version
@@ -597,6 +628,51 @@ mod tests {
                     "macos".to_owned(),
                     PluginPlatform {
                         command: vec!["   ".to_owned()],
+                        ..Default::default()
+                    },
+                )]);
+            }),
+            make(|m| {
+                m.platforms = HashMap::from([(
+                    "macos".to_owned(),
+                    PluginPlatform {
+                        command: vec!["../escape/evil.sh".to_owned()],
+                        ..Default::default()
+                    },
+                )]);
+            }),
+            make(|m| {
+                m.platforms = HashMap::from([(
+                    "macos".to_owned(),
+                    PluginPlatform {
+                        command: vec!["bin/../../evil.sh".to_owned()],
+                        ..Default::default()
+                    },
+                )]);
+            }),
+            make(|m| {
+                m.platforms = HashMap::from([(
+                    "macos".to_owned(),
+                    PluginPlatform {
+                        command: vec![r"\\attacker\share\evil.exe".to_owned()],
+                        ..Default::default()
+                    },
+                )]);
+            }),
+            make(|m| {
+                m.platforms = HashMap::from([(
+                    "macos".to_owned(),
+                    PluginPlatform {
+                        command: vec![r"C:\Windows\System32\cmd.exe".to_owned()],
+                        ..Default::default()
+                    },
+                )]);
+            }),
+            make(|m| {
+                m.platforms = HashMap::from([(
+                    "macos".to_owned(),
+                    PluginPlatform {
+                        command: vec![".".to_owned()],
                         ..Default::default()
                     },
                 )]);

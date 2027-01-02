@@ -60,28 +60,34 @@ internal sealed partial class PasteCardControl
 
     private async void Card_DragStarting(UIElement sender, DragStartingEventArgs args)
     {
-        if (_card.IsLoading || _isEditingTitle)
-        {
-            args.Cancel = true;
-            return;
-        }
-
-        var snapshotCard = _card;
-        var dragSessionGen = ++_dragSessionGeneration;
-        // Prefer the element-relative DIP press position from PointerPressed rather than
-        // DragStartingEventArgs.GetPosition, which returns mis-scaled physical coordinates on
-        // high-DPI displays (microsoft-ui-xaml#5520) and pushes the drag preview off-center.
-        var grabPoint = _lastPressPosition
-            ?? new Point(_cardContainer.ActualWidth / 2.0, _cardContainer.ActualHeight / 2.0);
-        _isDragActive = true;
-        _callbacks.OnDragStateChanged(true);
-        args.AllowedOperations = DataPackageOperation.Copy;
-        args.Data.RequestedOperation = DataPackageOperation.Copy;
-
-        var deferral = args.GetDeferral();
+        DragOperationDeferral? deferral = null;
         CapturedDragPreview? dragPreview = null;
+        var dragSessionStarted = false;
+        var dragSessionGen = 0;
+
         try
         {
+            if (_card.IsLoading || _isEditingTitle)
+            {
+                TryCancelDrag(args);
+                return;
+            }
+
+            var snapshotCard = _card;
+            // Prefer the element-relative DIP press position from PointerPressed rather than
+            // DragStartingEventArgs.GetPosition, which returns mis-scaled physical coordinates on
+            // high-DPI displays (microsoft-ui-xaml#5520) and pushes the drag preview off-center.
+            var grabPoint = _lastPressPosition
+                ?? new Point(_cardContainer.ActualWidth / 2.0, _cardContainer.ActualHeight / 2.0);
+            args.AllowedOperations = DataPackageOperation.Copy;
+            args.Data.RequestedOperation = DataPackageOperation.Copy;
+            deferral = args.GetDeferral();
+
+            dragSessionGen = ++_dragSessionGeneration;
+            dragSessionStarted = true;
+            _isDragActive = true;
+            _callbacks.OnDragStateChanged(true);
+
             // Fetch full paste detail off the UI thread concurrently while rendering the scaled,
             // translucent drag preview on the UI thread (before dimming the source card).
             Task<PasteDetailViewModel?> detailTask = CardDragPayloadBuilder.RequiresDetailFetch(snapshotCard)
@@ -95,23 +101,24 @@ internal sealed partial class PasteCardControl
             {
                 detail = await detailTask;
             }
-            catch
+            catch (Exception ex)
             {
+                ShellLogger.Debug(
+                    "PasteCardControl",
+                    $"Card_DragStarting detail fetch fallback for paste {snapshotCard.Id}: {ex.Message}");
                 detail = null;
             }
 
             if (_dragSessionGeneration != dragSessionGen)
             {
-                dragPreview?.Bitmap.Dispose();
-                args.Cancel = true;
+                TryCancelDrag(args);
                 return;
             }
 
             var payload = CardDragPayloadBuilder.Build(snapshotCard, detail);
             if (!payload.HasPayload)
             {
-                dragPreview?.Bitmap.Dispose();
-                args.Cancel = true;
+                TryCancelDrag(args);
                 EndDragState();
                 return;
             }
@@ -167,16 +174,18 @@ internal sealed partial class PasteCardControl
                             }
                         }
                     }
-                    catch
+                    catch (Exception ex)
                     {
                         // Skip inaccessible or concurrently deleted file entries.
+                        ShellLogger.Debug(
+                            "PasteCardControl",
+                            $"Card_DragStarting skipped inaccessible storage entry: {ex.Message}");
                     }
                 }
 
                 if (_dragSessionGeneration != dragSessionGen)
                 {
-                    dragPreview?.Bitmap.Dispose();
-                    args.Cancel = true;
+                    TryCancelDrag(args);
                     return;
                 }
 
@@ -195,31 +204,63 @@ internal sealed partial class PasteCardControl
 
             if (!populatedAny)
             {
-                dragPreview?.Bitmap.Dispose();
-                args.Cancel = true;
+                TryCancelDrag(args);
                 EndDragState();
                 return;
             }
 
             if (dragPreview is not null)
             {
+                args.DragUI.SetContentFromSoftwareBitmap(dragPreview.Bitmap, dragPreview.AnchorPoint);
                 _activeDragPreviewBitmap?.Dispose();
                 _activeDragPreviewBitmap = dragPreview.Bitmap;
-                args.DragUI.SetContentFromSoftwareBitmap(dragPreview.Bitmap, dragPreview.AnchorPoint);
                 dragPreview = null;
             }
 
             ApplyDragSourceVisual(isDragging: true);
         }
-        catch
+        catch (Exception ex)
         {
-            dragPreview?.Bitmap.Dispose();
-            args.Cancel = true;
-            EndDragState();
+            ShellLogger.Warn("PasteCardControl", $"Card_DragStarting failed: {ex.Message}");
+            TryCancelDrag(args);
+            if (dragSessionStarted && _dragSessionGeneration == dragSessionGen)
+            {
+                EndDragState();
+            }
         }
         finally
         {
+            dragPreview?.Bitmap.Dispose();
+            TryCompleteDeferral(deferral);
+        }
+    }
+
+    private static void TryCancelDrag(DragStartingEventArgs args)
+    {
+        try
+        {
+            args.Cancel = true;
+        }
+        catch (Exception ex)
+        {
+            ShellLogger.Debug("PasteCardControl", $"Failed to cancel drag args: {ex.Message}");
+        }
+    }
+
+    private static void TryCompleteDeferral(DragOperationDeferral? deferral)
+    {
+        if (deferral is null)
+        {
+            return;
+        }
+
+        try
+        {
             deferral.Complete();
+        }
+        catch (Exception ex)
+        {
+            ShellLogger.Debug("PasteCardControl", $"Failed to complete drag deferral: {ex.Message}");
         }
     }
 
@@ -435,57 +476,67 @@ internal sealed partial class PasteCardControl
             return;
         }
 
-        if (!_isSelected)
+        try
         {
-            _callbacks.OnSelect(_card.Id, false);
+            if (!_isSelected)
+            {
+                _callbacks.OnSelect(_card.Id, false);
+            }
+
+            var cardId = _card.Id;
+            var initialTags = _callbacks.OnGetCachedPasteTags(cardId) ?? new HashSet<long>();
+            var initialDevices = _connectedDevices;
+            // Populate synchronously before WinUI measures and opens the flyout so the very first
+            // right-click never opens empty, then update in place if fresh async results differ.
+            RebuildContextMenu(flyout, initialTags, initialDevices, batchImagePaths: null);
+
+            var shouldShowSyncTo = !_card.IsRemote;
+            var tagsTask = _callbacks.OnLoadPasteTagsAsync(cardId);
+            var devicesTask = shouldShowSyncTo
+                ? _callbacks.OnLoadConnectedDevicesAsync()
+                : Task.FromResult<IReadOnlyList<ConnectedDeviceViewModel>>(_connectedDevices);
+            Task<PasteDetailViewModel?>? detailTask = !_card.IsLoading
+                && _card.Kind == PasteKind.Image
+                && (_card.FileCount ?? 1) > 1
+                ? _callbacks.OnLoadPasteDetailAsync(cardId)
+                : null;
+
+            if (detailTask is not null)
+            {
+                await Task.WhenAll(tagsTask, devicesTask, detailTask);
+            }
+            else
+            {
+                await Task.WhenAll(tagsTask, devicesTask);
+            }
+
+            var freshTags = await tagsTask;
+            var freshDevices = await devicesTask;
+            var batchPaths = detailTask is not null ? (await detailTask)?.FilePaths : null;
+
+            if (_card.Id != cardId || !flyout.IsOpen)
+            {
+                return;
+            }
+
+            _connectedDevices = freshDevices;
+
+            var tagsChanged = freshTags.Count != initialTags.Count || !freshTags.SetEquals(initialTags);
+            var devicesChanged = freshDevices.Count != initialDevices.Count
+                || !freshDevices.Select(d => d.AppInstanceId).SequenceEqual(initialDevices.Select(d => d.AppInstanceId));
+            var ocrChanged = batchPaths is not null
+                && WindowsOcrEligibility.CanExtractText(_card, batchPaths) != WindowsOcrEligibility.CanExtractText(_card, null);
+
+            if (tagsChanged || devicesChanged || ocrChanged)
+            {
+                RebuildContextMenu(flyout, freshTags, freshDevices, batchPaths);
+            }
         }
-
-        var cardId = _card.Id;
-        var initialTags = _callbacks.OnGetCachedPasteTags(cardId) ?? new HashSet<long>();
-        var initialDevices = _connectedDevices;
-        // Populate synchronously before WinUI measures and opens the flyout so the very first
-        // right-click never opens empty, then update in place if fresh async results differ.
-        RebuildContextMenu(flyout, initialTags, initialDevices, batchImagePaths: null);
-
-        var shouldShowSyncTo = !_card.IsRemote;
-        var tagsTask = _callbacks.OnLoadPasteTagsAsync(cardId);
-        var devicesTask = shouldShowSyncTo
-            ? _callbacks.OnLoadConnectedDevicesAsync()
-            : Task.FromResult<IReadOnlyList<ConnectedDeviceViewModel>>(_connectedDevices);
-        Task<PasteDetailViewModel?>? detailTask = !_card.IsLoading
-            && _card.Kind == PasteKind.Image
-            && (_card.FileCount ?? 1) > 1
-            ? _callbacks.OnLoadPasteDetailAsync(cardId)
-            : null;
-
-        if (detailTask is not null)
+        catch (Exception ex)
         {
-            await Task.WhenAll(tagsTask, devicesTask, detailTask);
-        }
-        else
-        {
-            await Task.WhenAll(tagsTask, devicesTask);
-        }
-
-        if (_card.Id != cardId || !flyout.IsOpen)
-        {
-            return;
-        }
-
-        var freshTags = tagsTask.Result;
-        var freshDevices = devicesTask.Result;
-        var batchPaths = detailTask?.Result?.FilePaths;
-        _connectedDevices = freshDevices;
-
-        var tagsChanged = freshTags.Count != initialTags.Count || !freshTags.SetEquals(initialTags);
-        var devicesChanged = freshDevices.Count != initialDevices.Count
-            || !freshDevices.Select(d => d.AppInstanceId).SequenceEqual(initialDevices.Select(d => d.AppInstanceId));
-        var ocrChanged = batchPaths is not null
-            && WindowsOcrEligibility.CanExtractText(_card, batchPaths) != WindowsOcrEligibility.CanExtractText(_card, null);
-
-        if (tagsChanged || devicesChanged || ocrChanged)
-        {
-            RebuildContextMenu(flyout, freshTags, freshDevices, batchPaths);
+            // Swallow transient teardown, card-recycling, or host-disposal races so an async void
+            // flyout event handler can never crash the WinUI process.
+            ShellLogger.Warn("PasteCardControl", $"ContextFlyout_Opening failed: {ex.Message}");
         }
     }
 

@@ -112,6 +112,13 @@ pub enum PairingV3RefreshResult {
     NetworkError(ClientApiError),
 }
 
+#[cfg(test)]
+pub(super) struct TestCommitPause {
+    pub(super) session_id: String,
+    pub(super) entered: Arc<tokio::sync::Notify>,
+    pub(super) release: Arc<tokio::sync::Notify>,
+}
+
 pub struct PairingProtocolV3Service {
     app_info: AppInfo,
     transport: Arc<dyn PairingV3Transport>,
@@ -133,6 +140,8 @@ pub struct PairingProtocolV3Service {
     acceptor_runtimes: Mutex<HashMap<String, Arc<AcceptorRuntime>>>,
     initiator_runtimes: Mutex<HashMap<String, Arc<InitiatorRuntime>>>,
     maintenance_task: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
+    after_begin_commit_pause: Mutex<Option<TestCommitPause>>,
 }
 
 impl PairingProtocolV3Service {
@@ -169,6 +178,8 @@ impl PairingProtocolV3Service {
             acceptor_runtimes: Mutex::default(),
             initiator_runtimes: Mutex::default(),
             maintenance_task: Mutex::default(),
+            #[cfg(test)]
+            after_begin_commit_pause: Mutex::default(),
         }
     }
 

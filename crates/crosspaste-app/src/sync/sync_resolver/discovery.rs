@@ -15,11 +15,12 @@ use futures_util::stream::FuturesUnordered;
 use crate::net::HostAndPort;
 use crate::net::sync_api::VersionRelation;
 use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetProbeOutcome, TelnetResult};
-use crate::sync::sync_event::DiscoveryHint;
+use crate::sync::sync_event::{DiscoveryHint, DiscoverySource};
 
 use super::candidate::{
     CandidateEndpoint, rank_candidate_hosts, should_probe_discovery_hint, verified_host_prefix,
 };
+use super::handshake::CandidatePinRecovery;
 use super::{Result, SyncResolver, port};
 
 /// Outcome of probing a peer's candidate addresses during discovery, separating a live TLS host
@@ -154,10 +155,109 @@ impl SyncResolver {
                         .subnet_matched_host_info(&address.host);
                     let host_info = HostInfo {
                         network_prefix_length: verified_host_prefix(&matched, *ip),
-                        host_address: address.host,
+                        host_address: address.host.clone(),
                         last_seen: 0,
                     };
-                    pin_mismatched.push(CandidateEndpoint::from_discovery(host_info, hint.port));
+                    let candidate = CandidateEndpoint::from_discovery(host_info.clone(), hint.port);
+                    match hint.source {
+                        DiscoverySource::Mdns => {
+                            pin_mismatched.push(candidate);
+                        }
+                        DiscoverySource::TelnetHeader => {
+                            // Unauthenticated HTTP `/sync/telnet` headers must NEVER record
+                            // `discovered_pin_mismatches` or move an offline Protocol v4 peer into
+                            // `UNVERIFIED` / `provisional_unverified_targets`. Only allow an
+                            // ECDH-authenticated certificate rotation (`Rotated`) to recover.
+                            if !self.ws_sessions().is_connected(peer)
+                                && self
+                                    .secure_store
+                                    .get_message_processor(peer)
+                                    .is_ok_and(|current| Arc::ptr_eq(&current, &key))
+                                && let Ok(CandidatePinRecovery::Rotated(_)) =
+                                    tokio::time::timeout_at(
+                                        deadline,
+                                        self.evaluate_pin_mismatch_candidate(peer, &candidate),
+                                    )
+                                    .await
+                            {
+                                self.telnet_helper
+                                    .invalidate_endpoint_cache(&address.host, hint.port);
+                                self.ws_sessions().close_plaintext_peer(peer);
+                                self.forget_last_advertised(peer);
+                                let socket = if self.ws_sessions().is_connected(peer) {
+                                    None
+                                } else {
+                                    tokio::time::timeout_at(
+                                        deadline - FAST_TIMEOUT,
+                                        self.ws_connector.verify_endpoint(
+                                            peer,
+                                            &address,
+                                            key.clone(),
+                                        ),
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                };
+                                let verified = socket.is_some()
+                                    || tokio::time::timeout_at(
+                                        deadline,
+                                        self.sync_client_api.verify_endpoint(peer, &address, &key),
+                                    )
+                                    .await
+                                    .unwrap_or(false);
+                                if verified {
+                                    let _guard = self.device_mutex.lock(peer).await;
+                                    let updated = if (socket.is_none()
+                                        || !self.ws_sessions().is_connected(peer))
+                                        && self
+                                            .secure_store
+                                            .get_message_processor(peer)
+                                            .is_ok_and(|current| Arc::ptr_eq(&current, &key))
+                                    {
+                                        let dao = self.sync_runtime_info_dao.clone();
+                                        let info_for_update = info.clone();
+                                        let host_for_update = host_info.clone();
+                                        let hint_port = hint.port;
+                                        tokio::task::spawn_blocking(move || {
+                                            dao.update_discovered_endpoint(
+                                                &info_for_update,
+                                                &host_for_update,
+                                                hint_port,
+                                            )
+                                        })
+                                        .await
+                                        .map_err(|e| {
+                                            super::blocking_join_error(
+                                                "rotated telnet discovery endpoint update failed",
+                                                e,
+                                            )
+                                        })??
+                                    } else {
+                                        false
+                                    };
+                                    if updated {
+                                        self.clear_discovered_pin_mismatches(peer);
+                                        self.clear_provisional_unverified_target(peer);
+                                        self.clear_unverified_observed_spki(peer);
+                                        if let Some(socket) = socket {
+                                            self.ws_connector.use_verified_endpoint(peer, socket);
+                                        } else {
+                                            self.cancel_ws_fallback(peer);
+                                        }
+                                        tracing::info!(
+                                            peer,
+                                            host = %host_info.host_address,
+                                            port = hint.port,
+                                            "Rotated TLS pin and refreshed paired peer address from telnet discovery"
+                                        );
+                                    }
+                                    matched_authenticated = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 Ok(TelnetProbeOutcome::Failed) | Err(_) => continue,
@@ -225,6 +325,7 @@ impl SyncResolver {
             if updated {
                 self.clear_discovered_pin_mismatches(peer);
                 self.clear_provisional_unverified_target(peer);
+                self.clear_unverified_observed_spki(peer);
                 if let Some(socket) = socket {
                     self.ws_connector.use_verified_endpoint(peer, socket);
                 } else {
@@ -359,6 +460,11 @@ impl SyncResolver {
             .filter_map(|index| candidates.get(index).cloned())
             .collect();
         (None, mismatched)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_discovery_in_flight(&self, peer: &str) -> bool {
+        crate::concurrency::lock(&self.discovery_in_flight).contains(peer)
     }
 
     pub(super) fn take_discovery_attempt(&self, peer: &str, address: &HostAndPort) -> bool {

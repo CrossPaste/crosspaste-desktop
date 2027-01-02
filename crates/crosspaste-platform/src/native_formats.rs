@@ -178,13 +178,18 @@ impl NativeFlavorCollector {
         if self.has_seen(canonical_id) {
             return false;
         }
-        if is_iwork_canonical(canonical_id) && self.iwork_poisoned {
-            return false;
+        if is_iwork_canonical(canonical_id) {
+            return !self.iwork_poisoned;
         }
-        true
+        self.remaining_bytes() > 0 && self.flavors.len() < MAX_NATIVE_FORMATS_COUNT
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn is_at_count_limit(&self) -> bool {
+        self.flavors.len() >= MAX_NATIVE_FORMATS_COUNT
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn mark_overflow(&mut self, canonical_id: &str) {
         if is_iwork_canonical(canonical_id) {
             self.iwork_poisoned = true;
@@ -290,5 +295,38 @@ mod tests {
             cross_os_format_name(MACOS_IWORK_NATIVE_DATA_CANONICAL),
             None
         );
+    }
+
+    #[test]
+    fn collector_short_circuits_non_iwork_when_budget_or_count_exhausted() {
+        let mut collector = NativeFlavorCollector::default();
+        collector.push(
+            OFFICE_GVML.to_owned(),
+            vec![1u8; MAX_NATIVE_FORMATS_TOTAL_BYTES],
+        );
+        assert_eq!(collector.remaining_bytes(), 0);
+        // Non-iWork formats cannot accept empty payloads, so zero remaining budget short-circuits.
+        assert!(!collector.can_accept_more(OFFICE_PPT_SLIDES));
+        // iWork may still carry 0-byte markers or trigger atomic overflow poisoning.
+        assert!(collector.can_accept_more(MACOS_IWORK_NATIVE_DATA_CANONICAL));
+
+        // Fill up to MAX_NATIVE_FORMATS_COUNT with iWork flavors and verify count-limit behavior.
+        let mut full = NativeFlavorCollector::default();
+        full.push(OFFICE_GVML.to_owned(), b"gvml".to_vec());
+        full.push(
+            MACOS_IWORK_NATIVE_DATA_CANONICAL.to_owned(),
+            b"core".to_vec(),
+        );
+        for i in 0..(MAX_NATIVE_FORMATS_COUNT - 2) {
+            full.push(format!("macos:com.apple.iWork.TSPData.{i}"), vec![1u8]);
+        }
+        assert!(full.is_at_count_limit());
+        assert!(!full.can_accept_more(OFFICE_ART_TEXT));
+        assert!(full.can_accept_more("macos:com.apple.iWork.TSPData.extra"));
+        full.mark_overflow("macos:com.apple.iWork.TSPData.extra");
+        assert!(!full.can_accept_more("macos:com.apple.iWork.TSPData.extra2"));
+        let finished = full.finish();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].format_id, OFFICE_GVML);
     }
 }

@@ -2,13 +2,12 @@ using CrossPaste.Core;
 using CrossPaste.FFI;
 using CrossPaste.Windows.Icons;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
-using Windows.ApplicationModel.DataTransfer;
-using Windows.System;
 
 namespace CrossPaste.Windows;
 
@@ -21,6 +20,7 @@ internal sealed partial class OcrSettingsPageView : Grid
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
     private readonly NotificationStore _notificationStore;
+    private readonly DispatcherQueue _dispatcherQueue;
     private readonly ScrollViewer _scrollViewer;
 
     private ThemePalette _palette;
@@ -29,6 +29,8 @@ internal sealed partial class OcrSettingsPageView : Grid
     private WindowsOcrLanguageMode _mode = WindowsOcrLanguageMode.Auto;
     private string? _selectedLanguageTag;
     private string? _missingLanguageTag;
+    private bool _isLoadingLanguages = true;
+    private long _loadGeneration;
     private bool _detached;
 
     public OcrSettingsPageView(
@@ -40,6 +42,7 @@ internal sealed partial class OcrSettingsPageView : Grid
         _localeStore = localeStore;
         _settingsStore = settingsStore;
         _notificationStore = notificationStore;
+        _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
         _palette = palette;
 
         _scrollViewer = new ScrollViewer
@@ -52,8 +55,8 @@ internal sealed partial class OcrSettingsPageView : Grid
         Children.Add(_scrollViewer);
 
         _settingsStore.SettingsChanged += OnSettingsChanged;
-        ReloadSystemLanguagesAndPreferences();
         RebuildLayout();
+        BeginReloadSystemLanguagesAsync();
     }
 
     public void UpdateVisuals(ThemePalette palette)
@@ -75,6 +78,7 @@ internal sealed partial class OcrSettingsPageView : Grid
         }
 
         _detached = true;
+        _loadGeneration++;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
     }
 
@@ -85,18 +89,50 @@ internal sealed partial class OcrSettingsPageView : Grid
             return;
         }
 
-        if (!WindowsOcrPreferencesStore.Default.HasExplicitPreference())
+        if (!_isLoadingLanguages && !WindowsOcrPreferencesStore.Default.HasExplicitPreference())
         {
             LoadPreferencesForCurrentLanguages();
         }
         RebuildLayout();
     }
 
-    private void ReloadSystemLanguagesAndPreferences()
+    private void BeginReloadSystemLanguagesAsync()
     {
-        _availableLanguages = WindowsOcrService.GetAvailableLanguages();
-        _fallbackLanguage = WindowsOcrService.GetEffectiveFallbackLanguageInfo();
-        LoadPreferencesForCurrentLanguages();
+        var generation = ++_loadGeneration;
+        if (!_isLoadingLanguages)
+        {
+            _isLoadingLanguages = true;
+            RebuildLayout();
+        }
+
+        _ = Task.Run(() =>
+        {
+            IReadOnlyList<WindowsOcrLanguageInfo> available = Array.Empty<WindowsOcrLanguageInfo>();
+            WindowsOcrLanguageInfo? fallback = null;
+            try
+            {
+                available = WindowsOcrService.GetAvailableLanguages();
+                fallback = WindowsOcrService.GetEffectiveFallbackLanguageInfo();
+            }
+            catch (Exception ex)
+            {
+                ShellLogger.Warn("OcrSettingsPageView", $"Failed to enumerate Windows OCR languages: {ex.Message}");
+            }
+
+            _dispatcherQueue.TryEnqueue(() =>
+            {
+                if (_detached || generation != _loadGeneration)
+                {
+                    return;
+                }
+
+                _availableLanguages = available;
+                _fallbackLanguage = fallback;
+                _isLoadingLanguages = false;
+                LoadPreferencesForCurrentLanguages();
+                RebuildLayout();
+            });
+        });
     }
 
     private void LoadPreferencesForCurrentLanguages()
@@ -164,13 +200,13 @@ internal sealed partial class OcrSettingsPageView : Grid
 
         root.Children.Add(ExtensionUiHelpers.CreateSectionCard(_palette, [modeContent]));
 
-        if (_availableLanguages.Count == 0)
+        if (_availableLanguages.Count == 0 && !_isLoadingLanguages)
         {
             root.Children.Add(BuildWarningBanner(
                 _localeStore.T("ocr_windows_no_languages"),
                 fontFamily));
         }
-        else if (_mode == WindowsOcrLanguageMode.Custom)
+        else if (_availableLanguages.Count > 0 && _mode == WindowsOcrLanguageMode.Custom)
         {
             if (!string.IsNullOrWhiteSpace(_missingLanguageTag))
             {
@@ -227,10 +263,13 @@ internal sealed partial class OcrSettingsPageView : Grid
             iconColor: _palette.IconColors.Violet,
             trailing: null);
         var refreshBtn = ExtensionUiHelpers.CreateInteractiveRowButton(_palette, refreshBody);
+        refreshBtn.IsEnabled = !_isLoadingLanguages;
         refreshBtn.Click += (_, _) =>
         {
-            ReloadSystemLanguagesAndPreferences();
-            RebuildLayout();
+            if (!_isLoadingLanguages)
+            {
+                BeginReloadSystemLanguagesAsync();
+            }
         };
 
         var manageCard = ExtensionUiHelpers.CreateSectionCard(
@@ -275,6 +314,7 @@ internal sealed partial class OcrSettingsPageView : Grid
                 Padding = new Thickness(8, 0, 8, 0),
                 CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(0),
+                IsEnabled = !_isLoadingLanguages,
                 Background = isSelected
                     ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.PrimaryContainer)
                     : new SolidColorBrush(Colors.Transparent),
@@ -406,8 +446,13 @@ internal sealed partial class OcrSettingsPageView : Grid
 
         var btn = ExtensionUiHelpers.CreateInteractiveRowButton(_palette, grid);
         btn.MinHeight = 48;
+        btn.IsEnabled = !_isLoadingLanguages;
         btn.Click += (_, _) =>
         {
+            if (_isLoadingLanguages)
+            {
+                return;
+            }
             if (!WindowsOcrPreferencesStore.Default.TrySaveCustomLanguage(lang.LanguageTag, out var saveError))
             {
                 ReportPreferenceSaveError(saveError);

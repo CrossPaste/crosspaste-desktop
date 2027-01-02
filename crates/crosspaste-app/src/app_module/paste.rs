@@ -21,9 +21,9 @@ use crate::paste::transferable_consumer::TransferableConsumer;
 use crate::paste::transferable_producer::TransferableProducer;
 use crate::paste::{DroppedPastePayload, PasteSourceContext};
 use crate::rendering::{OpenGraphScheduler, OpenGraphService};
+use crate::sync::TargetSelection;
 use crate::sync::paste_receive::non_file_limit_bytes;
 use crate::sync::paste_sync_queue::PasteSyncQueue;
-use crate::sync::sync_manager::SyncManager;
 
 use super::storage::StorageContext;
 
@@ -45,7 +45,6 @@ impl PasteSubsystem {
         app_info: &AppInfo,
         storage: &StorageContext,
         bootstrap: &Bootstrap,
-        sync_manager: Arc<SyncManager>,
         paste_sync_queue: Arc<PasteSyncQueue>,
         image_writer: Arc<dyn ImageWriter>,
         pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
@@ -110,7 +109,6 @@ impl PasteSubsystem {
                         content_types: config.pasteboard.content_type_flags(),
                     },
                 )
-                .with_sync_manager(sync_manager)
                 .with_local_icon_cache(
                     app_info.app_instance_id.clone(),
                     storage.user_data_path_provider.clone(),
@@ -127,7 +125,8 @@ impl PasteSubsystem {
             storage.paste_dao.clone(),
             storage.task_dao.clone(),
             storage.config_manager.clone(),
-        );
+        )
+        .with_pasteboard_service(pasteboard_service.clone());
         let paste_service = Arc::new(PasteService::new(
             app_info.app_instance_id.clone(),
             storage.paste_dao.clone(),
@@ -165,7 +164,7 @@ impl PasteSubsystem {
             PasteSourceContext {
                 source,
                 remote: false,
-                target_app_instance_ids: None,
+                target_selection: TargetSelection::AllEligible,
                 drag_and_drop: true,
             },
         )
@@ -182,6 +181,10 @@ impl PasteSubsystem {
         self.clean_scheduler.start();
         self.delayed_delete
             .resume_pending(&tokio::runtime::Handle::current());
+    }
+
+    pub(super) fn notify_system_wake(&self) {
+        self.clean_scheduler.notify_system_wake();
     }
 
     pub(super) fn stop_pasteboard(&self) {

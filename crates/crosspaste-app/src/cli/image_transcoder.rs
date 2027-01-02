@@ -7,22 +7,13 @@ use std::path::Path;
 
 use crosspaste_platform::image::{ImageWriter, RgbaImage};
 
-/// Server-side ceiling for the requested display box, per axis.
-pub const MAX_BOX_PX: u32 = 1000;
+pub use crosspaste_cli_protocol::image::{CliRawImage, MAX_BOX_PX};
 
 /// Decompression-bomb guard: refuse images above 64M pixels.
 pub const MAX_SOURCE_PIXELS: u64 = 64_000_000;
 
 /// Maximum input file size read for CLI image transcoding (64 MiB).
 pub const CLI_IMAGE_MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CliRawImage {
-    pub width: u32,
-    pub height: u32,
-    /// Straight-alpha RGBA8888, row-major, `width * height * 4` bytes.
-    pub rgba: Vec<u8>,
-}
 
 /// Reads at most `limit` bytes from `path`; returns `None` for empty, oversized, or unreadable files.
 pub fn read_image_bytes_bounded(path: &Path, limit: usize) -> Option<Vec<u8>> {

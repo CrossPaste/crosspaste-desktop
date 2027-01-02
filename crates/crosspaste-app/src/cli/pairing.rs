@@ -27,7 +27,9 @@ use crate::pairing::protocol_service::{
     PairingProtocolV3Service, PairingV3PinResult, PairingV3RefreshResult, PairingV3StartResult,
 };
 use crate::pairing::session_state::PairingSessionState;
-use crate::sync::sync_manager::{SyncManager, UpsertUnpairedOutcome};
+use crate::sync::sync_manager::{
+    ManualPairedOutcome, ManualPairedTargetMode, SyncManager, UpsertUnpairedOutcome,
+};
 
 use super::api::{
     CliDeviceAddResultDto, CliNearbyDeviceDto, CliPairRequestDto, CliPairSessionDto,
@@ -77,6 +79,7 @@ pub enum AddDeviceOutcome {
     InvalidAddress(String),
     SelfDevice(String),
     NotDiscoverable(String),
+    IdentityMismatch(String),
     Unreachable(String),
     Error(String),
 }
@@ -286,30 +289,47 @@ impl CliPairingService {
                 .await
                 .or_else(|| self.find_runtime_info(&peer_id)),
             UpsertUnpairedOutcome::AlreadyPaired => {
-                self.sync_manager
-                    .update_sync_info_and_reconnect_async(&effective_sync_info)
-                    .await;
-                let needs_refresh = self
-                    .find_runtime_info(&peer_id)
-                    .is_none_or(|info| info.connect_state != sync_state::CONNECTED);
-                if needs_refresh {
-                    let _ = tokio::time::timeout(
-                        ADD_RESOLVE_TIMEOUT,
-                        self.sync_manager.refresh_one(&peer_id),
-                    )
-                    .await;
-                    await_pairable_state_on_rx(
-                        rx,
-                        &self.sync_manager,
-                        &peer_id,
-                        None,
-                        false,
-                        Duration::from_secs(2),
+                match self
+                    .sync_manager
+                    .reconcile_paired_manual_endpoint(
+                        &effective_sync_info,
+                        &target,
+                        ManualPairedTargetMode::AddOrReconnect,
                     )
                     .await
-                    .or_else(|| self.find_runtime_info(&peer_id))
-                } else {
-                    self.find_runtime_info(&peer_id)
+                {
+                    ManualPairedOutcome::AuthenticatedConnected
+                    | ManualPairedOutcome::AlreadyConnected
+                    | ManualPairedOutcome::ProvisionalRepairReady => {
+                        let immediate = self
+                            .sync_manager
+                            .get_sync_handler(&peer_id)
+                            .map(|handler| handler.current_sync_runtime_info())
+                            .or_else(|| self.find_runtime_info(&peer_id));
+                        match immediate {
+                            Some(info) => Some(info),
+                            None => await_pairable_state_on_rx(
+                                rx,
+                                &self.sync_manager,
+                                &peer_id,
+                                None,
+                                false,
+                                Duration::from_secs(2),
+                            )
+                            .await
+                            .or_else(|| self.find_runtime_info(&peer_id)),
+                        }
+                    }
+                    ManualPairedOutcome::AuthenticationFailed => {
+                        return AddDeviceOutcome::IdentityMismatch(format!(
+                            "Endpoint {target} did not authenticate as paired device '{peer_id}'; existing pairing was preserved. If the device was reinstalled, run 'crosspaste pair --address {target}' to re-pair."
+                        ));
+                    }
+                    ManualPairedOutcome::Skipped => {
+                        return AddDeviceOutcome::Error(
+                            "Device removal is currently in progress; retry in a moment.".into(),
+                        );
+                    }
                 }
             }
             UpsertUnpairedOutcome::Skipped => {
@@ -329,21 +349,28 @@ impl CliPairingService {
             })
             .unwrap_or(&effective_sync_info.endpoint_info.device_name)
             .to_owned();
-        let host = resolved
-            .as_ref()
-            .and_then(|info| info.connect_host_address.as_deref())
-            .filter(|h| !h.is_empty())
-            .unwrap_or(&target.host)
-            .to_owned();
-        let port = resolved
-            .as_ref()
-            .map(|info| info.port)
-            .filter(|&p| p > 0)
-            .unwrap_or_else(|| i32::from(target.port));
         let connect_state = resolved
             .as_ref()
             .map(|info| info.connect_state)
             .unwrap_or(sync_state::DISCONNECTED);
+        let provisional_endpoint = (connect_state == sync_state::UNVERIFIED)
+            .then(|| self.sync_manager.provisional_unverified_endpoint(&peer_id))
+            .flatten();
+        let host = provisional_endpoint
+            .as_ref()
+            .map(|ep| ep.host.clone())
+            .or_else(|| {
+                resolved
+                    .as_ref()
+                    .and_then(|info| info.connect_host_address.clone())
+                    .filter(|h| !h.is_empty())
+            })
+            .unwrap_or_else(|| target.host.clone());
+        let port = provisional_endpoint
+            .as_ref()
+            .map(|ep| i32::from(ep.port))
+            .or_else(|| resolved.as_ref().map(|info| info.port).filter(|&p| p > 0))
+            .unwrap_or_else(|| i32::from(target.port));
         let already_paired = upsert == UpsertUnpairedOutcome::AlreadyPaired
             && connect_state != sync_state::UNVERIFIED;
         let message = if already_paired {
@@ -436,13 +463,45 @@ impl CliPairingService {
                     .await
             }
             UpsertUnpairedOutcome::AlreadyPaired => {
-                self.sync_manager
-                    .update_sync_info_and_reconnect_async(&effective_sync_info)
-                    .await;
-                let _ =
-                    tokio::time::timeout(RESOLVE_TIMEOUT, self.sync_manager.refresh_one(&peer_id))
-                        .await;
-                self.await_pairable_state(&peer_id).await
+                match self
+                    .sync_manager
+                    .reconcile_paired_manual_endpoint(
+                        &effective_sync_info,
+                        &target,
+                        ManualPairedTargetMode::ExplicitRepair,
+                    )
+                    .await
+                {
+                    ManualPairedOutcome::AuthenticatedConnected
+                    | ManualPairedOutcome::AlreadyConnected => {
+                        return InitiateOutcome::AlreadyPaired("Device is already paired.".into());
+                    }
+                    ManualPairedOutcome::ProvisionalRepairReady => {
+                        let immediate = self
+                            .sync_manager
+                            .get_sync_handler(&peer_id)
+                            .map(|handler| handler.current_sync_runtime_info())
+                            .filter(|info| info.connect_state == sync_state::UNVERIFIED)
+                            .or_else(|| {
+                                self.find_runtime_info(&peer_id)
+                                    .filter(|info| info.connect_state == sync_state::UNVERIFIED)
+                            });
+                        match immediate {
+                            Some(info) => Some(info),
+                            None => self.await_pairable_state(&peer_id).await,
+                        }
+                    }
+                    ManualPairedOutcome::AuthenticationFailed => {
+                        return InitiateOutcome::Unavailable(format!(
+                            "Could not verify device identity at {target}; existing pairing was preserved."
+                        ));
+                    }
+                    ManualPairedOutcome::Skipped => {
+                        return InitiateOutcome::Unavailable(
+                            "Device removal is currently in progress; retry in a moment.".into(),
+                        );
+                    }
+                }
             }
             UpsertUnpairedOutcome::Skipped => {
                 return InitiateOutcome::Unavailable(
@@ -700,11 +759,7 @@ impl CliPairingService {
                 if !self.update_session(session_id, |s| s.next_action = recovery_action) {
                     return SubmitOutcome::SessionNotFound;
                 }
-                let _ = tokio::time::timeout(
-                    RECOVERY_TIMEOUT,
-                    self.run_recovery(&current, recovery_action),
-                )
-                .await;
+                self.run_recovery(&current, recovery_action).await;
                 self.retryable_failure(
                     session_id,
                     "Pairing timed out; check the connection and try again.".into(),
@@ -773,6 +828,9 @@ impl CliPairingService {
                     .pairing_v3
                     .cancel_session(&v3_session_id, Some(&session.target))
                     .await;
+                if !self.has_session(&session.session_id) {
+                    return SubmitOutcome::SessionNotFound;
+                }
                 let _ = self
                     .sync_client_api
                     .show_pairing_code_for_peer(
@@ -781,6 +839,9 @@ impl CliPairingService {
                         true,
                     )
                     .await;
+                if !self.has_session(&session.session_id) {
+                    return SubmitOutcome::SessionNotFound;
+                }
                 match self
                     .pairing_v3
                     .start_pairing(
@@ -793,10 +854,7 @@ impl CliPairingService {
                     PairingV3StartResult::Started {
                         session_id: new_id, ..
                     } => {
-                        if !self.update_session(&session.session_id, |s| {
-                            s.v3_session_id = new_id;
-                            s.next_action = V3Action::SubmitPin;
-                        }) {
+                        if !self.adopt_restarted_v3_session(session, new_id).await {
                             return SubmitOutcome::SessionNotFound;
                         }
                         // A newly created session displays a fresh PIN on the peer; return a
@@ -877,6 +935,9 @@ impl CliPairingService {
                         .pairing_v3
                         .cancel_session(&session.v3_session_id, Some(&session.target))
                         .await;
+                    if !self.has_session(&session.session_id) {
+                        return None;
+                    }
                     let _ = self
                         .sync_client_api
                         .show_pairing_code_for_peer(
@@ -885,24 +946,27 @@ impl CliPairingService {
                             true,
                         )
                         .await;
-                    self.pairing_v3
-                        .start_pairing(
-                            &session.app_instance_id,
-                            &session.device_name,
-                            &session.target,
-                        )
-                        .await
+                    if !self.has_session(&session.session_id) {
+                        return None;
+                    }
+                    Some(
+                        self.pairing_v3
+                            .start_pairing(
+                                &session.app_instance_id,
+                                &session.device_name,
+                                &session.target,
+                            )
+                            .await,
+                    )
                 })
                 .await;
 
                 match restarted {
-                    Ok(PairingV3StartResult::Started {
+                    Ok(None) => SubmitOutcome::SessionNotFound,
+                    Ok(Some(PairingV3StartResult::Started {
                         session_id: new_id, ..
-                    }) => {
-                        if !self.update_session(&session.session_id, |s| {
-                            s.v3_session_id = new_id;
-                            s.next_action = V3Action::SubmitPin;
-                        }) {
+                    })) => {
+                        if !self.adopt_restarted_v3_session(session, new_id).await {
                             return SubmitOutcome::SessionNotFound;
                         }
                         self.retryable_failure(
@@ -911,7 +975,7 @@ impl CliPairingService {
                                 .into(),
                         )
                     }
-                    Ok(PairingV3StartResult::Refused(err)) => {
+                    Ok(Some(PairingV3StartResult::Refused(err))) => {
                         self.remove_session(&session.session_id);
                         SubmitOutcome::Completed(CliPairSubmitResultDto {
                             paired: false,
@@ -919,10 +983,12 @@ impl CliPairingService {
                             message: describe_v3_error(err).into(),
                         })
                     }
-                    Ok(PairingV3StartResult::NetworkError(_)) | Err(_) => self.retryable_failure(
-                        &session.session_id,
-                        "Network failure while pairing; check the connection and try again.".into(),
-                    ),
+                    Ok(Some(PairingV3StartResult::NetworkError(_))) | Err(_) => self
+                        .retryable_failure(
+                            &session.session_id,
+                            "Network failure while pairing; check the connection and try again."
+                                .into(),
+                        ),
                 }
             }
         }
@@ -979,48 +1045,73 @@ impl CliPairingService {
     async fn run_recovery(&self, session: &PairSession, action: V3Action) {
         match action {
             V3Action::RefreshOffer => {
-                if matches!(
+                if let Ok(PairingV3RefreshResult::Refreshed { .. }) = tokio::time::timeout(
+                    RECOVERY_TIMEOUT,
                     self.pairing_v3
-                        .refresh_offer(&session.v3_session_id, &session.target)
-                        .await,
-                    PairingV3RefreshResult::Refreshed { .. }
-                ) {
+                        .refresh_offer(&session.v3_session_id, &session.target),
+                )
+                .await
+                {
                     let _ = self.update_session(&session.session_id, |s| {
                         s.next_action = V3Action::SubmitPin;
                     });
                 }
             }
             V3Action::Restart => {
-                let _ = self
-                    .pairing_v3
-                    .cancel_session(&session.v3_session_id, Some(&session.target))
-                    .await;
-                if let PairingV3StartResult::Started { session_id, .. } = self
-                    .pairing_v3
-                    .start_pairing(
-                        &session.app_instance_id,
-                        &session.device_name,
-                        &session.target,
+                let restarted = tokio::time::timeout(RECOVERY_TIMEOUT, async {
+                    let _ = self
+                        .pairing_v3
+                        .cancel_session(&session.v3_session_id, Some(&session.target))
+                        .await;
+                    if !self.has_session(&session.session_id) {
+                        return None;
+                    }
+                    Some(
+                        self.pairing_v3
+                            .start_pairing(
+                                &session.app_instance_id,
+                                &session.device_name,
+                                &session.target,
+                            )
+                            .await,
                     )
-                    .await
-                {
-                    let _ = self.update_session(&session.session_id, |s| {
-                        s.v3_session_id = session_id;
-                        s.next_action = V3Action::SubmitPin;
-                    });
+                })
+                .await;
+                if let Ok(Some(PairingV3StartResult::Started { session_id, .. })) = restarted {
+                    let _ = self.adopt_restarted_v3_session(session, session_id).await;
                 }
             }
             V3Action::SubmitPin | V3Action::RetryCommit => {}
         }
     }
 
-    fn retryable_failure(&self, session_id: &str, message: String) -> SubmitOutcome {
-        let present = self
-            .sessions
+    async fn adopt_restarted_v3_session(
+        &self,
+        session: &PairSession,
+        new_v3_session_id: String,
+    ) -> bool {
+        if self.update_session(&session.session_id, |s| {
+            s.v3_session_id = new_v3_session_id.clone();
+            s.next_action = V3Action::SubmitPin;
+        }) {
+            return true;
+        }
+        let _ = self
+            .pairing_v3
+            .cancel_session(&new_v3_session_id, Some(&session.target))
+            .await;
+        false
+    }
+
+    fn has_session(&self, session_id: &str) -> bool {
+        self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(session_id);
-        if present {
+            .contains_key(session_id)
+    }
+
+    fn retryable_failure(&self, session_id: &str, message: String) -> SubmitOutcome {
+        if self.has_session(session_id) {
             SubmitOutcome::Completed(CliPairSubmitResultDto {
                 paired: false,
                 retryable: true,
@@ -1290,5 +1381,396 @@ fn describe_v3_error(code: PairingV3ErrorCode) -> &'static str {
         PairingV3ErrorCode::PairingTranscriptMismatch | PairingV3ErrorCode::PairingInvalidState => {
             "Pairing failed; start pairing again."
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crosspaste_core::app_info::AppInfo;
+    use crosspaste_core::dto::pairing_v3::{
+        PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
+        PairingProofResponseV3, PairingProofV3, PairingQrIntentV3,
+    };
+    use crosspaste_crypto::SecureKeyPair;
+    use crosspaste_storage::Database;
+    use crosspaste_storage::paste::SqlPasteDao;
+    use crosspaste_storage::path::UserDataPathProvider;
+    use crosspaste_storage::secure::SqlSecureDao;
+    use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
+    use tokio::sync::{Notify, watch};
+
+    use super::*;
+    use crate::config::{AppConfig, ConfigManager};
+    use crate::endpoint_info_factory::EndpointInfoFactory;
+    use crate::net::client_api::ClientApiResult;
+    use crate::net::client_api::pairing_v3::{BoxFuture, PairingV3Transport};
+    use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
+    use crate::net::paste_client::PasteClient;
+    use crate::net::sync_info_factory::SyncInfoFactory;
+    use crate::net::telnet_helper::TelnetHelper;
+    use crate::net::ws::{WsClientConnector, WsSessionManager};
+    use crate::pairing::test_support::{
+        ACCEPTOR_ID, INITIATOR_ID, Options, PeerTransport, service,
+    };
+    use crate::platform_utils::platform;
+    use crate::secure::SecureStore;
+    use crate::sync::sync_device_manager::SyncDeviceManager;
+    use crate::sync::sync_resolver::SyncResolver;
+
+    fn hex_bytes(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    struct GatedPairingTransport {
+        inner: PeerTransport,
+        pause_next_intent: AtomicBool,
+        intent_entered: Arc<Notify>,
+        intent_release: Arc<Notify>,
+        started_sessions: Mutex<Vec<String>>,
+        cancelled_sessions: Mutex<Vec<String>>,
+    }
+
+    impl GatedPairingTransport {
+        fn new(acceptor: Arc<PairingProtocolV3Service>) -> Self {
+            let inner = PeerTransport::default();
+            let _ = inner.peer.set(acceptor);
+            Self {
+                inner,
+                pause_next_intent: AtomicBool::new(false),
+                intent_entered: Arc::new(Notify::new()),
+                intent_release: Arc::new(Notify::new()),
+                started_sessions: Mutex::new(Vec::new()),
+                cancelled_sessions: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl PairingV3Transport for GatedPairingTransport {
+        fn send_intent<'a>(
+            &'a self,
+            intent: &'a PairingIntentV3,
+            to: &'a HostAndPort,
+        ) -> BoxFuture<'a, ClientApiResult<PairingOfferV3>> {
+            Box::pin(async move {
+                if self.pause_next_intent.swap(false, Ordering::AcqRel) {
+                    self.intent_entered.notify_one();
+                    self.intent_release.notified().await;
+                }
+                let offer = self.inner.send_intent(intent, to).await?;
+                self.started_sessions
+                    .lock()
+                    .unwrap()
+                    .push(hex_bytes(&offer.session_id));
+                Ok(offer)
+            })
+        }
+
+        fn send_qr_intent<'a>(
+            &'a self,
+            intent: &'a PairingQrIntentV3,
+            to: &'a HostAndPort,
+        ) -> BoxFuture<'a, ClientApiResult<PairingOfferV3>> {
+            self.inner.send_qr_intent(intent, to)
+        }
+
+        fn send_proof<'a>(
+            &'a self,
+            proof: &'a PairingProofV3,
+            to: &'a HostAndPort,
+        ) -> BoxFuture<'a, ClientApiResult<PairingProofResponseV3>> {
+            self.inner.send_proof(proof, to)
+        }
+
+        fn send_commit<'a>(
+            &'a self,
+            commit: &'a PairingCommitV3,
+            to: &'a HostAndPort,
+        ) -> BoxFuture<'a, ClientApiResult<PairingCommitAckV3>> {
+            self.inner.send_commit(commit, to)
+        }
+
+        fn send_cancel<'a>(
+            &'a self,
+            cancel: &'a PairingCancelV3,
+            to: &'a HostAndPort,
+        ) -> BoxFuture<'a, ClientApiResult<()>> {
+            Box::pin(async move {
+                self.cancelled_sessions
+                    .lock()
+                    .unwrap()
+                    .push(hex_bytes(&cancel.session_id));
+                self.inner.send_cancel(cancel, to).await
+            })
+        }
+    }
+
+    struct RaceFixture {
+        _dir: tempfile::TempDir,
+        acceptor: Arc<PairingProtocolV3Service>,
+        initiator: Arc<PairingProtocolV3Service>,
+        transport: Arc<GatedPairingTransport>,
+        cli_pairing: Arc<CliPairingService>,
+        target: HostAndPort,
+    }
+
+    fn build_race_fixture() -> RaceFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let (acceptor, _, _) = service(
+            ACCEPTOR_ID,
+            Options::default(),
+            Arc::new(PeerTransport::default()),
+        );
+        let transport = Arc::new(GatedPairingTransport::new(acceptor.clone()));
+        let (initiator, _, _) = service(INITIATOR_ID, Options::default(), transport.clone());
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let paths = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let config_manager = Arc::new(ConfigManager::for_user_dir(
+            dir.path(),
+            AppConfig::default(),
+        ));
+        let app_info = AppInfo {
+            app_instance_id: INITIATOR_ID.into(),
+            app_version: "3.0.0".into(),
+            app_revision: "test".into(),
+            user_name: "tester".into(),
+            pairing_version: Some(3),
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        };
+        let secure_store = Arc::new(SecureStore::new(
+            Arc::new(SecureKeyPair::generate()),
+            Arc::new(SqlSecureDao::new(db.clone())),
+        ));
+        let paste_client = Arc::new(PasteClient::new(
+            INITIATOR_ID.to_owned(),
+            secure_store.clone(),
+        ));
+        let sync_client_api = Arc::new(SyncClientApi::new(paste_client.clone()));
+        let network_interface_service = Arc::new(NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: false,
+                network_interfaces: Vec::new(),
+            },
+            Box::new(Vec::new),
+        ));
+        let (_port_tx, port_rx) = watch::channel(0u16);
+        let endpoint_info_factory =
+            EndpointInfoFactory::new(port_rx, platform().clone()).with_device_id("dev-init");
+        let sync_info_factory = Arc::new(SyncInfoFactory::new(
+            app_info.clone(),
+            endpoint_info_factory,
+        ));
+        let sync_runtime_dao = Arc::new(SqlSyncRuntimeInfoDao::new(db.clone()));
+        let paste_dao = Arc::new(SqlPasteDao::new(app_info.clone(), db, paths));
+        let ws_sessions = Arc::new(WsSessionManager::default());
+        let sync_device_manager = Arc::new(SyncDeviceManager::new(
+            paste_dao,
+            secure_store.clone(),
+            sync_client_api.clone(),
+            sync_runtime_dao.clone(),
+            ws_sessions.clone(),
+        ));
+        let telnet_helper = Arc::new(TelnetHelper::new(
+            network_interface_service.clone(),
+            paste_client,
+            sync_info_factory.clone(),
+        ));
+        let ws_connector = WsClientConnector::new(app_info, secure_store.clone(), ws_sessions);
+        let sync_resolver = Arc::new(SyncResolver::new(
+            network_interface_service,
+            secure_store,
+            sync_client_api.clone(),
+            sync_device_manager,
+            sync_info_factory,
+            sync_runtime_dao.clone(),
+            telnet_helper,
+            ws_connector,
+        ));
+        let sync_manager = Arc::new(SyncManager::new(sync_resolver, sync_runtime_dao));
+
+        let cli_pairing = Arc::new(CliPairingService::new(
+            INITIATOR_ID.to_owned(),
+            config_manager,
+            None,
+            initiator.clone(),
+            sync_client_api,
+            sync_manager,
+        ));
+
+        // Bind and immediately drop a loopback listener so best-effort `show_pairing_code_for_peer`
+        // fails fast with `ConnectionRefused` instead of waiting on a network timeout.
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        RaceFixture {
+            _dir: dir,
+            acceptor,
+            initiator,
+            transport,
+            cli_pairing,
+            target: HostAndPort::new("127.0.0.1", closed_port),
+        }
+    }
+
+    impl RaceFixture {
+        async fn seed_session(&self, next_action: V3Action) -> (PairSession, String) {
+            let PairingV3StartResult::Started {
+                session_id: old_v3_id,
+                ..
+            } = self
+                .initiator
+                .start_pairing(ACCEPTOR_ID, "Acceptor", &self.target)
+                .await
+            else {
+                panic!("initial start_pairing should succeed");
+            };
+            let entry = PairSession {
+                session_id: Uuid::new_v4().to_string(),
+                app_instance_id: ACCEPTOR_ID.to_owned(),
+                device_name: "Acceptor".to_owned(),
+                v3_session_id: old_v3_id.clone(),
+                target: self.target.clone(),
+                created_at: now_epoch_millis(),
+                next_action,
+                operation_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            };
+            self.cli_pairing
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(entry.session_id.clone(), entry.clone());
+            (entry, old_v3_id)
+        }
+
+        fn assert_restarted_session_cancelled(&self, old_v3_id: &str) {
+            let started = self.transport.started_sessions.lock().unwrap().clone();
+            assert_eq!(
+                started.len(),
+                2,
+                "expected initial + restarted v3 session, got {started:?}"
+            );
+            let new_v3_id = &started[1];
+            assert_ne!(new_v3_id, old_v3_id);
+
+            let cancelled = self.transport.cancelled_sessions.lock().unwrap().clone();
+            assert!(
+                cancelled.contains(new_v3_id),
+                "restarted v3 session {new_v3_id} must be remotely cancelled; cancelled={cancelled:?}"
+            );
+            assert_eq!(
+                self.initiator
+                    .session_store()
+                    .get(new_v3_id)
+                    .map(|s| s.state),
+                Some(PairingSessionState::Cancelled),
+                "initiator store must mark restarted session cancelled"
+            );
+            assert_eq!(
+                self.acceptor
+                    .session_store()
+                    .get(new_v3_id)
+                    .map(|s| s.state),
+                Some(PairingSessionState::Cancelled),
+                "acceptor store must not retain an orphan active PIN session"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_during_submit_v3_action_restart_cancels_new_session() {
+        let fx = build_race_fixture();
+        let (session, old_v3_id) = fx.seed_session(V3Action::Restart).await;
+        fx.transport
+            .pause_next_intent
+            .store(true, Ordering::Release);
+
+        let cli = fx.cli_pairing.clone();
+        let sid = session.session_id.clone();
+        let submit_task = tokio::spawn(async move { cli.submit(&sid, "123456").await });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fx.transport.intent_entered.notified(),
+        )
+        .await
+        .expect("restart start_pairing should enter send_intent");
+
+        assert!(fx.cli_pairing.cancel(&session.session_id).await);
+        fx.transport.intent_release.notify_one();
+
+        let outcome = submit_task.await.unwrap();
+        assert!(matches!(outcome, SubmitOutcome::SessionNotFound));
+        fx.assert_restarted_session_cancelled(&old_v3_id);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_lost_proof_restart_cancels_new_session() {
+        let fx = build_race_fixture();
+        let (session, old_v3_id) = fx.seed_session(V3Action::SubmitPin).await;
+        fx.transport
+            .inner
+            .drop_proof_response
+            .store(true, Ordering::Release);
+        fx.transport
+            .pause_next_intent
+            .store(true, Ordering::Release);
+
+        let cli = fx.cli_pairing.clone();
+        let sid = session.session_id.clone();
+        let submit_task = tokio::spawn(async move { cli.submit(&sid, "123456").await });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fx.transport.intent_entered.notified(),
+        )
+        .await
+        .expect("lost-proof immediate restart should enter send_intent");
+
+        assert!(fx.cli_pairing.cancel(&session.session_id).await);
+        fx.transport.intent_release.notify_one();
+
+        let outcome = submit_task.await.unwrap();
+        assert!(matches!(outcome, SubmitOutcome::SessionNotFound));
+        fx.assert_restarted_session_cancelled(&old_v3_id);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_run_recovery_restart_cancels_new_session() {
+        let fx = build_race_fixture();
+        let (session, old_v3_id) = fx.seed_session(V3Action::Restart).await;
+        fx.transport
+            .pause_next_intent
+            .store(true, Ordering::Release);
+
+        let cli = fx.cli_pairing.clone();
+        let recovery_session = session.clone();
+        let recovery_task = tokio::spawn(async move {
+            cli.run_recovery(&recovery_session, V3Action::Restart).await;
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fx.transport.intent_entered.notified(),
+        )
+        .await
+        .expect("run_recovery restart should enter send_intent");
+
+        assert!(fx.cli_pairing.cancel(&session.session_id).await);
+        fx.transport.intent_release.notify_one();
+
+        recovery_task.await.unwrap();
+        fx.assert_restarted_session_cancelled(&old_v3_id);
     }
 }

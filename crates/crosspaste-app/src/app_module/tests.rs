@@ -612,14 +612,17 @@ async fn mcp_sync_paste_to_device_delivers_text_and_file_through_app_bridge() {
         .await;
 
     let mut sender_config = AppConfig::default();
-    // Explicit MCP sync must still deliver items excluded by auto-sync type and file-size config.
-    sender_config.sync.content_types.text = false;
-    sender_config.sync.content_types.file = false;
+    sender_config.sync.content_types.text = true;
+    sender_config.sync.content_types.file = true;
     sender_config.sync.file_size_limit.enabled = true;
-    sender_config.sync.file_size_limit.max_size_mib = 0;
+    sender_config.sync.file_size_limit.max_size_mib = 1;
+    let sender_user_dir = sender_root.path().join("user");
+    let sender_data_dir = sender_root.path().join("data");
+    fs::create_dir_all(&sender_user_dir).unwrap();
+    fs::create_dir_all(&sender_data_dir).unwrap();
     let app = AppModule::new(Bootstrap {
-        user_dir: sender_root.path().into(),
-        data_dir: sender_root.path().into(),
+        user_dir: sender_user_dir.clone(),
+        data_dir: sender_data_dir.clone(),
         app_instance_id: "mcp-sender".into(),
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
@@ -656,7 +659,37 @@ async fn mcp_sync_paste_to_device_delivers_text_and_file_through_app_bridge() {
     let mcp_url = format!("http://127.0.0.1:{mcp_port}/mcp");
     let client = reqwest::Client::new();
 
-    // 1. Add a text item via MCP and explicitly sync it to the connected peer.
+    // 0. MCP add_to_clipboard must refuse files inside CrossPaste's own user_dir and data_dir.
+    let fake_secret = sender_user_dir.join("secure.data");
+    fs::write(&fake_secret, b"secret-key").unwrap();
+    let fake_db = sender_data_dir.join("crosspaste.db");
+    for protected in [&fake_secret, &fake_db] {
+        let denied: Value = client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_to_clipboard",
+                    "arguments": {"content": protected.to_string_lossy(), "type": "file"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            denied["result"]["isError"],
+            true,
+            "protected path {} must be denied: {denied}",
+            protected.display()
+        );
+    }
+
+    // 1. Add a text item via MCP and verify `sync_paste_to_device` enforces `sync.contentTypes.text`.
     let add_text: Value = client
         .post(&mcp_url)
         .json(&json!({
@@ -679,6 +712,34 @@ async fn mcp_sync_paste_to_device_delivers_text_and_file_through_app_bridge() {
         .unwrap()
         .id;
 
+    // Disable text sync -> MCP sync_paste_to_device must be rejected without delivering to receiver.
+    app.config_manager()
+        .update(|cfg| cfg.sync.content_types.text = false)
+        .unwrap();
+    let blocked_text: Value = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "sync_paste_to_device",
+                "arguments": {"paste_id": text_id, "device_id": receiver.id()}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(blocked_text["result"]["isError"], true, "{blocked_text}");
+    assert!(received.get_latest_loaded_paste_data().unwrap().is_none());
+
+    // Re-enable text sync -> MCP sync_paste_to_device delivers cleanly.
+    app.config_manager()
+        .update(|cfg| cfg.sync.content_types.text = true)
+        .unwrap();
     let sync_text: Value = client
         .post(&mcp_url)
         .json(&json!({
@@ -703,9 +764,11 @@ async fn mcp_sync_paste_to_device_delivers_text_and_file_through_app_bridge() {
         other => panic!("expected synced text paste, got {other:?}"),
     }
 
-    // 2. Add a file item via MCP and explicitly sync it to the connected peer.
+    // 2. Add external files via MCP and verify `sync_paste_to_device` enforces
+    //    `sync.contentTypes.file` and `sync.fileSizeLimit` while human `send_file_paste` overrides.
+    let external_dir = tempfile::tempdir().unwrap();
     let payload = b"mcp bridged file content";
-    let file_path = sender_root.path().join("mcp-bridge.bin");
+    let file_path = external_dir.path().join("mcp-bridge.bin");
     fs::write(&file_path, payload).unwrap();
     let add_file: Value = client
         .post(&mcp_url)
@@ -732,6 +795,113 @@ async fn mcp_sync_paste_to_device_delivers_text_and_file_through_app_bridge() {
         .unwrap()
         .id;
 
+    // File sync disabled -> MCP sync_paste_to_device must fail.
+    app.config_manager()
+        .update(|cfg| cfg.sync.content_types.file = false)
+        .unwrap();
+    let blocked_file_type: Value = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "sync_paste_to_device",
+                "arguments": {"paste_id": file_id, "device_id": receiver.id()}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked_file_type["result"]["isError"], true,
+        "{blocked_file_type}"
+    );
+
+    // File sync enabled, but max_size_mib = 0 -> MCP sync_paste_to_device must fail.
+    app.config_manager()
+        .update(|cfg| {
+            cfg.sync.content_types.file = true;
+            cfg.sync.file_size_limit.enabled = true;
+            cfg.sync.file_size_limit.max_size_mib = 0;
+        })
+        .unwrap();
+    let blocked_file_size: Value = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "sync_paste_to_device",
+                "arguments": {"paste_id": file_id, "device_id": receiver.id()}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked_file_size["result"]["isError"], true,
+        "{blocked_file_size}"
+    );
+
+    // Large file (1 MiB, equals max_size_mib = 1) -> MCP sync_paste_to_device must fail,
+    // while smaller file under 1 MiB succeeds.
+    app.config_manager()
+        .update(|cfg| cfg.sync.file_size_limit.max_size_mib = 1)
+        .unwrap();
+    let large_path = external_dir.path().join("at-limit.bin");
+    fs::write(&large_path, vec![0x5Au8; 1024 * 1024]).unwrap();
+    let add_large: Value = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "add_to_clipboard",
+                "arguments": {"content": large_path.to_string_lossy(), "type": "file"}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(add_large["result"]["isError"].is_null(), "{add_large}");
+    let large_file_id = app
+        .paste_dao()
+        .get_latest_loaded_paste_data()
+        .unwrap()
+        .unwrap()
+        .id;
+    let blocked_large: Value = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "tools/call",
+            "params": {
+                "name": "sync_paste_to_device",
+                "arguments": {"paste_id": large_file_id, "device_id": receiver.id()}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(blocked_large["result"]["isError"], true, "{blocked_large}");
+
+    // Small file within max_size_mib = 1 succeeds via MCP.
     let sync_file: Value = client
         .post(&mcp_url)
         .json(&json!({
@@ -756,6 +926,15 @@ async fn mcp_sync_paste_to_device_delivers_text_and_file_through_app_bridge() {
         &paths,
     );
     assert_eq!(fs::read(&received_files[0]).unwrap(), payload);
+
+    // Explicit human UI/CLI `send_file_paste` still overrides auto-sync content-type / file-size
+    // filters.
+    app.config_manager()
+        .update(|cfg| cfg.sync.content_types.file = false)
+        .unwrap();
+    app.send_file_paste(large_file_id, receiver.id())
+        .await
+        .unwrap();
 
     app.mcp_server().stop().await;
     manager.stop();

@@ -51,7 +51,7 @@ impl ActiveAddDeviceModal {
 /// key fingerprint, error feedback, recovery buttons, and 1s `autoRefreshAfterIncorrectPin`).
 pub struct ActivePairingV3Modal {
     pub peer_app_instance_id: String,
-    device: RefCell<PairedDeviceViewModel>,
+    device: RefCell<DeviceUiModel>,
     pin_input: RefCell<String>,
     is_loading: Cell<bool>,
     ui_error: Cell<Option<PairingV3UiError>>,
@@ -122,7 +122,7 @@ impl ActivePairingV3Modal {
     pub fn update_from_snapshot(
         self: &Rc<Self>,
         ctrl: &Rc<MainWindowController>,
-        updated_device: PairedDeviceViewModel,
+        updated_device: DeviceUiModel,
     ) {
         if self.disposed.get() {
             return;
@@ -788,10 +788,7 @@ pub fn build_add_device_modal(
 }
 
 /// Builds the centered in-window `EditNoteDialog` (`EditNoteDialog.kt` 1:1).
-pub fn build_edit_note_modal(
-    ctrl: &Rc<MainWindowController>,
-    dev: &PairedDeviceViewModel,
-) -> gtk4::Widget {
+pub fn build_edit_note_modal(ctrl: &Rc<MainWindowController>, dev: &DeviceUiModel) -> gtk4::Widget {
     let palette = ctrl.palette.get();
     let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 20);
 
@@ -885,7 +882,7 @@ pub fn build_edit_note_modal(
 /// Builds the centered in-window `RemoveDeviceDialog` (`RemoveDeviceDialog.kt` 1:1).
 pub fn build_remove_device_modal(
     ctrl: &Rc<MainWindowController>,
-    dev: &PairedDeviceViewModel,
+    dev: &DeviceUiModel,
 ) -> gtk4::Widget {
     let palette = ctrl.palette.get();
     let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 20);
@@ -948,7 +945,7 @@ pub fn build_remove_device_modal(
 /// blinking caret, key fingerprint, and recovery actions.
 pub fn build_pairing_v3_trust_modal(
     ctrl: &Rc<MainWindowController>,
-    dev: &PairedDeviceViewModel,
+    dev: &DeviceUiModel,
 ) -> (gtk4::Widget, Rc<ActivePairingV3Modal>) {
     let palette = ctrl.palette.get();
     let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 0);

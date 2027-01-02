@@ -171,7 +171,6 @@ impl AppModule {
             &app_info,
             &storage,
             &bootstrap,
-            sync_core.sync_manager.clone(),
             sync_core.paste_sync_queue.clone(),
             image_writer.clone(),
             pasteboard,
@@ -355,11 +354,13 @@ impl AppModule {
         self.sync.notify_network_change();
     }
 
-    /// Recovers discovery and peer connections after the host machine wakes from sleep:
-    /// refreshes live interfaces, forces a full mDNS daemon rebuild (replacing stale multicast
-    /// sockets even when the IP address is unchanged), and triggers immediate peer liveness/reconnect.
+    /// Recovers discovery, peer connections, and wall-clock expiration timers after the host
+    /// machine wakes from sleep: refreshes live interfaces, forces a full mDNS daemon rebuild
+    /// (replacing stale multicast sockets even when the IP address is unchanged), triggers
+    /// immediate peer liveness/reconnect, and re-evaluates scheduled text expiration deadlines.
     pub fn notify_system_wake(&self) {
         self.sync.notify_system_wake();
+        self.paste.notify_system_wake();
     }
 
     pub fn sync_manager(&self) -> &Arc<SyncManager> {

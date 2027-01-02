@@ -222,10 +222,195 @@ final class Phase4ParityTests: XCTestCase {
         XCTAssertNotNil(store.lastErrorMessage)
         XCTAssertFalse(store.isShowingInstallCliPrompt(hasBlockingModal: false))
     }
+
+    func testRefreshLaunchAtLoginReconcilesStateAndClearsLaunchAtLoginError() async {
+        let host = FailingSettingsProbeHost()
+        let initial = SettingsStore.defaultSnapshot()
+        let disabledSnap = SettingsSnapshot(
+            revision: 1,
+            appVersion: initial.appVersion,
+            languageCode: initial.languageCode,
+            font: initial.font,
+            themeMode: initial.themeMode,
+            enableAutoStartUp: false,
+            autoDownloadUpdate: initial.autoDownloadUpdate,
+            enableDebugMode: initial.enableDebugMode,
+            searchWindowHeight: initial.searchWindowHeight,
+            enableSearchWindowAnimation: initial.enableSearchWindowAnimation,
+            searchWindowCoverTaskbar: initial.searchWindowCoverTaskbar,
+            showDockIcon: initial.showDockIcon,
+            showPastePanelButton: initial.showPastePanelButton,
+            pastePanelButtonSize: initial.pastePanelButtonSize,
+            enablePasteboardListening: initial.enablePasteboardListening,
+            pastePrimaryTypeOnly: initial.pastePrimaryTypeOnly,
+            legacySoftwareCompatibility: initial.legacySoftwareCompatibility,
+            enableUrlPreview: initial.enableUrlPreview,
+            enableSoundEffect: initial.enableSoundEffect,
+            sourceExclusions: initial.sourceExclusions,
+            sourceExclusionPatterns: initial.sourceExclusionPatterns,
+            enableRecordText: initial.enableRecordText,
+            enableRecordUrl: initial.enableRecordUrl,
+            enableRecordHtml: initial.enableRecordHtml,
+            enableRecordRtf: initial.enableRecordRtf,
+            enableRecordImage: initial.enableRecordImage,
+            enableRecordFile: initial.enableRecordFile,
+            enableRecordColor: initial.enableRecordColor,
+            maxNonFilePasteSizeMib: initial.maxNonFilePasteSizeMib,
+            maxBackupFileSizeMib: initial.maxBackupFileSizeMib,
+            largeFileDestinationPath: initial.largeFileDestinationPath,
+            resolvedLargeFileDestinationPath: initial.resolvedLargeFileDestinationPath,
+            port: initial.port,
+            enableDiscovery: initial.enableDiscovery,
+            useNetworkInterfaces: initial.useNetworkInterfaces,
+            unresolvedLegacyNetworkInterfaces: initial.unresolvedLegacyNetworkInterfaces,
+            enableEncryptSync: initial.enableEncryptSync,
+            enableClipboardRelay: initial.enableClipboardRelay,
+            enableAutoPastePull: initial.enableAutoPastePull,
+            enableAutoPullWriteClipboard: initial.enableAutoPullWriteClipboard,
+            enableRemoteShowPairingCode: initial.enableRemoteShowPairingCode,
+            enableSyncText: initial.enableSyncText,
+            enableSyncUrl: initial.enableSyncUrl,
+            enableSyncHtml: initial.enableSyncHtml,
+            enableSyncRtf: initial.enableSyncRtf,
+            enableSyncImage: initial.enableSyncImage,
+            enableSyncFile: initial.enableSyncFile,
+            enableSyncColor: initial.enableSyncColor,
+            enabledSyncFileSizeLimit: initial.enabledSyncFileSizeLimit,
+            maxSyncFileSizeMib: initial.maxSyncFileSizeMib,
+            useDefaultStoragePath: initial.useDefaultStoragePath,
+            storagePath: initial.storagePath,
+            effectiveStoragePath: initial.effectiveStoragePath,
+            enableExpirationCleanup: initial.enableExpirationCleanup,
+            imageCleanTimeIndex: initial.imageCleanTimeIndex,
+            fileCleanTimeIndex: initial.fileCleanTimeIndex,
+            textRetentionMinutes: initial.textRetentionMinutes,
+            clearSystemClipboardOnExpire: initial.clearSystemClipboardOnExpire,
+            enableThresholdCleanup: initial.enableThresholdCleanup,
+            maxStorageMib: initial.maxStorageMib,
+            cleanupPercentage: initial.cleanupPercentage,
+            showTutorial: initial.showTutorial,
+            lastSeenChangelogVersion: initial.lastSeenChangelogVersion,
+            showChangelogBadge: initial.showChangelogBadge,
+            ocrLanguage: initial.ocrLanguage,
+            useManualProxy: initial.useManualProxy,
+            proxyType: initial.proxyType,
+            proxyHost: initial.proxyHost,
+            proxyPort: initial.proxyPort,
+            showGrantAccessibility: initial.showGrantAccessibility,
+            showInstallCliPrompt: initial.showInstallCliPrompt,
+            enableMcpServer: initial.enableMcpServer,
+            mcpServerPort: initial.mcpServerPort
+        )
+        let enabledSnap = SettingsSnapshot(
+            revision: 2,
+            appVersion: initial.appVersion,
+            languageCode: initial.languageCode,
+            font: initial.font,
+            themeMode: initial.themeMode,
+            enableAutoStartUp: true,
+            autoDownloadUpdate: initial.autoDownloadUpdate,
+            enableDebugMode: initial.enableDebugMode,
+            searchWindowHeight: initial.searchWindowHeight,
+            enableSearchWindowAnimation: initial.enableSearchWindowAnimation,
+            searchWindowCoverTaskbar: initial.searchWindowCoverTaskbar,
+            showDockIcon: initial.showDockIcon,
+            showPastePanelButton: initial.showPastePanelButton,
+            pastePanelButtonSize: initial.pastePanelButtonSize,
+            enablePasteboardListening: initial.enablePasteboardListening,
+            pastePrimaryTypeOnly: initial.pastePrimaryTypeOnly,
+            legacySoftwareCompatibility: initial.legacySoftwareCompatibility,
+            enableUrlPreview: initial.enableUrlPreview,
+            enableSoundEffect: initial.enableSoundEffect,
+            sourceExclusions: initial.sourceExclusions,
+            sourceExclusionPatterns: initial.sourceExclusionPatterns,
+            enableRecordText: initial.enableRecordText,
+            enableRecordUrl: initial.enableRecordUrl,
+            enableRecordHtml: initial.enableRecordHtml,
+            enableRecordRtf: initial.enableRecordRtf,
+            enableRecordImage: initial.enableRecordImage,
+            enableRecordFile: initial.enableRecordFile,
+            enableRecordColor: initial.enableRecordColor,
+            maxNonFilePasteSizeMib: initial.maxNonFilePasteSizeMib,
+            maxBackupFileSizeMib: initial.maxBackupFileSizeMib,
+            largeFileDestinationPath: initial.largeFileDestinationPath,
+            resolvedLargeFileDestinationPath: initial.resolvedLargeFileDestinationPath,
+            port: initial.port,
+            enableDiscovery: initial.enableDiscovery,
+            useNetworkInterfaces: initial.useNetworkInterfaces,
+            unresolvedLegacyNetworkInterfaces: initial.unresolvedLegacyNetworkInterfaces,
+            enableEncryptSync: initial.enableEncryptSync,
+            enableClipboardRelay: initial.enableClipboardRelay,
+            enableAutoPastePull: initial.enableAutoPastePull,
+            enableAutoPullWriteClipboard: initial.enableAutoPullWriteClipboard,
+            enableRemoteShowPairingCode: initial.enableRemoteShowPairingCode,
+            enableSyncText: initial.enableSyncText,
+            enableSyncUrl: initial.enableSyncUrl,
+            enableSyncHtml: initial.enableSyncHtml,
+            enableSyncRtf: initial.enableSyncRtf,
+            enableSyncImage: initial.enableSyncImage,
+            enableSyncFile: initial.enableSyncFile,
+            enableSyncColor: initial.enableSyncColor,
+            enabledSyncFileSizeLimit: initial.enabledSyncFileSizeLimit,
+            maxSyncFileSizeMib: initial.maxSyncFileSizeMib,
+            useDefaultStoragePath: initial.useDefaultStoragePath,
+            storagePath: initial.storagePath,
+            effectiveStoragePath: initial.effectiveStoragePath,
+            enableExpirationCleanup: initial.enableExpirationCleanup,
+            imageCleanTimeIndex: initial.imageCleanTimeIndex,
+            fileCleanTimeIndex: initial.fileCleanTimeIndex,
+            textRetentionMinutes: initial.textRetentionMinutes,
+            clearSystemClipboardOnExpire: initial.clearSystemClipboardOnExpire,
+            enableThresholdCleanup: initial.enableThresholdCleanup,
+            maxStorageMib: initial.maxStorageMib,
+            cleanupPercentage: initial.cleanupPercentage,
+            showTutorial: initial.showTutorial,
+            lastSeenChangelogVersion: initial.lastSeenChangelogVersion,
+            showChangelogBadge: initial.showChangelogBadge,
+            ocrLanguage: initial.ocrLanguage,
+            useManualProxy: initial.useManualProxy,
+            proxyType: initial.proxyType,
+            proxyHost: initial.proxyHost,
+            proxyPort: initial.proxyPort,
+            showGrantAccessibility: initial.showGrantAccessibility,
+            showInstallCliPrompt: initial.showInstallCliPrompt,
+            enableMcpServer: initial.enableMcpServer,
+            mcpServerPort: initial.mcpServerPort
+        )
+        host.currentSnapshotOverride = disabledSnap
+        host.refreshedLaunchAtLoginSnapshot = enabledSnap
+
+        let store = SettingsStore(allowOfflineMutations: false)
+        store.attach(host: host)
+        XCTAssertFalse(store.snapshot.enableAutoStartUp)
+
+        // Simulated RequiresApproval rejection sets the error banner.
+        XCTAssertFalse(store.update(SettingsPatch(enableAutoStartUp: true)))
+        XCTAssertNotNil(store.lastErrorMessage)
+
+        // User approves in System Settings and switches back -> refreshLaunchAtLogin updates state
+        // and clears the stale launch-at-login error banner.
+        store.refreshLaunchAtLogin()
+        for _ in 0..<40 where !store.snapshot.enableAutoStartUp || store.lastErrorMessage != nil {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(store.snapshot.enableAutoStartUp)
+        XCTAssertNil(store.lastErrorMessage)
+    }
 }
 
 private final class FailingSettingsProbeHost: AppHostProtocol, @unchecked Sendable {
-    func currentSettings() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    var currentSnapshotOverride: SettingsSnapshot?
+    var refreshedLaunchAtLoginSnapshot: SettingsSnapshot?
+
+    func currentSettings() throws -> SettingsSnapshot {
+        currentSnapshotOverride ?? SettingsStore.defaultSnapshot()
+    }
+    func refreshLaunchAtLogin() throws -> SettingsSnapshot {
+        if let refreshedLaunchAtLoginSnapshot {
+            return refreshedLaunchAtLoginSnapshot
+        }
+        return try currentSettings()
+    }
     func updateSettings(patch: SettingsPatch) throws -> SettingsSnapshot {
         throw NSError(
             domain: "FailingSettingsProbeHost",

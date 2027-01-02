@@ -178,19 +178,27 @@ impl From<ui::LocalDeviceViewModel> for LocalDeviceViewModel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DeviceTransportChannel {
+    Lan,
+    Cloud,
+    Dual,
+}
+
+impl From<ui::DeviceTransportChannel> for DeviceTransportChannel {
+    fn from(channel: ui::DeviceTransportChannel) -> Self {
+        match channel {
+            ui::DeviceTransportChannel::Lan => Self::Lan,
+            ui::DeviceTransportChannel::Cloud => Self::Cloud,
+            ui::DeviceTransportChannel::Dual => Self::Dual,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct PairedDeviceViewModel {
-    pub app_instance_id: String,
-    pub device_id: String,
-    pub device_name: String,
-    pub note_name: Option<String>,
-    pub display_name: String,
+pub struct DeviceLanInfo {
     pub user_name: String,
     pub app_version: String,
-    pub platform_kind: DevicePlatformKind,
-    pub platform_display_name: String,
-    pub platform_version: String,
-    pub arch: String,
     pub connect_host_address: Option<String>,
     pub port: u16,
     pub connect_state: DeviceConnectState,
@@ -200,27 +208,82 @@ pub struct PairedDeviceViewModel {
     pub is_legacy_transport: bool,
 }
 
-impl From<ui::PairedDeviceViewModel> for PairedDeviceViewModel {
-    fn from(d: ui::PairedDeviceViewModel) -> Self {
+impl From<ui::DeviceLanInfo> for DeviceLanInfo {
+    fn from(lan: ui::DeviceLanInfo) -> Self {
+        Self {
+            user_name: lan.user_name,
+            app_version: lan.app_version,
+            connect_host_address: lan.connect_host_address,
+            port: lan.port,
+            connect_state: lan.connect_state.into(),
+            allow_send: lan.allow_send,
+            allow_receive: lan.allow_receive,
+            version_relation: lan.version_relation.into(),
+            is_legacy_transport: lan.is_legacy_transport,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeviceCloudInfo {
+    pub cloud_device_id: String,
+    pub last_seen_at: i64,
+    pub is_owner: bool,
+    pub allow_receive: bool,
+}
+
+impl From<ui::DeviceCloudInfo> for DeviceCloudInfo {
+    fn from(cloud: ui::DeviceCloudInfo) -> Self {
+        Self {
+            cloud_device_id: cloud.cloud_device_id,
+            last_seen_at: cloud.last_seen_at,
+            is_owner: cloud.is_owner,
+            allow_receive: cloud.allow_receive,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeviceUiModel {
+    pub app_instance_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub note_name: Option<String>,
+    pub display_name: String,
+    pub platform_kind: DevicePlatformKind,
+    pub platform_display_name: String,
+    pub platform_version: String,
+    pub arch: String,
+    pub channel: DeviceTransportChannel,
+    pub online: bool,
+    pub lan_online: bool,
+    pub cloud_online: bool,
+    pub allow_send: bool,
+    pub allow_receive: bool,
+    pub lan: Option<DeviceLanInfo>,
+    pub cloud: Option<DeviceCloudInfo>,
+}
+
+impl From<ui::DeviceUiModel> for DeviceUiModel {
+    fn from(d: ui::DeviceUiModel) -> Self {
         Self {
             app_instance_id: d.app_instance_id,
             device_id: d.device_id,
             device_name: d.device_name,
             note_name: d.note_name,
             display_name: d.display_name,
-            user_name: d.user_name,
-            app_version: d.app_version,
             platform_kind: d.platform_kind.into(),
             platform_display_name: d.platform_display_name,
             platform_version: d.platform_version,
             arch: d.arch,
-            connect_host_address: d.connect_host_address,
-            port: d.port,
-            connect_state: d.connect_state.into(),
+            channel: d.channel.into(),
+            online: d.online,
+            lan_online: d.lan_online,
+            cloud_online: d.cloud_online,
             allow_send: d.allow_send,
             allow_receive: d.allow_receive,
-            version_relation: d.version_relation.into(),
-            is_legacy_transport: d.is_legacy_transport,
+            lan: d.lan.map(Into::into),
+            cloud: d.cloud.map(Into::into),
         }
     }
 }
@@ -310,12 +373,12 @@ impl From<PairingSessionViewModel> for ui::PairingSessionViewModel {
 pub struct DevicesSnapshot {
     pub revision: u64,
     pub local_device: LocalDeviceViewModel,
-    pub online_devices: Vec<PairedDeviceViewModel>,
-    pub offline_devices: Vec<PairedDeviceViewModel>,
+    pub online_devices: Vec<DeviceUiModel>,
+    pub offline_devices: Vec<DeviceUiModel>,
     pub nearby_devices: Vec<NearbyDeviceViewModel>,
     pub blocked_devices: Vec<NearbyDeviceViewModel>,
     pub searching_nearby: bool,
-    pub unverified_device: Option<PairedDeviceViewModel>,
+    pub unverified_device: Option<DeviceUiModel>,
     pub pairing_sessions: Vec<PairingSessionViewModel>,
     pub acceptance_open_until: i64,
     pub acceptance_locked: bool,

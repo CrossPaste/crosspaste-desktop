@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CrossPasteCore
 import CrossPasteFFI
 import Foundation
@@ -9,6 +10,60 @@ final class AppLifecycleAndPasteActionTests: XCTestCase {
         XCTAssertFalse(LaunchOptions.parse(arguments: ["CrossPaste"]).startMinimized)
         XCTAssertTrue(LaunchOptions.parse(arguments: ["CrossPaste", "--minimize"]).startMinimized)
         XCTAssertTrue(LaunchOptions.parse(arguments: ["CrossPaste", "--other", "--minimize"]).startMinimized)
+    }
+
+    func testDirectCliRunnerParsesHeadlessAndSendFileArguments() {
+        XCTAssertNil(DirectCliRunner.parse(arguments: ["CrossPaste"]))
+        XCTAssertNil(DirectCliRunner.parse(arguments: ["CrossPaste", "--minimize"]))
+        XCTAssertEqual(DirectCliRunner.parse(arguments: ["CrossPaste", "--headless"]), .headless)
+        XCTAssertEqual(
+            DirectCliRunner.parse(arguments: ["CrossPaste", "send-file", "42", "phone"]),
+            .sendFile(pasteId: 42, peerId: "phone")
+        )
+        XCTAssertEqual(
+            DirectCliRunner.parse(arguments: ["CrossPaste", "send-file", "0", "phone"]),
+            .invalidSendFileUsage
+        )
+        XCTAssertEqual(
+            DirectCliRunner.parse(arguments: ["CrossPaste", "send-file", "42", "  "]),
+            .invalidSendFileUsage
+        )
+        XCTAssertEqual(
+            DirectCliRunner.parse(arguments: ["CrossPaste", "send-file", "42"]),
+            .invalidSendFileUsage
+        )
+    }
+
+    func testLaunchOptionsDetectsLoginItemAppleEvent() {
+        XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(appleEvent: nil))
+
+        let openEvent = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEOpenApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(appleEvent: openEvent))
+
+        openEvent.setParam(
+            NSAppleEventDescriptor(enumCode: OSType(keyAELaunchedAsLogInItem)),
+            forKeyword: AEKeyword(keyAEPropData)
+        )
+        XCTAssertTrue(LaunchOptions.isLaunchedAsLoginItem(appleEvent: openEvent))
+
+        let otherPropEvent = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEOpenApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        otherPropEvent.setParam(
+            NSAppleEventDescriptor(enumCode: OSType(keyAELaunchedAsServiceItem)),
+            forKeyword: AEKeyword(keyAEPropData)
+        )
+        XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(appleEvent: otherPropEvent))
     }
 
     @MainActor

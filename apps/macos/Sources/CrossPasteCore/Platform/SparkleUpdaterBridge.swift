@@ -64,12 +64,7 @@ public struct SparkleLaunchConfiguration: Equatable, Sendable {
         else {
             return false
         }
-        guard let rawFeed = feedURLString?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let url = URL(string: rawFeed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http",
-              url.host != nil
-        else {
+        guard SparkleUpdaterBridge.validatedHttpURLString(from: feedURLString) != nil else {
             return false
         }
         return true

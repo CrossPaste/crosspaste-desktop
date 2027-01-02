@@ -113,15 +113,17 @@ internal static partial class SettingsPagesBuilder
                 iconColor: ctx.Palette.IconColors.Purple,
                 onClick: () => ctx.Router.Navigate(MainWindowRoute.AppearanceSettings)),
             CreateRowDivider(ctx),
-            CreateSwitchRowWithResult(
+            CreateAsyncSwitchRow(
                 ctx,
                 title: ctx.LocaleStore.T("launch_at_startup"),
                 subtitle: null,
                 icon: CrossPasteIcon.RocketLaunch,
                 iconColor: ctx.Palette.IconColors.Rose,
                 isSmall: false,
-                isOn: s.EnableAutoStartUp,
-                onChange: enabled => ctx.SettingsStore.Update(new SettingsPatch(EnableAutoStartUp: enabled))),
+                getValue: () => ctx.SettingsStore.EffectiveAutoStartUp,
+                isUpdating: () => ctx.SettingsStore.IsUpdatingAutoStartUp,
+                onChangeAsync: (enabled, completion) =>
+                    ctx.SettingsStore.UpdateAsync(new SettingsPatch(EnableAutoStartUp: enabled), completion)),
         };
         if (ctx.ShowAutoDownloadUpdateSetting)
         {
@@ -817,6 +819,112 @@ internal static partial class SettingsPagesBuilder
                 toggle.IsOn = !next;
                 suppress = false;
             }
+        };
+        return host;
+    }
+
+    /// <summary>
+    /// Creates a switch row whose state update runs asynchronously off the WinUI STA thread
+    /// (for example MSIX <c>StartupTask</c> broker RPCs). Pending value and busy state are sourced
+    /// from <see cref="SettingsStore"/> so rebuilding or re-entering the Settings page preserves
+    /// the pending toggle value and disabled state until completion.
+    /// </summary>
+    private static UIElement CreateAsyncSwitchRow(
+        SettingsPageContext ctx,
+        string title,
+        string? subtitle,
+        CrossPasteIcon? icon,
+        IconColorPair? iconColor,
+        bool isSmall,
+        Func<bool> getValue,
+        Func<bool> isUpdating,
+        Func<bool, Action<bool>, Task<bool>> onChangeAsync)
+    {
+        var suppress = false;
+        var disposed = false;
+
+        var toggle = new ToggleSwitch
+        {
+            Tag = $"switch:{title}",
+            IsOn = getValue(),
+            IsEnabled = !isUpdating(),
+            OnContent = string.Empty,
+            OffContent = string.Empty,
+            MinWidth = 0,
+            Padding = new Thickness(0),
+            Margin = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        void SyncFromStore()
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            toggle.IsEnabled = !isUpdating();
+            var targetValue = getValue();
+            if (toggle.IsOn != targetValue)
+            {
+                suppress = true;
+                toggle.IsOn = targetValue;
+                suppress = false;
+            }
+        }
+
+        ctx.SettingsStore.PendingUpdatesChanged += SyncFromStore;
+        ctx.RegisterCleanup(() =>
+        {
+            disposed = true;
+            ctx.SettingsStore.PendingUpdatesChanged -= SyncFromStore;
+        });
+
+        void CommitToggle(bool next)
+        {
+            if (isUpdating() || disposed)
+            {
+                SyncFromStore();
+                return;
+            }
+
+            _ = onChangeAsync(next, _ => SyncFromStore());
+        }
+
+        toggle.Toggled += (_, _) =>
+        {
+            if (suppress)
+            {
+                return;
+            }
+            CommitToggle(toggle.IsOn);
+        };
+
+        var body = CreateRowBody(ctx, title, subtitle, icon, iconColor, isSmall, toggle);
+        var host = new Border
+        {
+            Background = new SolidColorBrush(Colors.Transparent),
+            Child = body,
+        };
+        host.PointerEntered += (_, _) =>
+            host.Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface, 0.04);
+        host.PointerExited += (_, _) =>
+            host.Background = new SolidColorBrush(Colors.Transparent);
+        host.Tapped += (_, e) =>
+        {
+            if (isUpdating() || disposed)
+            {
+                return;
+            }
+            if (e.OriginalSource is DependencyObject src && IsDescendantOf(src, toggle))
+            {
+                return;
+            }
+            var next = !toggle.IsOn;
+            suppress = true;
+            toggle.IsOn = next;
+            suppress = false;
+            CommitToggle(next);
         };
         return host;
     }

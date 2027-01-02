@@ -4,10 +4,10 @@
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
 
-use crosspaste_app::cli::api::{
+use crosspaste_cli_protocol::api::{
     CliPluginActionResultDto, CliPluginDto, CliPluginEnableRequest, CliPluginListDto,
+    PLUGIN_RUNTIME_SERVICE as RUNTIME_SERVICE, plugin_capability as capability,
 };
-use crosspaste_app::plugin::{RUNTIME_SERVICE, capability};
 
 use crate::terminal_text::terminal_safe;
 use crate::transport::{CliClient, CliClientError};
@@ -597,7 +597,7 @@ fn prompt_enable_approval() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crosspaste_app::cli::api::{CliPluginProblemDto, CliServicePluginStateDto};
+    use crosspaste_cli_protocol::api::{CliPluginProblemDto, CliServicePluginStateDto};
 
     use super::*;
 

@@ -318,6 +318,14 @@ public struct StorageSettingsView: View {
         let retentionOptions = storageStore.cleanTimeOptions.map { option in
             (option.index, "\(option.quantity) \(localeStore.t(option.unitKey))")
         }
+        let textRetentionOptions: [(Int32, String)] = storageStore
+            .textRetentionOptions(for: s.textRetentionMinutes)
+            .map { option in
+                let label = option.quantity == 0
+                    ? localeStore.t(option.unitKey)
+                    : "\(option.quantity) \(localeStore.t(option.unitKey))"
+                return (option.minutes, label)
+            }
 
         return SettingSectionCard {
             SettingSwitchRow(
@@ -330,6 +338,31 @@ public struct StorageSettingsView: View {
             }
 
             if s.enableExpirationCleanup {
+                SettingRowDivider()
+                StorageDropdownRow(
+                    title: localeStore.t("text_retention_period"),
+                    subtitle: localeStore.t("text_retention_period_desc"),
+                    icon: .article,
+                    iconColor: theme.iconColors.blue,
+                    selectedIndex: s.textRetentionMinutes,
+                    options: textRetentionOptions
+                ) { nextMinutes in
+                    settingsStore.update(SettingsPatch(textRetentionMinutes: nextMinutes))
+                }
+
+                if s.textRetentionMinutes > 0 {
+                    SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("clear_clipboard_on_text_expire"),
+                        subtitle: localeStore.t("clear_clipboard_on_text_expire_desc"),
+                        icon: .contentPaste,
+                        iconColor: theme.iconColors.cyan,
+                        isOn: s.clearSystemClipboardOnExpire
+                    ) { enabled in
+                        settingsStore.update(SettingsPatch(clearSystemClipboardOnExpire: enabled))
+                    }
+                }
+
                 SettingRowDivider()
                 StorageDropdownRow(
                     title: localeStore.t("image_retention_period"),
@@ -1100,6 +1133,7 @@ private struct StorageActionPillButton: View {
 
 private struct StorageDropdownRow: View {
     let title: String
+    var subtitle: String? = nil
     let icon: CrossPasteIcon
     let iconColor: IconColorPair
     let selectedIndex: Int32
@@ -1117,10 +1151,18 @@ private struct StorageDropdownRow: View {
     var body: some View {
         HStack(spacing: CrossPasteUISize.medium) {
             SettingIconBadge(icon: icon, iconColor: iconColor)
-            Text(title)
-                .font(theme.font(size: 14, weight: .regular))
-                .foregroundStyle(theme.onSurface)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(theme.font(size: 14, weight: .regular))
+                    .foregroundStyle(theme.onSurface)
+                    .lineLimit(1)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(theme.font(size: 12, weight: .regular))
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Spacer(minLength: CrossPasteUISize.tiny)
             Menu {
                 ForEach(options, id: \.0) { index, label in

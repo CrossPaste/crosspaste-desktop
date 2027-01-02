@@ -404,7 +404,6 @@ impl HorizontalCardStrip {
     }
 
     /// Returns the number of currently mounted GTK card widget trees (O(visible) in virtual mode).
-    #[cfg(test)]
     pub fn mounted_card_count(&self) -> usize {
         self.handles.borrow().len()
     }

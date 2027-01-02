@@ -9,6 +9,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
+use crate::paste::source_exclusion::DesktopSourceExclusionService;
 use crate::persist::{OneFilePersist, ReadError};
 use crate::state::{
     AppState, JsonStateStore, StateStore, decode_app_state_value, encode_app_state_value,
@@ -172,10 +173,11 @@ pub fn migrate_legacy_value(legacy: &Value) -> io::Result<(AppConfig, AppState)>
         cfg.pasteboard.skip_pre_launch_content = v;
     }
     if let Some(v) = get_string_list(map, "sourceExclusions") {
-        cfg.pasteboard.source_exclusions = v;
+        cfg.pasteboard.source_exclusions = DesktopSourceExclusionService::normalize_exclusions(v);
     }
     if let Some(v) = get_string_list(map, "sourceExclusionPatterns") {
-        cfg.pasteboard.source_exclusion_patterns = v;
+        cfg.pasteboard.source_exclusion_patterns =
+            DesktopSourceExclusionService::normalize_patterns(v);
     }
 
     // Sync

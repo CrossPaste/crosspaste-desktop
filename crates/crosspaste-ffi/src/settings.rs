@@ -111,6 +111,8 @@ pub struct SettingsSnapshot {
     pub enable_expiration_cleanup: bool,
     pub image_clean_time_index: i32,
     pub file_clean_time_index: i32,
+    pub text_retention_minutes: i32,
+    pub clear_system_clipboard_on_expire: bool,
     pub enable_threshold_cleanup: bool,
     pub max_storage_mib: i64,
     pub cleanup_percentage: i32,
@@ -187,6 +189,8 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             enable_expiration_cleanup: s.enable_expiration_cleanup,
             image_clean_time_index: s.image_clean_time_index,
             file_clean_time_index: s.file_clean_time_index,
+            text_retention_minutes: s.text_retention_minutes,
+            clear_system_clipboard_on_expire: s.clear_system_clipboard_on_expire,
             enable_threshold_cleanup: s.enable_threshold_cleanup,
             max_storage_mib: s.max_storage_mib,
             cleanup_percentage: s.cleanup_percentage,
@@ -305,6 +309,10 @@ pub struct SettingsPatch {
     #[uniffi(default = None)]
     pub file_clean_time_index: Option<i32>,
     #[uniffi(default = None)]
+    pub text_retention_minutes: Option<i32>,
+    #[uniffi(default = None)]
+    pub clear_system_clipboard_on_expire: Option<bool>,
+    #[uniffi(default = None)]
     pub enable_threshold_cleanup: Option<bool>,
     #[uniffi(default = None)]
     pub max_storage_mib: Option<i64>,
@@ -385,6 +393,8 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             enable_expiration_cleanup: p.enable_expiration_cleanup,
             image_clean_time_index: p.image_clean_time_index,
             file_clean_time_index: p.file_clean_time_index,
+            text_retention_minutes: p.text_retention_minutes,
+            clear_system_clipboard_on_expire: p.clear_system_clipboard_on_expire,
             enable_threshold_cleanup: p.enable_threshold_cleanup,
             max_storage_mib: p.max_storage_mib,
             cleanup_percentage: p.cleanup_percentage,
