@@ -1698,6 +1698,10 @@ impl CloudListener {
 
     fn is_account_entitled(&self, account_id: &str) -> bool {
         entitled_account_id(&self.cloud_session.current_snapshot()).as_deref() == Some(account_id)
+            && self
+                .config_manager
+                .get()
+                .is_none_or(|cm| cm.current().sync.effective_cloud_allow_receive())
     }
 }
 

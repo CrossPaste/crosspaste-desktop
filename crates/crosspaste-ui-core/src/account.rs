@@ -560,7 +560,7 @@ impl AccountService {
                 .unwrap_or(CloudLinkState::Disconnected),
             cloud_sync_enabled: config_manager
                 .as_ref()
-                .map(|cm| cm.current().sync.enable_cloud_sync)
+                .map(|cm| cm.current().sync.is_cloud_sync_active())
                 .unwrap_or(true),
             has_connected_lan_peer: sync_manager
                 .as_ref()
@@ -656,7 +656,7 @@ impl AccountService {
                             break;
                         };
                         if let Some(rx) = config_rx.as_mut() {
-                            let enabled = rx.borrow_and_update().1.sync.enable_cloud_sync;
+                            let enabled = rx.borrow_and_update().1.sync.is_cloud_sync_active();
                             svc.on_cloud_sync_enabled_changed(enabled);
                         }
                     }

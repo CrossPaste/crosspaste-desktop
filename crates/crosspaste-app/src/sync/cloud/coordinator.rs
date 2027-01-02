@@ -160,17 +160,23 @@ impl CloudSyncCoordinator {
             return;
         }
         let snapshot = self.cloud_session.current_snapshot();
-        let enabled = self.config_manager.current().sync.enable_cloud_sync;
-        if !matches!(snapshot.state, CloudSessionState::SignedIn { .. }) || !enabled {
+        let sync_cfg = self.config_manager.current().sync;
+        if !matches!(snapshot.state, CloudSessionState::SignedIn { .. })
+            || !sync_cfg.is_cloud_sync_active()
+        {
             return;
         }
         if snapshot.entitlement.has_cloud() {
             self.cloud_link.reconnect_now();
-            self.cloud_listener.trigger_catch_up_now(false);
-            self.cloud_outbox.wake_now();
-            self.fallback_wake_tx.send_modify(|seq| {
-                *seq = seq.wrapping_add(1);
-            });
+            if sync_cfg.effective_cloud_allow_receive() {
+                self.cloud_listener.trigger_catch_up_now(false);
+                self.fallback_wake_tx.send_modify(|seq| {
+                    *seq = seq.wrapping_add(1);
+                });
+            }
+            if sync_cfg.effective_cloud_allow_send() {
+                self.cloud_outbox.wake_now();
+            }
         } else if !snapshot.entitlement.entitlement_resolved {
             self.entitlement_wake_tx.send_modify(|seq| {
                 *seq = seq.wrapping_add(1);
@@ -226,13 +232,20 @@ impl CloudSyncCoordinator {
         let mut fallback_wake_rx = self.fallback_wake_tx.subscribe();
         let mut last_entitlement_wake = 0u64;
         let mut last_fallback_wake = 0u64;
-        let mut was_running_cloud_sync = false;
+        let mut was_running_cloud_listener = false;
         let mut previous_account_id: Option<String> = None;
 
         loop {
             let is_running = *running_rx.borrow_and_update();
             let snapshot = session_rx.borrow_and_update().clone();
-            let cloud_sync_enabled = config_rx.borrow_and_update().1.sync.enable_cloud_sync;
+            let (cloud_sync_active, cloud_allow_send, cloud_allow_receive) = {
+                let sync = &config_rx.borrow_and_update().1.sync;
+                (
+                    sync.is_cloud_sync_active(),
+                    sync.effective_cloud_allow_send(),
+                    sync.effective_cloud_allow_receive(),
+                )
+            };
             let next_entitlement_wake = *entitlement_wake_rx.borrow_and_update();
             let next_fallback_wake = *fallback_wake_rx.borrow_and_update();
 
@@ -260,7 +273,7 @@ impl CloudSyncCoordinator {
                 last_entitlement_wake = next_entitlement_wake;
                 if is_running
                     && current_account_id.is_some()
-                    && cloud_sync_enabled
+                    && cloud_sync_active
                     && !snapshot.entitlement.has_cloud()
                     && !snapshot.entitlement.entitlement_resolved
                 {
@@ -273,21 +286,29 @@ impl CloudSyncCoordinator {
             {
                 self.reconcile_provisional_deletes(
                     account_id,
-                    snapshot.entitlement.has_cloud() && cloud_sync_enabled,
+                    snapshot.entitlement.has_cloud() && cloud_allow_send,
                 )
                 .await;
             }
 
-            let should_run_cloud_sync = is_running
+            let should_run_cloud_link = is_running
                 && current_account_id.is_some()
                 && snapshot.entitlement.has_cloud()
-                && cloud_sync_enabled;
+                && cloud_sync_active;
+            let should_run_cloud_outbox = should_run_cloud_link && cloud_allow_send;
+            let should_run_cloud_listener = should_run_cloud_link && cloud_allow_receive;
 
-            if should_run_cloud_sync {
+            if should_run_cloud_link {
                 self.cloud_link.start();
+            }
+            if should_run_cloud_outbox {
                 self.cloud_outbox.start();
+            } else {
+                self.cloud_outbox.stop().await;
+            }
+            if should_run_cloud_listener {
                 self.cloud_listener.start();
-                let should_recover_fallbacks = !was_running_cloud_sync
+                let should_recover_fallbacks = !was_running_cloud_listener
                     || account_changed
                     || next_fallback_wake != last_fallback_wake;
                 last_fallback_wake = next_fallback_wake;
@@ -300,16 +321,17 @@ impl CloudSyncCoordinator {
                         manager.recover_pending_fallbacks(&account_id).await;
                     });
                 }
-                was_running_cloud_sync = true;
+                was_running_cloud_listener = true;
             } else {
                 last_fallback_wake = next_fallback_wake;
                 if let Some(manager) = &self.blob_download_manager {
                     manager.stop().await;
                 }
                 self.cloud_listener.stop().await;
-                self.cloud_outbox.stop().await;
+                was_running_cloud_listener = false;
+            }
+            if !should_run_cloud_link {
                 self.cloud_link.stop().await;
-                was_running_cloud_sync = false;
             }
 
             tokio::select! {
@@ -365,7 +387,7 @@ impl CloudSyncCoordinator {
         let cfg = self.config_manager.current();
         CloudRoutingPolicy::from_session_snapshot(
             &snapshot,
-            cfg.sync.enable_cloud_sync,
+            cfg.sync.effective_cloud_allow_send(),
             cfg.sync.enable_cloud_history_backup,
             cfg.sync.cloud_auto_upload_max_size_mib,
             explicit_manual_sync,
@@ -373,7 +395,12 @@ impl CloudSyncCoordinator {
     }
 
     fn enqueue_or_stage_user_delete(&self, paste_uuid: &str) {
-        if !self.config_manager.current().sync.enable_cloud_sync {
+        if !self
+            .config_manager
+            .current()
+            .sync
+            .effective_cloud_allow_send()
+        {
             return;
         }
         let snapshot: CloudSessionSnapshot = self.cloud_session.current_snapshot();
@@ -400,7 +427,11 @@ impl CloudSyncCoordinator {
                 account_id: latest_acc,
                 ..
             } if latest_acc == account_id
-                && self.config_manager.current().sync.enable_cloud_sync =>
+                && self
+                    .config_manager
+                    .current()
+                    .sync
+                    .effective_cloud_allow_send() =>
             {
                 if latest.entitlement.entitlement_resolved {
                     if latest.entitlement.has_cloud() {
@@ -540,7 +571,11 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
         let snapshot = self.cloud_session.current_snapshot();
         matches!(snapshot.state, CloudSessionState::SignedIn { .. })
             && snapshot.entitlement.has_cloud()
-            && self.config_manager.current().sync.enable_cloud_sync
+            && self
+                .config_manager
+                .current()
+                .sync
+                .effective_cloud_allow_send()
     }
 
     fn on_local_sync_planned<'a>(

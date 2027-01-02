@@ -160,33 +160,6 @@ button.cp-device-card-main:focus-visible {{
     font-weight: 400;
 }}
 
-.cp-device-channel-badge {{
-    padding: 1px 7px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 600;
-}}
-
-.cp-device-channel-badge.cp-channel-lan {{
-    background-color: {surface_container_high};
-    color: {on_surface_variant};
-}}
-
-.cp-device-channel-badge.cp-channel-cloud-online {{
-    background-color: {info_bg};
-    color: {info_fg};
-}}
-
-.cp-device-channel-badge.cp-channel-cloud-offline {{
-    background-color: {neutral_bg};
-    color: {neutral_fg};
-}}
-
-.cp-device-channel-badge.cp-channel-dual {{
-    background-color: {primary_container};
-    color: {on_primary_container};
-}}
-
 .cp-device-legacy-hint {{
     margin-top: 2px;
     color: {warning_color};

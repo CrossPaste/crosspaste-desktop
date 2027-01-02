@@ -84,6 +84,52 @@ pub enum DeviceChannelBadgeKind {
     /// Both paired on LAN and registered under the same cloud account (`Dual Channel`).
     DualChannel,
 }
+/// Semantic color tone for a unified device status pill and platform icon badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceStatusTone {
+    Success,
+    Info,
+    Primary,
+    Warning,
+    Error,
+    Neutral,
+}
+
+/// Icon rendered inside a unified device status pill (available across macOS, Windows, and Linux).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceStatusIcon {
+    SyncAlt,
+    ArrowForward,
+    ArrowBack,
+    Pause,
+    Autorenew,
+    LinkOff,
+    Cloud,
+    Warning,
+    Shield,
+    Close,
+}
+
+/// Transport- and status-unified visual model for the single pill shown on local and peer
+/// device rows across macOS, Windows, and Linux shells.
+///
+/// - Connected states (bidirectional / outgoing-only / incoming-only / paused) use the status
+///   icon and status color paired with the currently active priority transport label (`LAN` over
+///   `Cloud`).
+/// - Non-connected / error states (`Offline`, `Connecting`, `Pending`, `Pairing error`,
+///   `Incompatible`) retain explicit status text while distinguishing pure-cloud offline rows via
+///   the `Cloud` icon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceStatusPresentation {
+    pub platform_icon_tone: DeviceStatusTone,
+    pub tag_tone: DeviceStatusTone,
+    pub solid_fill: bool,
+    pub icon: DeviceStatusIcon,
+    pub label_key: String,
+    pub tooltip_status_key: String,
+    pub tooltip_channel_key: Option<String>,
+}
+
 /// Live connection state of the CrossPaste Cloud real-time link (reserved for Phase 2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum CloudLinkState {
@@ -146,6 +192,8 @@ pub struct CloudDevicesState {
     pub devices: Vec<CloudAccountDevice>,
     pub link_state: CloudLinkState,
     pub presence: HashSet<String>,
+    pub signed_in: bool,
+    pub has_cloud_entitlement: bool,
 }
 
 /// Read-only source of cloud-account devices and online presence.
@@ -276,7 +324,7 @@ impl From<AppPairingSessionState> for PairingSessionState {
     }
 }
 
-/// Local device metadata displayed in the "My Devices" leading row and `CurrentDeviceDialog`.
+/// Local device metadata displayed in the "My Devices" leading row and Local Device Detail page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalDeviceViewModel {
     pub app_instance_id: String,
@@ -289,6 +337,14 @@ pub struct LocalDeviceViewModel {
     pub platform_version: String,
     pub arch: String,
     pub port: u16,
+    /// True when signed in to CrossPaste Cloud with an active cloud entitlement.
+    pub cloud_entitled: bool,
+    /// Live CrossPaste Cloud WebSocket connection state for this device.
+    pub cloud_link_state: CloudLinkState,
+    /// Effective outbound cloud permission (`sync.enable_cloud_sync && sync.cloud_allow_send`).
+    pub cloud_allow_send: bool,
+    /// Effective inbound cloud permission (`sync.enable_cloud_sync && sync.cloud_allow_receive`).
+    pub cloud_allow_receive: bool,
 }
 
 /// LAN-specific pairing and transport state attached to a [`DeviceUiModel`] when the peer

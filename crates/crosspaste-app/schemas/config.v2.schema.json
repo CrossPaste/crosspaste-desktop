@@ -168,6 +168,14 @@
           "type": "boolean",
           "default": true
         },
+        "cloudAllowSend": {
+          "type": "boolean",
+          "default": true
+        },
+        "cloudAllowReceive": {
+          "type": "boolean",
+          "default": true
+        },
         "enableCloudHistoryBackup": {
           "type": "boolean",
           "default": false

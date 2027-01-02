@@ -59,6 +59,7 @@ internal static partial class SettingsPagesBuilder
     public static UIElement BuildRouteContent(MainWindowRoute route, SettingsPageContext ctx) => route switch
     {
         MainWindowRoute.Devices => DevicesPagesBuilder.BuildDevicesRootPage(ctx),
+        MainWindowRoute.LocalDeviceDetail => DevicesPagesBuilder.BuildLocalDeviceDetailPage(ctx),
         MainWindowRoute.DeviceDetail => DevicesPagesBuilder.BuildDeviceDetailPage(ctx, ctx.Router.CurrentParameter),
         MainWindowRoute.NearbyDeviceDetail => DevicesPagesBuilder.BuildNearbyDeviceDetailPage(ctx, ctx.Router.CurrentParameter),
         MainWindowRoute.Settings => BuildSettingsRoot(ctx),

@@ -24,6 +24,8 @@ internal static class DevicesPagesBuilder
 
     private sealed record SyncStateTagStyle(
         string LabelKey,
+        string TooltipStatusKey,
+        string? TooltipChannelKey,
         uint ContainerArgb,
         uint ContentArgb,
         CrossPasteIcon Icon);
@@ -56,7 +58,11 @@ internal static class DevicesPagesBuilder
         contentStack.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("my_devices"), topPadding: 0, trailing: offlineTrailing));
 
         // Local device leading row
-        contentStack.Children.Add(BuildLocalDeviceRowCard(ctx, snapshot.LocalDevice));
+        contentStack.Children.Add(BuildLocalDeviceRowCard(
+            ctx,
+            snapshot.LocalDevice,
+            isClickable: true,
+            onClick: () => ctx.Router.Navigate(MainWindowRoute.LocalDeviceDetail)));
 
         // Online paired devices
         foreach (var device in snapshot.OnlineDevices)
@@ -128,6 +134,55 @@ internal static class DevicesPagesBuilder
     }
 
     // =========================================================================
+    // Local Device Detail Page
+    // =========================================================================
+
+    public static UIElement BuildLocalDeviceDetailPage(SettingsPageContext ctx)
+    {
+        var localDevice = ctx.DevicesStore.Snapshot.LocalDevice;
+        var unknown = ctx.LocaleStore.T("unknown");
+
+        var stack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 24,
+            Padding = new Thickness(16, 0, 16, 16),
+        };
+
+        stack.Children.Add(BuildLocalDeviceRowCard(
+            ctx,
+            localDevice,
+            isClickable: false,
+            onClick: null));
+
+        if (localDevice.CloudEntitled)
+        {
+            stack.Children.Add(BuildLocalCloudSyncControlSection(ctx, localDevice));
+        }
+
+        var rows = new List<(string Label, string Value)>
+        {
+            (ctx.LocaleStore.T("device_name"), localDevice.DeviceName),
+            (ctx.LocaleStore.T("user_name"), localDevice.UserName),
+            (ctx.LocaleStore.T("app_version"), localDevice.AppVersion),
+            (ctx.LocaleStore.T("device_id"), localDevice.DeviceId),
+            (ctx.LocaleStore.T("os"), $"{localDevice.PlatformDisplayName} {localDevice.PlatformVersion}"),
+            (ctx.LocaleStore.T("arch"), localDevice.Arch),
+            (ctx.LocaleStore.T("port"), localDevice.Port == 0 ? unknown : localDevice.Port.ToString()),
+        };
+        stack.Children.Add(BuildDeviceInfoSection(ctx, rows));
+
+        return new ScrollViewer
+        {
+            HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollMode = ScrollMode.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = stack,
+        };
+    }
+
+    // =========================================================================
     // Paired Device Detail Page (`DeviceDetailContentView.kt`)
     // =========================================================================
 
@@ -159,10 +214,10 @@ internal static class DevicesPagesBuilder
         stack.Children.Add(BuildSyncControlSection(ctx, device));
 
         var unknown = ctx.LocaleStore.T("unknown");
-        var channelBadge = CrosspasteFfiMethods.ResolveDeviceChannelBadge(device.Channel, device.CloudOnline);
+        var preferredChannelKey = CrosspasteFfiMethods.ResolveDevicePreferredChannelDetailI18nKey(device);
         var rows = new List<(string Label, string Value)>
         {
-            (ctx.LocaleStore.T("device_sync_channel"), ctx.LocaleStore.T(CrosspasteFfiMethods.DeviceChannelBadgeI18nKey(channelBadge))),
+            (ctx.LocaleStore.T("device_sync_channel"), ctx.LocaleStore.T(preferredChannelKey)),
         };
         if (device.Lan is { } lanInfo)
         {
@@ -526,12 +581,17 @@ internal static class DevicesPagesBuilder
         return false;
     }
 
-    private static Border BuildLocalDeviceRowCard(SettingsPageContext ctx, LocalDeviceViewModel localDevice)
+    private static Border BuildLocalDeviceRowCard(
+        SettingsPageContext ctx,
+        LocalDeviceViewModel localDevice,
+        bool isClickable,
+        Action? onClick)
     {
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(ctx.SettingsStore.Snapshot.Font);
-        var grid = new Grid { ColumnSpacing = 16 };
+        var grid = new Grid { ColumnSpacing = 12 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var badge = CreateDevicePlatformBadge(ctx.Palette, localDevice.PlatformKind, ctx.Palette.Scheme.Primary);
         Grid.SetColumn(badge, 0);
@@ -583,11 +643,20 @@ internal static class DevicesPagesBuilder
         Grid.SetColumn(infoStack, 1);
         grid.Children.Add(infoStack);
 
+        if (CrosspasteFfiMethods.ResolveLocalCloudStatusPresentation(localDevice) is { } cloudPresentation)
+        {
+            var cloudVisual = ResolveStatusPresentationVisual(cloudPresentation, ctx.Palette);
+            var tag = BuildSyncStateTag(ctx, cloudVisual.Tag);
+            tag.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(tag, 2);
+            grid.Children.Add(tag);
+        }
+
         return CreateDeviceCardContainer(
             ctx,
             grid,
-            isClickable: true,
-            onClick: () => ctx.DevicesStore.ActiveDialog = new DevicesDialog.CurrentDevice());
+            isClickable: isClickable,
+            onClick: onClick);
     }
 
     private static Border BuildPairedDeviceRowCard(
@@ -598,7 +667,13 @@ internal static class DevicesPagesBuilder
     {
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(ctx.SettingsStore.Snapshot.Font);
         var isConnecting = !device.CloudOnline && device.Lan?.ConnectState == DeviceConnectState.Connecting;
-        var visual = ResolveSyncStateVisual(device, isConnecting, ctx.Palette);
+        var localDevice = ctx.DevicesStore.Snapshot.LocalDevice;
+        var presentation = CrosspasteFfiMethods.ResolvePeerStatusPresentation(
+            device,
+            isConnecting,
+            localDevice.CloudAllowSend,
+            localDevice.CloudAllowReceive);
+        var visual = ResolveStatusPresentationVisual(presentation, ctx.Palette);
 
         var grid = new Grid { ColumnSpacing = 12 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -625,16 +700,20 @@ internal static class DevicesPagesBuilder
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxLines = 1,
         });
-        infoStack.Children.Add(new TextBlock
+        var osLabel = string.Join(" ", new[] { device.PlatformDisplayName?.Trim(), device.PlatformVersion?.Trim() }
+            .Where(static s => !string.IsNullOrEmpty(s)));
+        if (!string.IsNullOrEmpty(osLabel))
         {
-            Text = $"{device.PlatformDisplayName} {device.PlatformVersion}",
-            FontFamily = fontFamily,
-            FontSize = 12,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            MaxLines = 1,
-        });
-        infoStack.Children.Add(BuildDeviceChannelBadge(ctx, device, fontFamily));
+            infoStack.Children.Add(new TextBlock
+            {
+                Text = osLabel,
+                FontFamily = fontFamily,
+                FontSize = 12,
+                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 1,
+            });
+        }
         if (device.Lan?.IsLegacyTransport == true)
         {
             var hintText = ctx.LocaleStore.T("legacy_transport_upgrade_hint");
@@ -699,54 +778,6 @@ internal static class DevicesPagesBuilder
         return card;
     }
 
-    private static Border BuildDeviceChannelBadge(
-        SettingsPageContext ctx,
-        DeviceUiModel device,
-        FontFamily fontFamily)
-    {
-        var badgeKind = CrosspasteFfiMethods.ResolveDeviceChannelBadge(device.Channel, device.CloudOnline);
-        var (bgArgb, fgArgb, icon) = badgeKind switch
-        {
-            DeviceChannelBadgeKind.LanDirect => (ctx.Palette.Scheme.SurfaceContainerHigh, ctx.Palette.Scheme.OnSurfaceVariant, CrossPasteIcon.Devices),
-            DeviceChannelBadgeKind.CloudOnline => (ctx.Palette.Info.Container, ctx.Palette.Info.OnContainer, CrossPasteIcon.Cloud),
-            DeviceChannelBadgeKind.CloudOffline => (ctx.Palette.Neutral.Container, ctx.Palette.Neutral.OnContainer, CrossPasteIcon.Cloud),
-            DeviceChannelBadgeKind.DualChannel => (ctx.Palette.Scheme.PrimaryContainer, ctx.Palette.Scheme.OnPrimaryContainer, CrossPasteIcon.SyncAlt),
-            _ => (ctx.Palette.Scheme.SurfaceContainerHigh, ctx.Palette.Scheme.OnSurfaceVariant, CrossPasteIcon.Devices),
-        };
-        var fgBrush = ThemeBrushHelper.BrushFromArgb(fgArgb);
-        var stack = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 4,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        stack.Children.Add(new CrossPasteIconView
-        {
-            Icon = icon,
-            IconSize = 11,
-            Foreground = fgBrush,
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-        stack.Children.Add(new TextBlock
-        {
-            Text = ctx.LocaleStore.T(CrosspasteFfiMethods.DeviceChannelBadgeI18nKey(badgeKind)),
-            FontFamily = fontFamily,
-            FontSize = 10,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = fgBrush,
-            MaxLines = 1,
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-        return new Border
-        {
-            HorizontalAlignment = HorizontalAlignment.Left,
-            Margin = new Thickness(0, 2, 0, 0),
-            Padding = new Thickness(7, 1, 7, 1),
-            CornerRadius = new CornerRadius(999),
-            Background = ThemeBrushHelper.BrushFromArgb(bgArgb),
-            Child = stack,
-        };
-    }
     private static MenuFlyout BuildPairedDeviceMenuFlyout(SettingsPageContext ctx, DeviceUiModel device)
     {
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(ctx.SettingsStore.Snapshot.Font);
@@ -843,7 +874,7 @@ internal static class DevicesPagesBuilder
             VerticalAlignment = VerticalAlignment.Center,
         });
 
-        return new Border
+        var border = new Border
         {
             Height = 24,
             Padding = new Thickness(10, 0, 10, 0),
@@ -851,6 +882,12 @@ internal static class DevicesPagesBuilder
             Background = ThemeBrushHelper.BrushFromArgb(style.ContainerArgb),
             Child = row,
         };
+        var tooltipStatus = ctx.LocaleStore.T(style.TooltipStatusKey);
+        var tooltip = string.IsNullOrEmpty(style.TooltipChannelKey)
+            ? tooltipStatus
+            : $"{tooltipStatus} · {ctx.LocaleStore.T(style.TooltipChannelKey)}";
+        ToolTipService.SetToolTip(border, tooltip);
+        return border;
     }
 
     private static Button? BuildDeviceActionButton(
@@ -1340,6 +1377,41 @@ internal static class DevicesPagesBuilder
         };
     }
 
+    private static StackPanel BuildLocalCloudSyncControlSection(
+        SettingsPageContext ctx,
+        LocalDeviceViewModel localDevice)
+    {
+        var section = new StackPanel { Orientation = Orientation.Vertical, Spacing = 8 };
+        section.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("sync_control"), topPadding: 0));
+
+        var rowsStack = new StackPanel { Orientation = Orientation.Vertical, Spacing = 12 };
+        rowsStack.Children.Add(BuildSyncControlRow(
+            ctx,
+            title: ctx.LocaleStore.T("cloud_allow_send"),
+            subtitle: "CrossPaste Cloud",
+            icon: CrossPasteIcon.ArrowForward,
+            isOn: localDevice.CloudAllowSend,
+            onToggled: next => ctx.SettingsStore.Update(new SettingsPatch(CloudAllowSend: next))));
+        rowsStack.Children.Add(BuildSyncControlRow(
+            ctx,
+            title: ctx.LocaleStore.T("cloud_allow_receive"),
+            subtitle: "CrossPaste Cloud",
+            icon: CrossPasteIcon.ArrowBack,
+            isOn: localDevice.CloudAllowReceive,
+            onToggled: next => ctx.SettingsStore.Update(new SettingsPatch(CloudAllowReceive: next))));
+
+        section.Children.Add(new Border
+        {
+            Padding = new Thickness(16, 12, 16, 12),
+            CornerRadius = new CornerRadius(LargeCardCornerRadius),
+            Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionCardBackground),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionCardBorder),
+            BorderThickness = new Thickness(1),
+            Child = rowsStack,
+        });
+        return section;
+    }
+
     private static StackPanel BuildSyncControlSection(SettingsPageContext ctx, DeviceUiModel device)
     {
         var section = new StackPanel { Orientation = Orientation.Vertical, Spacing = 8 };
@@ -1467,104 +1539,54 @@ internal static class DevicesPagesBuilder
         return section;
     }
 
-    private static SyncStateVisual ResolveSyncStateVisual(
-        DeviceUiModel device,
-        bool connecting,
+    private static SyncStateVisual ResolveStatusPresentationVisual(
+        DeviceStatusPresentation presentation,
         ThemePalette palette)
     {
-        if (connecting)
+        var iconArgb = presentation.PlatformIconTone switch
         {
-            return new SyncStateVisual(
-                palette.Scheme.Primary,
-                new SyncStateTagStyle(
-                    "sync_status_connecting",
-                    palette.Scheme.Primary,
-                    palette.Scheme.OnPrimary,
-                    CrossPasteIcon.Autorenew));
-        }
-
-        if (device.Online)
-        {
-            if (device.AllowSend && device.AllowReceive)
-            {
-                return new SyncStateVisual(
-                    palette.Success.Color,
-                    new SyncStateTagStyle(
-                        "sync_status_synced",
-                        palette.Success.Container,
-                        palette.Success.OnContainer,
-                        CrossPasteIcon.SyncAlt));
-            }
-
-            if (device.AllowSend)
-            {
-                return new SyncStateVisual(
-                    palette.Info.Color,
-                    new SyncStateTagStyle(
-                        "sync_status_outgoing_only",
-                        palette.Info.Container,
-                        palette.Info.OnContainer,
-                        CrossPasteIcon.ArrowForward));
-            }
-
-            if (device.AllowReceive)
-            {
-                return new SyncStateVisual(
-                    palette.Info.Color,
-                    new SyncStateTagStyle(
-                        "sync_status_incoming_only",
-                        palette.Info.Container,
-                        palette.Info.OnContainer,
-                        CrossPasteIcon.ArrowBack));
-            }
-
-            return new SyncStateVisual(
-                palette.Neutral.Color,
-                new SyncStateTagStyle(
-                    "sync_status_paused",
-                    palette.Neutral.Container,
-                    palette.Neutral.OnContainer,
-                    CrossPasteIcon.Pause));
-        }
-
-        return device.Lan?.ConnectState switch
-        {
-            DeviceConnectState.Unmatched => new SyncStateVisual(
-                palette.Warning.Color,
-                new SyncStateTagStyle(
-                    "sync_status_unmatched",
-                    palette.Warning.Container,
-                    palette.Warning.OnContainer,
-                    CrossPasteIcon.Warning)),
-            DeviceConnectState.Unverified => new SyncStateVisual(
-                palette.Info.Color,
-                new SyncStateTagStyle(
-                    "sync_status_unverified",
-                    palette.Warning.Container,
-                    palette.Warning.OnContainer,
-                    CrossPasteIcon.Shield)),
-            DeviceConnectState.Incompatible => new SyncStateVisual(
-                palette.Scheme.Error,
-                new SyncStateTagStyle(
-                    "sync_status_incompatible",
-                    palette.Scheme.Error,
-                    palette.Scheme.OnError,
-                    CrossPasteIcon.Close)),
-            DeviceConnectState.Connecting => new SyncStateVisual(
-                palette.Scheme.Primary,
-                new SyncStateTagStyle(
-                    "sync_status_connecting",
-                    palette.Scheme.Primary,
-                    palette.Scheme.OnPrimary,
-                    CrossPasteIcon.Autorenew)),
-            _ => new SyncStateVisual(
-                palette.Scheme.Error,
-                new SyncStateTagStyle(
-                    "sync_status_disconnected",
-                    palette.Scheme.ErrorContainer,
-                    palette.Scheme.OnErrorContainer,
-                    CrossPasteIcon.LinkOff)),
+            DeviceStatusTone.Success => palette.Success.Color,
+            DeviceStatusTone.Info => palette.Info.Color,
+            DeviceStatusTone.Primary => palette.Scheme.Primary,
+            DeviceStatusTone.Warning => palette.Warning.Color,
+            DeviceStatusTone.Error => palette.Scheme.Error,
+            DeviceStatusTone.Neutral => palette.Neutral.Color,
+            _ => palette.Scheme.Primary,
         };
+        var (containerArgb, contentArgb) = (presentation.TagTone, presentation.SolidFill) switch
+        {
+            (DeviceStatusTone.Primary, true) => (palette.Scheme.Primary, palette.Scheme.OnPrimary),
+            (DeviceStatusTone.Error, true) => (palette.Scheme.Error, palette.Scheme.OnError),
+            (DeviceStatusTone.Success, _) => (palette.Success.Container, palette.Success.OnContainer),
+            (DeviceStatusTone.Info, _) => (palette.Info.Container, palette.Info.OnContainer),
+            (DeviceStatusTone.Primary, _) => (palette.Scheme.PrimaryContainer, palette.Scheme.OnPrimaryContainer),
+            (DeviceStatusTone.Warning, _) => (palette.Warning.Container, palette.Warning.OnContainer),
+            (DeviceStatusTone.Error, _) => (palette.Scheme.ErrorContainer, palette.Scheme.OnErrorContainer),
+            _ => (palette.Neutral.Container, palette.Neutral.OnContainer),
+        };
+        var icon = presentation.Icon switch
+        {
+            DeviceStatusIcon.SyncAlt => CrossPasteIcon.SyncAlt,
+            DeviceStatusIcon.ArrowForward => CrossPasteIcon.ArrowForward,
+            DeviceStatusIcon.ArrowBack => CrossPasteIcon.ArrowBack,
+            DeviceStatusIcon.Pause => CrossPasteIcon.Pause,
+            DeviceStatusIcon.Autorenew => CrossPasteIcon.Autorenew,
+            DeviceStatusIcon.LinkOff => CrossPasteIcon.LinkOff,
+            DeviceStatusIcon.Cloud => CrossPasteIcon.Cloud,
+            DeviceStatusIcon.Warning => CrossPasteIcon.Warning,
+            DeviceStatusIcon.Shield => CrossPasteIcon.Shield,
+            DeviceStatusIcon.Close => CrossPasteIcon.Close,
+            _ => CrossPasteIcon.SyncAlt,
+        };
+        return new SyncStateVisual(
+            iconArgb,
+            new SyncStateTagStyle(
+                presentation.LabelKey,
+                presentation.TooltipStatusKey,
+                presentation.TooltipChannelKey,
+                containerArgb,
+                contentArgb,
+                icon));
     }
 
     internal static Storyboard AttachSpinAnimation(UIElement target, Action<Action>? registerCleanup = null)

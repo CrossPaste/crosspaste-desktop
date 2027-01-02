@@ -167,6 +167,7 @@ impl AppHost {
             app.sync_manager().clone(),
             AccountRegistryCloudDeviceSource::new(
                 app.account_device_registry().clone(),
+                app.cloud_session().clone(),
                 runtime.clone(),
             ),
             app.secure_store().clone(),

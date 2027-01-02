@@ -92,6 +92,8 @@ public final class SettingsStore: ObservableObject {
             enableAutoPullWriteClipboard: false,
             enableRemoteShowPairingCode: true,
             enableCloudSync: true,
+            cloudAllowSend: true,
+            cloudAllowReceive: true,
             enableCloudHistoryBackup: false,
             autoDownloadCloudOriginalImage: true,
             cloudAutoUploadMaxSizeMib: 25,
@@ -534,7 +536,26 @@ public final class SettingsStore: ObservableObject {
         if let v = patch.enableAutoPastePull { next.enableAutoPastePull = v }
         if let v = patch.enableAutoPullWriteClipboard { next.enableAutoPullWriteClipboard = v }
         if let v = patch.enableRemoteShowPairingCode { next.enableRemoteShowPairingCode = v }
-        if let v = patch.enableCloudSync { next.enableCloudSync = v }
+        let wasCloudSyncEnabled = next.enableCloudSync
+        if let v = patch.enableCloudSync {
+            next.enableCloudSync = v
+            if v && !next.cloudAllowSend && !next.cloudAllowReceive
+                && patch.cloudAllowSend == nil && patch.cloudAllowReceive == nil
+            {
+                next.cloudAllowSend = true
+                next.cloudAllowReceive = true
+            }
+        }
+        if patch.enableCloudSync == nil && !wasCloudSyncEnabled
+            && (patch.cloudAllowSend == true || patch.cloudAllowReceive == true)
+        {
+            next.enableCloudSync = true
+            next.cloudAllowSend = patch.cloudAllowSend ?? false
+            next.cloudAllowReceive = patch.cloudAllowReceive ?? false
+        } else {
+            if let v = patch.cloudAllowSend { next.cloudAllowSend = v }
+            if let v = patch.cloudAllowReceive { next.cloudAllowReceive = v }
+        }
         if let v = patch.enableCloudHistoryBackup { next.enableCloudHistoryBackup = v }
         if let v = patch.autoDownloadCloudOriginalImage { next.autoDownloadCloudOriginalImage = v }
         if let v = patch.cloudAutoUploadMaxSizeMib {

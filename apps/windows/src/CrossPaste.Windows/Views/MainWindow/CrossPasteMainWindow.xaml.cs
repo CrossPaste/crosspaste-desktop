@@ -609,6 +609,7 @@ public sealed partial class CrossPasteMainWindow : Window
                 break;
 
             case MainWindowRoute.Devices:
+            case MainWindowRoute.LocalDeviceDetail:
             case MainWindowRoute.NetworkSettings:
                 RebuildRouteContent();
                 break;

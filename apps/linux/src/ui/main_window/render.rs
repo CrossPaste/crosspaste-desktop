@@ -504,6 +504,9 @@ impl MainWindowController {
 
         let page: gtk4::Widget = match route {
             MainWindowRoute::Devices => devices_pages::build_devices_page(self),
+            MainWindowRoute::LocalDeviceDetail => {
+                devices_pages::build_local_device_detail_page(self)
+            }
             MainWindowRoute::DeviceDetail => {
                 devices_pages::build_device_detail_page(self, param.as_deref().unwrap_or(""))
             }

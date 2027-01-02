@@ -149,7 +149,11 @@ public final class DevicesStore: ObservableObject {
                 platformDisplayName: "macOS",
                 platformVersion: versionStr,
                 arch: "aarch64",
-                port: 0
+                port: 0,
+                cloudEntitled: false,
+                cloudLinkState: .disconnected,
+                cloudAllowSend: true,
+                cloudAllowReceive: true
             ),
             onlineDevices: [],
             offlineDevices: [],

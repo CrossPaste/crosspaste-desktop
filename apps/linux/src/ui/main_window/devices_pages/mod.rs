@@ -13,10 +13,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
-    DeviceChannelBadgeKind, DeviceConnectState, DevicePlatformKind, DeviceUiModel,
-    DeviceVersionRelation, DevicesSnapshot, LocalDeviceViewModel, NearbyDeviceViewModel,
-    PairingSessionState, PairingSessionViewModel, PairingV3Recovery, PairingV3UiError,
-    PairingV3UiResult, SettingsPatch, ThemePalette, device_channel_badge_i18n_key,
+    DeviceConnectState, DevicePlatformKind, DeviceStatusIcon, DeviceStatusPresentation,
+    DeviceStatusTone, DeviceUiModel, DeviceVersionRelation, DevicesSnapshot, LocalDeviceViewModel,
+    NearbyDeviceViewModel, PairingSessionState, PairingSessionViewModel, PairingV3Recovery,
+    PairingV3UiError, PairingV3UiResult, SettingsPatch, ThemePalette,
+    resolve_device_preferred_channel_detail_i18n_key, resolve_local_cloud_status_presentation,
+    resolve_peer_status_presentation,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -63,11 +65,12 @@ pub use pairing_code::{
 pub use token_overlay::{ActiveTokenPopupStack, build_token_popup_stack, token_popup_signature};
 
 use cards::{
-    build_device_info_section, build_incompatible_section, build_local_device_row_card,
-    build_nearby_device_row_card, build_nearby_refresh_button, build_not_found_nearby_card,
-    build_offline_devices_toggle, build_paired_device_row_card, build_searching_nearby_card,
-    build_sync_control_section, circle_icon_action_button, device_card_container,
-    device_name_and_os_column, device_platform_badge, device_section_header, format_platform_os,
+    build_device_info_section, build_incompatible_section, build_local_cloud_sync_control_section,
+    build_local_device_row_card, build_nearby_device_row_card, build_nearby_refresh_button,
+    build_not_found_nearby_card, build_offline_devices_toggle, build_paired_device_row_card,
+    build_searching_nearby_card, build_sync_control_section, circle_icon_action_button,
+    device_card_container, device_name_and_os_column, device_platform_badge, device_section_header,
+    format_platform_os,
 };
 
 // ============================================================================
@@ -102,7 +105,17 @@ pub fn build_devices_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     ));
 
     // Local device leading row (`LocalDeviceRow.kt`)
-    list.append(&build_local_device_row_card(ctrl, &snapshot.local_device));
+    {
+        let c = ctrl.clone();
+        list.append(&build_local_device_row_card(
+            ctrl,
+            &snapshot.local_device,
+            true,
+            Some(Box::new(move || {
+                c.navigate(MainWindowRoute::LocalDeviceDetail, None);
+            })),
+        ));
+    }
 
     // Online paired devices
     for dev in &snapshot.online_devices {
@@ -166,6 +179,57 @@ pub fn build_devices_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
 }
 
 // ============================================================================
+// Local Device Detail Page
+// ============================================================================
+
+pub fn build_local_device_detail_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 24);
+    root.set_hexpand(true);
+    root.set_vexpand(false);
+    root.set_valign(gtk4::Align::Start);
+
+    let local_opt = ctrl
+        .stores
+        .devices
+        .borrow()
+        .snapshot()
+        .map(|snap| snap.local_device.clone());
+    let Some(local) = local_opt else {
+        return root.upcast();
+    };
+
+    root.append(&build_local_device_row_card(ctrl, &local, false, None));
+
+    if local.cloud_entitled {
+        root.append(&build_local_cloud_sync_control_section(ctrl, &local));
+    }
+
+    let unknown = ctrl.translate("unknown");
+    let rows = vec![
+        (ctrl.translate("device_name"), local.device_name.clone()),
+        (ctrl.translate("user_name"), local.user_name.clone()),
+        (ctrl.translate("app_version"), local.app_version.clone()),
+        (ctrl.translate("device_id"), local.device_id.clone()),
+        (
+            ctrl.translate("os"),
+            format_platform_os(&local.platform_display_name, &local.platform_version),
+        ),
+        (ctrl.translate("arch"), local.arch.clone()),
+        (
+            ctrl.translate("port"),
+            if local.port == 0 {
+                unknown
+            } else {
+                local.port.to_string()
+            },
+        ),
+    ];
+    root.append(&build_device_info_section(ctrl, &rows));
+
+    root.upcast()
+}
+
+// ============================================================================
 // Device Detail Page (`DeviceDetailContentView.kt` 1:1)
 // ============================================================================
 
@@ -196,11 +260,11 @@ pub fn build_device_detail_page(
     // 3. SyncControlSection
     root.append(&build_sync_control_section(ctrl, &dev));
 
-    // 4. DeviceInfoSection (sync channel + LAN-paired or pure-cloud peer rows)
+    // 4. DeviceInfoSection (preferred active sync channel + LAN-paired or pure-cloud peer rows)
     let unknown = ctrl.translate("unknown");
     let mut rows = vec![(
         ctrl.translate("device_sync_channel"),
-        ctrl.translate(device_channel_badge_i18n_key(dev.channel_badge())),
+        ctrl.translate(resolve_device_preferred_channel_detail_i18n_key(&dev)),
     )];
     if let Some(lan) = &dev.lan {
         rows.extend([

@@ -103,6 +103,7 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
     case changeLog
 
     // Devices sub-pages
+    case localDeviceDetail
     case deviceDetail(String)
     case nearbyDeviceDetail(String)
 
@@ -136,6 +137,7 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
         case .share: return "share"
         case .about: return "about"
         case .changeLog: return "change_log"
+        case .localDeviceDetail: return "current_device"
         case .deviceDetail: return "device_detail"
         case .nearbyDeviceDetail: return "nearby_device_detail"
         case .appearanceSettings: return "appearance_settings"
@@ -155,7 +157,7 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
     /// Root sidebar destination highlighted for this route (matching Kotlin `getRootRouteName`).
     public var sidebarRoot: MainWindowRoute {
         switch self {
-        case .deviceDetail, .nearbyDeviceDetail:
+        case .localDeviceDetail, .deviceDetail, .nearbyDeviceDetail:
             return .devices
         case .appearanceSettings, .pasteboardSettings, .sourceControl, .networkSettings, .storageSettings:
             return .settings

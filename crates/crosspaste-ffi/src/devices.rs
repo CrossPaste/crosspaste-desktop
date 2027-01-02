@@ -35,6 +35,23 @@ impl From<ui::DevicePlatformKind> for DevicePlatformKind {
     }
 }
 
+impl From<DevicePlatformKind> for ui::DevicePlatformKind {
+    fn from(kind: DevicePlatformKind) -> Self {
+        match kind {
+            DevicePlatformKind::Windows => Self::Windows,
+            DevicePlatformKind::Macos => Self::Macos,
+            DevicePlatformKind::Linux => Self::Linux,
+            DevicePlatformKind::Iphone => Self::Iphone,
+            DevicePlatformKind::IphoneDuo => Self::IphoneDuo,
+            DevicePlatformKind::Ipad => Self::Ipad,
+            DevicePlatformKind::Android => Self::Android,
+            DevicePlatformKind::Harmony => Self::Harmony,
+            DevicePlatformKind::ChromeExtension => Self::ChromeExtension,
+            DevicePlatformKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DeviceConnectState {
     Connecting,
@@ -58,6 +75,19 @@ impl From<ui::DeviceConnectState> for DeviceConnectState {
     }
 }
 
+impl From<DeviceConnectState> for ui::DeviceConnectState {
+    fn from(state: DeviceConnectState) -> Self {
+        match state {
+            DeviceConnectState::Connecting => Self::Connecting,
+            DeviceConnectState::Connected => Self::Connected,
+            DeviceConnectState::Disconnected => Self::Disconnected,
+            DeviceConnectState::Unmatched => Self::Unmatched,
+            DeviceConnectState::Unverified => Self::Unverified,
+            DeviceConnectState::Incompatible => Self::Incompatible,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DeviceVersionRelation {
     EqualTo,
@@ -71,6 +101,122 @@ impl From<ui::DeviceVersionRelation> for DeviceVersionRelation {
             ui::DeviceVersionRelation::EqualTo => Self::EqualTo,
             ui::DeviceVersionRelation::LowerThan => Self::LowerThan,
             ui::DeviceVersionRelation::HigherThan => Self::HigherThan,
+        }
+    }
+}
+
+impl From<DeviceVersionRelation> for ui::DeviceVersionRelation {
+    fn from(rel: DeviceVersionRelation) -> Self {
+        match rel {
+            DeviceVersionRelation::EqualTo => Self::EqualTo,
+            DeviceVersionRelation::LowerThan => Self::LowerThan,
+            DeviceVersionRelation::HigherThan => Self::HigherThan,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CloudLinkState {
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+impl From<ui::CloudLinkState> for CloudLinkState {
+    fn from(state: ui::CloudLinkState) -> Self {
+        match state {
+            ui::CloudLinkState::Disconnected => Self::Disconnected,
+            ui::CloudLinkState::Connecting => Self::Connecting,
+            ui::CloudLinkState::Connected => Self::Connected,
+        }
+    }
+}
+
+impl From<CloudLinkState> for ui::CloudLinkState {
+    fn from(state: CloudLinkState) -> Self {
+        match state {
+            CloudLinkState::Disconnected => Self::Disconnected,
+            CloudLinkState::Connecting => Self::Connecting,
+            CloudLinkState::Connected => Self::Connected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DeviceStatusTone {
+    Success,
+    Info,
+    Primary,
+    Warning,
+    Error,
+    Neutral,
+}
+
+impl From<ui::DeviceStatusTone> for DeviceStatusTone {
+    fn from(tone: ui::DeviceStatusTone) -> Self {
+        match tone {
+            ui::DeviceStatusTone::Success => Self::Success,
+            ui::DeviceStatusTone::Info => Self::Info,
+            ui::DeviceStatusTone::Primary => Self::Primary,
+            ui::DeviceStatusTone::Warning => Self::Warning,
+            ui::DeviceStatusTone::Error => Self::Error,
+            ui::DeviceStatusTone::Neutral => Self::Neutral,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DeviceStatusIcon {
+    SyncAlt,
+    ArrowForward,
+    ArrowBack,
+    Pause,
+    Autorenew,
+    LinkOff,
+    Cloud,
+    Warning,
+    Shield,
+    Close,
+}
+
+impl From<ui::DeviceStatusIcon> for DeviceStatusIcon {
+    fn from(icon: ui::DeviceStatusIcon) -> Self {
+        match icon {
+            ui::DeviceStatusIcon::SyncAlt => Self::SyncAlt,
+            ui::DeviceStatusIcon::ArrowForward => Self::ArrowForward,
+            ui::DeviceStatusIcon::ArrowBack => Self::ArrowBack,
+            ui::DeviceStatusIcon::Pause => Self::Pause,
+            ui::DeviceStatusIcon::Autorenew => Self::Autorenew,
+            ui::DeviceStatusIcon::LinkOff => Self::LinkOff,
+            ui::DeviceStatusIcon::Cloud => Self::Cloud,
+            ui::DeviceStatusIcon::Warning => Self::Warning,
+            ui::DeviceStatusIcon::Shield => Self::Shield,
+            ui::DeviceStatusIcon::Close => Self::Close,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeviceStatusPresentation {
+    pub platform_icon_tone: DeviceStatusTone,
+    pub tag_tone: DeviceStatusTone,
+    pub solid_fill: bool,
+    pub icon: DeviceStatusIcon,
+    pub label_key: String,
+    pub tooltip_status_key: String,
+    pub tooltip_channel_key: Option<String>,
+}
+
+impl From<ui::DeviceStatusPresentation> for DeviceStatusPresentation {
+    fn from(p: ui::DeviceStatusPresentation) -> Self {
+        Self {
+            platform_icon_tone: p.platform_icon_tone.into(),
+            tag_tone: p.tag_tone.into(),
+            solid_fill: p.solid_fill,
+            icon: p.icon.into(),
+            label_key: p.label_key,
+            tooltip_status_key: p.tooltip_status_key,
+            tooltip_channel_key: p.tooltip_channel_key,
         }
     }
 }
@@ -159,6 +305,10 @@ pub struct LocalDeviceViewModel {
     pub platform_version: String,
     pub arch: String,
     pub port: u16,
+    pub cloud_entitled: bool,
+    pub cloud_link_state: CloudLinkState,
+    pub cloud_allow_send: bool,
+    pub cloud_allow_receive: bool,
 }
 
 impl From<ui::LocalDeviceViewModel> for LocalDeviceViewModel {
@@ -174,6 +324,31 @@ impl From<ui::LocalDeviceViewModel> for LocalDeviceViewModel {
             platform_version: d.platform_version,
             arch: d.arch,
             port: d.port,
+            cloud_entitled: d.cloud_entitled,
+            cloud_link_state: d.cloud_link_state.into(),
+            cloud_allow_send: d.cloud_allow_send,
+            cloud_allow_receive: d.cloud_allow_receive,
+        }
+    }
+}
+
+impl From<LocalDeviceViewModel> for ui::LocalDeviceViewModel {
+    fn from(d: LocalDeviceViewModel) -> Self {
+        Self {
+            app_instance_id: d.app_instance_id,
+            device_name: d.device_name,
+            user_name: d.user_name,
+            app_version: d.app_version,
+            device_id: d.device_id,
+            platform_kind: d.platform_kind.into(),
+            platform_display_name: d.platform_display_name,
+            platform_version: d.platform_version,
+            arch: d.arch,
+            port: d.port,
+            cloud_entitled: d.cloud_entitled,
+            cloud_link_state: d.cloud_link_state.into(),
+            cloud_allow_send: d.cloud_allow_send,
+            cloud_allow_receive: d.cloud_allow_receive,
         }
     }
 }
@@ -263,6 +438,22 @@ impl From<ui::DeviceLanInfo> for DeviceLanInfo {
     }
 }
 
+impl From<DeviceLanInfo> for ui::DeviceLanInfo {
+    fn from(lan: DeviceLanInfo) -> Self {
+        Self {
+            user_name: lan.user_name,
+            app_version: lan.app_version,
+            connect_host_address: lan.connect_host_address,
+            port: lan.port,
+            connect_state: lan.connect_state.into(),
+            allow_send: lan.allow_send,
+            allow_receive: lan.allow_receive,
+            version_relation: lan.version_relation.into(),
+            is_legacy_transport: lan.is_legacy_transport,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DeviceCloudInfo {
     pub cloud_device_id: String,
@@ -273,6 +464,17 @@ pub struct DeviceCloudInfo {
 
 impl From<ui::DeviceCloudInfo> for DeviceCloudInfo {
     fn from(cloud: ui::DeviceCloudInfo) -> Self {
+        Self {
+            cloud_device_id: cloud.cloud_device_id,
+            last_seen_at: cloud.last_seen_at,
+            is_owner: cloud.is_owner,
+            allow_receive: cloud.allow_receive,
+        }
+    }
+}
+
+impl From<DeviceCloudInfo> for ui::DeviceCloudInfo {
+    fn from(cloud: DeviceCloudInfo) -> Self {
         Self {
             cloud_device_id: cloud.cloud_device_id,
             last_seen_at: cloud.last_seen_at,
@@ -305,6 +507,30 @@ pub struct DeviceUiModel {
 
 impl From<ui::DeviceUiModel> for DeviceUiModel {
     fn from(d: ui::DeviceUiModel) -> Self {
+        Self {
+            app_instance_id: d.app_instance_id,
+            device_id: d.device_id,
+            device_name: d.device_name,
+            note_name: d.note_name,
+            display_name: d.display_name,
+            platform_kind: d.platform_kind.into(),
+            platform_display_name: d.platform_display_name,
+            platform_version: d.platform_version,
+            arch: d.arch,
+            channel: d.channel.into(),
+            online: d.online,
+            lan_online: d.lan_online,
+            cloud_online: d.cloud_online,
+            allow_send: d.allow_send,
+            allow_receive: d.allow_receive,
+            lan: d.lan.map(Into::into),
+            cloud: d.cloud.map(Into::into),
+        }
+    }
+}
+
+impl From<DeviceUiModel> for ui::DeviceUiModel {
+    fn from(d: DeviceUiModel) -> Self {
         Self {
             app_instance_id: d.app_instance_id,
             device_id: d.device_id,
@@ -729,4 +955,32 @@ pub fn resolve_device_channel_badge(
 #[uniffi::export]
 pub fn device_channel_badge_i18n_key(badge: DeviceChannelBadgeKind) -> String {
     ui::device_channel_badge_i18n_key(badge.into()).to_owned()
+}
+
+#[uniffi::export]
+pub fn resolve_device_preferred_channel_detail_i18n_key(device: DeviceUiModel) -> String {
+    ui::resolve_device_preferred_channel_detail_i18n_key(&device.into()).to_owned()
+}
+
+#[uniffi::export]
+pub fn resolve_peer_status_presentation(
+    device: DeviceUiModel,
+    connecting: bool,
+    local_cloud_allow_send: bool,
+    local_cloud_allow_receive: bool,
+) -> DeviceStatusPresentation {
+    ui::resolve_peer_status_presentation(
+        &device.into(),
+        connecting,
+        local_cloud_allow_send,
+        local_cloud_allow_receive,
+    )
+    .into()
+}
+
+#[uniffi::export]
+pub fn resolve_local_cloud_status_presentation(
+    local: LocalDeviceViewModel,
+) -> Option<DeviceStatusPresentation> {
+    ui::resolve_local_cloud_status_presentation(&local.into()).map(Into::into)
 }

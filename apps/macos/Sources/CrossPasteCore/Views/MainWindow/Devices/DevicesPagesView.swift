@@ -44,9 +44,10 @@ public struct DevicesPageView: View {
                     // Local device leading row (`LocalDeviceRow.kt`)
                     LocalDeviceRowCard(
                         localeStore: localeStore,
-                        localDevice: snapshot.localDevice
+                        localDevice: snapshot.localDevice,
+                        isClickable: true
                     ) {
-                        devicesStore.activeDialog = .currentDevice
+                        router.navigate(to: .localDeviceDetail)
                     }
 
                     // Online paired devices
@@ -162,6 +163,66 @@ struct BlockedDeviceRowCard: View {
     }
 }
 
+// MARK: - Local Device Detail Page
+
+public struct LocalDeviceDetailPageView: View {
+    @ObservedObject public var localeStore: LocaleStore
+    @ObservedObject public var devicesStore: DevicesStore
+    @ObservedObject public var settingsStore: SettingsStore
+
+    public init(
+        localeStore: LocaleStore,
+        devicesStore: DevicesStore,
+        settingsStore: SettingsStore
+    ) {
+        self.localeStore = localeStore
+        self.devicesStore = devicesStore
+        self.settingsStore = settingsStore
+    }
+
+    public var body: some View {
+        let localDevice = devicesStore.snapshot.localDevice
+        MainWindowScrollView {
+            VStack(alignment: .leading, spacing: CrossPasteUISize.xLarge) {
+                LocalDeviceRowCard(
+                    localeStore: localeStore,
+                    localDevice: localDevice,
+                    isClickable: false,
+                    onClick: nil
+                )
+
+                if localDevice.cloudEntitled {
+                    LocalCloudSyncControlSection(
+                        localeStore: localeStore,
+                        localDevice: localDevice,
+                        settingsStore: settingsStore
+                    )
+                }
+
+                DeviceInfoSection(
+                    localeStore: localeStore,
+                    rows: localInfoRows(for: localDevice)
+                )
+            }
+            .padding(.horizontal, CrossPasteUISize.medium)
+            .padding(.bottom, CrossPasteUISize.medium)
+        }
+    }
+
+    private func localInfoRows(for localDevice: LocalDeviceViewModel) -> [(String, String)] {
+        let unknown = localeStore.t("unknown")
+        return [
+            (localeStore.t("device_name"), localDevice.deviceName),
+            (localeStore.t("user_name"), localDevice.userName),
+            (localeStore.t("app_version"), localDevice.appVersion),
+            (localeStore.t("device_id"), localDevice.deviceId),
+            (localeStore.t("os"), "\(localDevice.platformDisplayName) \(localDevice.platformVersion)"),
+            (localeStore.t("arch"), localDevice.arch),
+            (localeStore.t("port"), localDevice.port == 0 ? unknown : String(localDevice.port)),
+        ]
+    }
+}
+
 // MARK: - Device Detail Page (`DeviceDetailContentView.kt` 1:1 parity)
 
 public struct DeviceDetailPageView: View {
@@ -237,11 +298,9 @@ public struct DeviceDetailPageView: View {
 
     private func pairedInfoRows(for device: DeviceUiModel) -> [(String, String)] {
         let unknown = localeStore.t("unknown")
-        let channelBadge = resolveDeviceChannelBadge(
-            channel: device.channel,
-            cloudOnline: device.cloudOnline
+        let channelLabel = localeStore.t(
+            resolveDevicePreferredChannelDetailI18nKey(device: device)
         )
-        let channelLabel = localeStore.t(deviceChannelBadgeI18nKey(badge: channelBadge))
         guard let lan = device.lan else {
             var rows: [(String, String)] = [
                 (localeStore.t("device_sync_channel"), channelLabel),

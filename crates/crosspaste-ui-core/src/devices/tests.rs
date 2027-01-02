@@ -684,6 +684,8 @@ fn merge_device_ui_models_handles_lan_cloud_dual_self_exclusion_and_presence() {
         devices: vec![dual_cloud, cloud_only, current_cloud],
         link_state: CloudLinkState::Connected,
         presence: HashSet::from(["dual-peer".to_owned(), "cloud-peer".to_owned()]),
+        signed_in: true,
+        has_cloud_entitlement: true,
     };
 
     let merged = merge_device_ui_models(
@@ -818,6 +820,10 @@ fn sticky_groups_and_origin_resolution_work_for_cloud_and_dual_models() {
         platform_version: "15.0".into(),
         arch: "arm64".into(),
         port: 13129,
+        cloud_entitled: false,
+        cloud_link_state: CloudLinkState::Disconnected,
+        cloud_allow_send: true,
+        cloud_allow_receive: true,
     };
     let all = vec![cloud_online, dual_cloud_up_lan_down];
     assert_eq!(
@@ -955,6 +961,8 @@ fn cloud_extension_device_maps_icon_cloud_badge_hides_allow_send_and_keeps_allow
         devices: vec![ext_cloud.clone()],
         link_state: CloudLinkState::Connected,
         presence: HashSet::from(["ext-cloud-1".to_owned()]),
+        signed_in: true,
+        has_cloud_entitlement: true,
     };
 
     let merged_online = merge_device_ui_models(&[], &online_state, "local-mac", "local-dev");
@@ -978,6 +986,8 @@ fn cloud_extension_device_maps_icon_cloud_badge_hides_allow_send_and_keeps_allow
         devices: vec![ext_cloud],
         link_state: CloudLinkState::Connected,
         presence: HashSet::new(),
+        signed_in: true,
+        has_cloud_entitlement: true,
     };
     let merged_offline = merge_device_ui_models(&[], &offline_state, "local-mac", "local-dev");
     let dev_off = &merged_offline[0];
@@ -989,4 +999,143 @@ fn cloud_extension_device_maps_icon_cloud_badge_hides_allow_send_and_keeps_allow
     assert!(!dev_off.online);
     assert!(!dev_off.show_allow_send_control());
     assert!(!dev_off.allow_receive);
+}
+
+#[test]
+fn unified_status_pill_prioritizes_lan_and_tracks_local_cloud_send_receive() {
+    let dual_both_online = DeviceUiModel {
+        app_instance_id: "dual-1".into(),
+        device_id: "d-dual".into(),
+        device_name: "iPhone".into(),
+        note_name: None,
+        display_name: "iPhone".into(),
+        platform_kind: DevicePlatformKind::Iphone,
+        platform_display_name: "iOS".into(),
+        platform_version: "18.2".into(),
+        arch: "arm64".into(),
+        channel: DeviceTransportChannel::Dual,
+        online: true,
+        lan_online: true,
+        cloud_online: true,
+        allow_send: true,
+        allow_receive: true,
+        lan: Some(DeviceLanInfo {
+            user_name: "u".into(),
+            app_version: "3.0.2".into(),
+            connect_host_address: Some("192.168.1.42".into()),
+            port: 13129,
+            connect_state: DeviceConnectState::Connected,
+            allow_send: true,
+            allow_receive: true,
+            version_relation: DeviceVersionRelation::EqualTo,
+            is_legacy_transport: false,
+        }),
+        cloud: Some(DeviceCloudInfo {
+            cloud_device_id: "cd-1".into(),
+            last_seen_at: 100,
+            is_owner: false,
+            allow_receive: true,
+        }),
+    };
+
+    // Dual device with LAN online prioritizes LAN over Cloud (never shows "Dual Channel")
+    // and ignores local cloud send/receive toggles while active over LAN.
+    let pres_lan = resolve_peer_status_presentation(&dual_both_online, false, false, false);
+    assert_eq!(pres_lan.tag_tone, DeviceStatusTone::Success);
+    assert_eq!(pres_lan.icon, DeviceStatusIcon::SyncAlt);
+    assert_eq!(pres_lan.label_key, "device_channel_lan");
+    assert_eq!(pres_lan.tooltip_status_key, "sync_status_synced");
+    assert_eq!(
+        resolve_device_preferred_channel_detail_i18n_key(&dual_both_online),
+        "device_channel_lan_direct"
+    );
+
+    // When LAN drops and Cloud stays online, falls back to Cloud label and respects local cloud toggles.
+    let mut dual_cloud_fallback = dual_both_online.clone();
+    dual_cloud_fallback.lan_online = false;
+    dual_cloud_fallback.lan.as_mut().unwrap().connect_state = DeviceConnectState::Disconnected;
+    let pres_cloud_recv =
+        resolve_peer_status_presentation(&dual_cloud_fallback, false, false, true);
+    assert_eq!(pres_cloud_recv.tag_tone, DeviceStatusTone::Info);
+    assert_eq!(pres_cloud_recv.icon, DeviceStatusIcon::ArrowBack);
+    assert_eq!(pres_cloud_recv.label_key, "device_channel_cloud");
+    assert_eq!(
+        pres_cloud_recv.tooltip_status_key,
+        "sync_status_incoming_only"
+    );
+    assert_eq!(
+        resolve_device_preferred_channel_detail_i18n_key(&dual_cloud_fallback),
+        "device_channel_cloud"
+    );
+
+    // Pure cloud offline keeps explicit "Offline" status text with Cloud icon.
+    let mut pure_cloud_off = dual_cloud_fallback.clone();
+    pure_cloud_off.channel = DeviceTransportChannel::Cloud;
+    pure_cloud_off.lan = None;
+    pure_cloud_off.online = false;
+    pure_cloud_off.cloud_online = false;
+    let pres_off = resolve_peer_status_presentation(&pure_cloud_off, false, true, true);
+    assert_eq!(pres_off.tag_tone, DeviceStatusTone::Error);
+    assert_eq!(pres_off.icon, DeviceStatusIcon::Cloud);
+    assert_eq!(pres_off.label_key, "sync_status_disconnected");
+    assert_eq!(
+        pres_off.tooltip_channel_key.as_deref(),
+        Some("device_channel_cloud")
+    );
+
+    // Non-online LAN states preserve explicit status text.
+    let mut unverified = dual_both_online.clone();
+    unverified.online = false;
+    unverified.lan_online = false;
+    unverified.cloud_online = false;
+    unverified.lan.as_mut().unwrap().connect_state = DeviceConnectState::Unverified;
+    let pres_unverified = resolve_peer_status_presentation(&unverified, false, true, true);
+    assert_eq!(pres_unverified.platform_icon_tone, DeviceStatusTone::Info);
+    assert_eq!(pres_unverified.tag_tone, DeviceStatusTone::Warning);
+    assert_eq!(pres_unverified.icon, DeviceStatusIcon::Shield);
+    assert_eq!(pres_unverified.label_key, "sync_status_unverified");
+
+    // Local device cloud pill mirrors the exact same grammar.
+    let mut local = LocalDeviceViewModel {
+        app_instance_id: "local".into(),
+        device_name: "Mac".into(),
+        user_name: "u".into(),
+        app_version: "3.0.2".into(),
+        device_id: "d-local".into(),
+        platform_kind: DevicePlatformKind::Macos,
+        platform_display_name: "macOS".into(),
+        platform_version: "15".into(),
+        arch: "aarch64".into(),
+        port: 13129,
+        cloud_entitled: false,
+        cloud_link_state: CloudLinkState::Connected,
+        cloud_allow_send: true,
+        cloud_allow_receive: true,
+    };
+    assert!(resolve_local_cloud_status_presentation(&local).is_none());
+
+    local.cloud_entitled = true;
+    let p_both = resolve_local_cloud_status_presentation(&local).unwrap();
+    assert_eq!(p_both.tag_tone, DeviceStatusTone::Success);
+    assert_eq!(p_both.icon, DeviceStatusIcon::SyncAlt);
+    assert_eq!(p_both.label_key, "device_channel_cloud");
+
+    local.cloud_allow_send = false;
+    let p_recv_only = resolve_local_cloud_status_presentation(&local).unwrap();
+    assert_eq!(p_recv_only.tag_tone, DeviceStatusTone::Info);
+    assert_eq!(p_recv_only.icon, DeviceStatusIcon::ArrowBack);
+    assert_eq!(p_recv_only.label_key, "device_channel_cloud");
+
+    local.cloud_allow_receive = false;
+    let p_paused = resolve_local_cloud_status_presentation(&local).unwrap();
+    assert_eq!(p_paused.tag_tone, DeviceStatusTone::Neutral);
+    assert_eq!(p_paused.icon, DeviceStatusIcon::Pause);
+    assert_eq!(p_paused.label_key, "device_channel_cloud");
+
+    local.cloud_allow_send = true;
+    local.cloud_link_state = CloudLinkState::Connecting;
+    let p_conn = resolve_local_cloud_status_presentation(&local).unwrap();
+    assert_eq!(p_conn.tag_tone, DeviceStatusTone::Primary);
+    assert!(p_conn.solid_fill);
+    assert_eq!(p_conn.label_key, "sync_status_connecting");
 }

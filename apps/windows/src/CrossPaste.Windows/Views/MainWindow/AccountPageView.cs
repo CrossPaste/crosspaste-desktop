@@ -820,6 +820,8 @@ internal sealed partial class AccountPageView : Grid
     {
         var entitled = snapshot.HasCloudEntitlement;
         var cloudActive = entitled && settings.EnableCloudSync;
+        var cloudSendActive = cloudActive && settings.CloudAllowSend;
+        var cloudReceiveActive = cloudActive && settings.CloudAllowReceive;
 
         var panel = new StackPanel { Orientation = Orientation.Vertical };
 
@@ -835,12 +837,34 @@ internal sealed partial class AccountPageView : Grid
 
         panel.Children.Add(BuildRowDivider());
         panel.Children.Add(BuildCloudSwitchRow(
+            icon: CrossPasteIcon.ArrowForward,
+            iconColor: _palette.IconColors.Blue,
+            title: _localeStore.T("cloud_allow_send"),
+            subtitle: _localeStore.T("cloud_allow_send_desc"),
+            isOn: settings.CloudAllowSend,
+            isEnabled: cloudActive,
+            fontFamily: fontFamily,
+            onToggled: v => _settingsStore.Update(new SettingsPatch(CloudAllowSend: v))));
+
+        panel.Children.Add(BuildRowDivider());
+        panel.Children.Add(BuildCloudSwitchRow(
+            icon: CrossPasteIcon.ArrowBack,
+            iconColor: _palette.IconColors.Green,
+            title: _localeStore.T("cloud_allow_receive"),
+            subtitle: _localeStore.T("cloud_allow_receive_desc"),
+            isOn: settings.CloudAllowReceive,
+            isEnabled: cloudActive,
+            fontFamily: fontFamily,
+            onToggled: v => _settingsStore.Update(new SettingsPatch(CloudAllowReceive: v))));
+
+        panel.Children.Add(BuildRowDivider());
+        panel.Children.Add(BuildCloudSwitchRow(
             icon: CrossPasteIcon.Archive,
             iconColor: _palette.IconColors.Indigo,
             title: _localeStore.T("cloud_sync_always_backup"),
             subtitle: _localeStore.T("cloud_sync_always_backup_desc"),
             isOn: settings.EnableCloudHistoryBackup,
-            isEnabled: cloudActive,
+            isEnabled: cloudSendActive,
             fontFamily: fontFamily,
             onToggled: v => _settingsStore.Update(new SettingsPatch(EnableCloudHistoryBackup: v))));
 
@@ -851,7 +875,7 @@ internal sealed partial class AccountPageView : Grid
             title: _localeStore.T("cloud_sync_auto_download_original"),
             subtitle: _localeStore.T("cloud_sync_auto_download_original_desc"),
             isOn: settings.AutoDownloadCloudOriginalImage,
-            isEnabled: cloudActive,
+            isEnabled: cloudReceiveActive,
             fontFamily: fontFamily,
             onToggled: v => _settingsStore.Update(new SettingsPatch(AutoDownloadCloudOriginalImage: v))));
 
@@ -861,7 +885,7 @@ internal sealed partial class AccountPageView : Grid
                 settings.CloudAutoUploadMaxSizeMib,
                 SyncSettingsSpec.MinCloudAutoUploadMaxSizeMib,
                 SyncSettingsSpec.MaxCloudAutoUploadMaxSizeMib),
-            isEnabled: cloudActive,
+            isEnabled: cloudSendActive,
             fontFamily: fontFamily,
             onChanged: next => _settingsStore.Update(new SettingsPatch(CloudAutoUploadMaxSizeMib: next))));
 

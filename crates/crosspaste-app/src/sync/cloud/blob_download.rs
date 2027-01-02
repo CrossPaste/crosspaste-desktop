@@ -322,7 +322,12 @@ impl CloudBlobDownloadManager {
         let CloudSessionState::SignedIn { account_id, .. } = snapshot.state else {
             return;
         };
-        if !self.config_manager.current().sync.enable_cloud_sync {
+        if !self
+            .config_manager
+            .current()
+            .sync
+            .effective_cloud_allow_receive()
+        {
             return;
         }
         let candidates =
@@ -346,7 +351,12 @@ impl CloudBlobDownloadManager {
         let CloudSessionState::SignedIn { account_id, .. } = snapshot.state else {
             return None;
         };
-        if !self.config_manager.current().sync.enable_cloud_sync {
+        if !self
+            .config_manager
+            .current()
+            .sync
+            .effective_cloud_allow_receive()
+        {
             return None;
         }
         let this = Arc::clone(self);

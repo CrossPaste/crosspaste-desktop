@@ -37,6 +37,49 @@ struct IncompatibleDeviceSection: View {
     }
 }
 
+struct LocalCloudSyncControlSection: View {
+    @ObservedObject var localeStore: LocaleStore
+    let localDevice: LocalDeviceViewModel
+    @ObservedObject var settingsStore: SettingsStore
+    @Environment(\.crossPasteTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: CrossPasteUISize.small2X) {
+            DeviceSectionHeader(title: localeStore.t("sync_control")) { EmptyView() }
+
+            VStack(spacing: CrossPasteUISize.small2X) {
+                SyncControlSwitchRow(
+                    title: localeStore.t("cloud_allow_send"),
+                    subtitle: "CrossPaste Cloud",
+                    icon: .arrowForward,
+                    isOn: Binding(
+                        get: { localDevice.cloudAllowSend },
+                        set: { _ = settingsStore.update(SettingsPatch(cloudAllowSend: $0)) }
+                    )
+                )
+
+                SyncControlSwitchRow(
+                    title: localeStore.t("cloud_allow_receive"),
+                    subtitle: "CrossPaste Cloud",
+                    icon: .arrowBack,
+                    isOn: Binding(
+                        get: { localDevice.cloudAllowReceive },
+                        set: { _ = settingsStore.update(SettingsPatch(cloudAllowReceive: $0)) }
+                    )
+                )
+            }
+            .padding(.horizontal, CrossPasteUISize.medium)
+            .padding(.vertical, CrossPasteUISize.small2X)
+            .background(theme.sectionCardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.xLarge, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: CrossPasteUISize.xLarge, style: .continuous)
+                    .stroke(theme.sectionCardBorder, lineWidth: 1)
+            )
+        }
+    }
+}
+
 struct SyncControlSection: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var devicesStore: DevicesStore

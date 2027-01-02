@@ -141,6 +141,8 @@ public sealed class SettingsStore : IDisposable
         EnableAutoPullWriteClipboard: false,
         EnableRemoteShowPairingCode: true,
         EnableCloudSync: true,
+        CloudAllowSend: true,
+        CloudAllowReceive: true,
         EnableCloudHistoryBackup: false,
         AutoDownloadCloudOriginalImage: true,
         CloudAutoUploadMaxSizeMib: SyncSettingsSpec.DefaultCloudAutoUploadMaxSizeMib,
@@ -784,6 +786,28 @@ public sealed class SettingsStore : IDisposable
 
     private void ApplyOfflinePatch(SettingsPatch patch)
     {
+        var wasCloudSyncEnabled = _snapshot.EnableCloudSync;
+        var nextEnableCloudSync = patch.EnableCloudSync ?? _snapshot.EnableCloudSync;
+        var nextCloudAllowSend = patch.CloudAllowSend ?? _snapshot.CloudAllowSend;
+        var nextCloudAllowReceive = patch.CloudAllowReceive ?? _snapshot.CloudAllowReceive;
+        if (patch.EnableCloudSync == true
+            && !nextCloudAllowSend
+            && !nextCloudAllowReceive
+            && patch.CloudAllowSend is null
+            && patch.CloudAllowReceive is null)
+        {
+            nextCloudAllowSend = true;
+            nextCloudAllowReceive = true;
+        }
+        else if (patch.EnableCloudSync is null
+            && !wasCloudSyncEnabled
+            && (patch.CloudAllowSend == true || patch.CloudAllowReceive == true))
+        {
+            nextEnableCloudSync = true;
+            nextCloudAllowSend = patch.CloudAllowSend ?? false;
+            nextCloudAllowReceive = patch.CloudAllowReceive ?? false;
+        }
+
         var next = _snapshot with
         {
             Revision = _snapshot.Revision + 1,
@@ -832,7 +856,9 @@ public sealed class SettingsStore : IDisposable
             EnableAutoPastePull = patch.EnableAutoPastePull ?? _snapshot.EnableAutoPastePull,
             EnableAutoPullWriteClipboard = patch.EnableAutoPullWriteClipboard ?? _snapshot.EnableAutoPullWriteClipboard,
             EnableRemoteShowPairingCode = patch.EnableRemoteShowPairingCode ?? _snapshot.EnableRemoteShowPairingCode,
-            EnableCloudSync = patch.EnableCloudSync ?? _snapshot.EnableCloudSync,
+            EnableCloudSync = nextEnableCloudSync,
+            CloudAllowSend = nextCloudAllowSend,
+            CloudAllowReceive = nextCloudAllowReceive,
             EnableCloudHistoryBackup = patch.EnableCloudHistoryBackup ?? _snapshot.EnableCloudHistoryBackup,
             AutoDownloadCloudOriginalImage = patch.AutoDownloadCloudOriginalImage ?? _snapshot.AutoDownloadCloudOriginalImage,
             CloudAutoUploadMaxSizeMib = patch.CloudAutoUploadMaxSizeMib is long threshold
@@ -926,6 +952,8 @@ public sealed class SettingsStore : IDisposable
             && a.EnableAutoPullWriteClipboard == b.EnableAutoPullWriteClipboard
             && a.EnableRemoteShowPairingCode == b.EnableRemoteShowPairingCode
             && a.EnableCloudSync == b.EnableCloudSync
+            && a.CloudAllowSend == b.CloudAllowSend
+            && a.CloudAllowReceive == b.CloudAllowReceive
             && a.EnableCloudHistoryBackup == b.EnableCloudHistoryBackup
             && a.AutoDownloadCloudOriginalImage == b.AutoDownloadCloudOriginalImage
             && a.CloudAutoUploadMaxSizeMib == b.CloudAutoUploadMaxSizeMib
