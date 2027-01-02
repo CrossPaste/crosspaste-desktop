@@ -218,12 +218,10 @@ impl PastePullService {
         if !info.allow_receive {
             return Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
         }
-        if info.connect_state != sync_state::CONNECTED {
-            tracing::warn!(%peer, remote_id, "Live file pull peer is disconnected");
-            return Err(Code::SYNC_PASTE_ERROR);
-        }
         // Kotlin `FilePullService.pullFiles`: an extension has no HTTP server, so its files
-        // come whole over its WebSocket session.
+        // come whole over its WebSocket session. When the extension's authenticated WS session is
+        // already open, accept live pulls even while `SyncManager`'s async `SyncRuntimeInfoEntity`
+        // watcher is still transitioning `DISCONNECTED`/`CONNECTING` -> `CONNECTED`.
         let source = if info.platform.is_extension() {
             let Some(sessions) = self
                 .ws_sessions
@@ -233,12 +231,28 @@ impl PastePullService {
                 tracing::warn!(%peer, remote_id, "Live file pull has no WebSocket session");
                 return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
             };
+            if !matches!(
+                info.connect_state,
+                sync_state::CONNECTED | sync_state::CONNECTING | sync_state::DISCONNECTED
+            ) {
+                tracing::warn!(
+                    %peer,
+                    remote_id,
+                    connect_state = info.connect_state,
+                    "Live file pull extension peer is not in a connectable state"
+                );
+                return Err(Code::SYNC_PASTE_ERROR);
+            }
             let files = whole_files(&paste).map_err(|error| {
                 tracing::warn!(%peer, remote_id, error, "Extension files cannot be pulled whole");
                 Code::SYNC_PASTE_NOT_FOUND_RESOURCE
             })?;
             FileSource::WebSocket { sessions, files }
         } else {
+            if info.connect_state != sync_state::CONNECTED {
+                tracing::warn!(%peer, remote_id, "Live file pull peer is disconnected");
+                return Err(Code::SYNC_PASTE_ERROR);
+            }
             let (Some(host), Some(port)) = (
                 info.connect_host_address.filter(|host| !host.is_empty()),
                 u16::try_from(info.port).ok().filter(|&port| port != 0),

@@ -1,0 +1,341 @@
+{
+  "schema_version": 1,
+  "description": "CrossPaste Desktop binary/package size budgets and dependency bloat guardrails (calibrated against post-PR #5523/#5525 3.0.1 release builds).",
+  "defaults": {
+    "min_delta_bytes": 65536,
+    "warn_pct": 3.0,
+    "fail_pct": 5.0,
+    "warn_bytes": 524288,
+    "fail_bytes": 1048576
+  },
+  "dependency_guards": {
+    "thin_cli": {
+      "package": "crosspaste-cli",
+      "manifest_path": "crates/crosspaste-cli/Cargo.toml",
+      "no_default_features": true,
+      "forbidden_packages": [
+        "crosspaste-app",
+        "crosspaste-storage",
+        "crosspaste-ui-core",
+        "crosspaste-crypto",
+        "crosspaste-platform",
+        "crosspaste-mcp",
+        "crosspaste-plugin",
+        "rusqlite",
+        "libsqlite3-sys",
+        "aws-lc-sys",
+        "axum",
+        "reqwest",
+        "mdns-sd",
+        "libwebp-sys",
+        "html5ever",
+        "scraper",
+        "icu_segmenter"
+      ]
+    },
+    "workspace_bloat": {
+      "packages": [
+        "crosspaste-core",
+        "crosspaste-app",
+        "crosspaste-ffi",
+        "crosspaste-ui-core",
+        "crosspaste-linux"
+      ],
+      "forbidden_packages": [
+        "brotli",
+        "brotli-decompressor",
+        "zopfli"
+      ],
+      "forbidden_features": {
+        "icu_segmenter": [
+          "auto",
+          "lstm"
+        ],
+        "reqwest": [
+          "brotli"
+        ],
+        "zip": [
+          "deflate-zopfli",
+          "deflate-flate2-zlib"
+        ]
+      }
+    },
+    "ffi_crate_types": {
+      "package": "crosspaste-ffi",
+      "forbidden_crate_types": [
+        "lib",
+        "rlib"
+      ]
+    }
+  },
+  "profiles": {
+    "macos-arm64": {
+      "crosspaste": {
+        "metric": "stripped_bytes",
+        "baseline_bytes": 1719664,
+        "warn_bytes": 2097152,
+        "max_bytes": 2621440,
+        "forbidden_crates": [
+          "crosspaste_app",
+          "crosspaste_storage",
+          "libsqlite3",
+          "aws-lc-sys",
+          "libwebp",
+          "brotli",
+          "zopfli"
+        ],
+        "forbidden_symbol_patterns": [
+          "icu_segmenter::lstm",
+          "icu_segmenter::complex::lstm",
+          "SegmenterLstm",
+          "crosspaste_app::"
+        ]
+      },
+      "crosspaste-cli": {
+        "metric": "stripped_bytes",
+        "baseline_bytes": 1719664,
+        "warn_bytes": 2097152,
+        "max_bytes": 2621440,
+        "forbidden_crates": [
+          "crosspaste_app",
+          "crosspaste_storage",
+          "libsqlite3",
+          "aws-lc-sys",
+          "libwebp",
+          "brotli",
+          "zopfli"
+        ],
+        "forbidden_symbol_patterns": [
+          "icu_segmenter::lstm",
+          "icu_segmenter::complex::lstm",
+          "SegmenterLstm",
+          "crosspaste_app::"
+        ]
+      },
+      "libcrosspaste_ffi.dylib": {
+        "metric": "stripped_bytes",
+        "baseline_bytes": 18284544,
+        "warn_bytes": 20971520,
+        "max_bytes": 23068672,
+        "forbidden_crates": [
+          "brotli",
+          "zopfli"
+        ]
+      },
+      "libcrosspaste_ffi.a": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 37399000,
+        "warn_bytes": 40894464,
+        "max_bytes": 44040192
+      },
+      "CrossPaste": {
+        "metric": "stripped_bytes",
+        "baseline_bytes": 24916400,
+        "warn_bytes": 27262976,
+        "max_bytes": 29360128,
+        "forbidden_crates": [
+          "brotli",
+          "zopfli"
+        ]
+      },
+      "macos-arm64-dmg": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 11279546,
+        "warn_bytes": 12582912,
+        "max_bytes": 13631488
+      },
+      "macos-arm64-zip": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 15019701,
+        "warn_bytes": 16252928,
+        "max_bytes": 17825792
+      }
+    },
+    "macos-universal": {
+      "macos-universal-dmg": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 22559092,
+        "warn_bytes": 25165824,
+        "max_bytes": 27262976
+      },
+      "macos-universal-zip": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 30039402,
+        "warn_bytes": 33554432,
+        "max_bytes": 36700160
+      }
+    },
+    "linux-arm64": {
+      "crosspaste": {
+        "metric": "stripped_bytes",
+        "baseline_bytes": 1775160,
+        "warn_bytes": 2097152,
+        "max_bytes": 2621440,
+        "forbidden_crates": [
+          "crosspaste_app",
+          "crosspaste_storage",
+          "libsqlite3",
+          "aws-lc-sys",
+          "libwebp",
+          "brotli",
+          "zopfli"
+        ],
+        "forbidden_symbol_patterns": [
+          "icu_segmenter::lstm",
+          "icu_segmenter::complex::lstm",
+          "SegmenterLstm",
+          "crosspaste_app::"
+        ]
+      },
+      "crosspaste-standalone": {
+        "metric": "stripped_bytes",
+        "baseline_bytes": 19438424,
+        "warn_bytes": 20971520,
+        "max_bytes": 23068672,
+        "forbidden_crates": [
+          "brotli",
+          "zopfli"
+        ]
+      },
+      "crosspaste-linux": {
+        "metric": "stripped_bytes",
+        "baseline_bytes": 24621016,
+        "warn_bytes": 26738688,
+        "max_bytes": 28835840,
+        "forbidden_crates": [
+          "brotli",
+          "zopfli"
+        ]
+      },
+      "linux-arm64-rpm": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 11127510,
+        "warn_bytes": 12058624,
+        "max_bytes": 13107200
+      },
+      "linux-arm64-deb": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 11064256,
+        "warn_bytes": 12058624,
+        "max_bytes": 13107200
+      },
+      "linux-arm64-appimage": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 40241672,
+        "warn_bytes": 42991616,
+        "max_bytes": 45088768
+      },
+      "linux-arm64-tar.gz": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 22807446,
+        "warn_bytes": 24641536,
+        "max_bytes": 26214400
+      }
+    },
+    "linux-x86_64": {
+      "crosspaste": {
+        "metric": "stripped_bytes",
+        "baseline_bytes": 1950000,
+        "warn_bytes": 2359296,
+        "max_bytes": 2883584,
+        "forbidden_crates": [
+          "crosspaste_app",
+          "crosspaste_storage",
+          "libsqlite3",
+          "aws-lc-sys",
+          "libwebp",
+          "brotli",
+          "zopfli"
+        ],
+        "forbidden_symbol_patterns": [
+          "icu_segmenter::lstm",
+          "icu_segmenter::complex::lstm",
+          "SegmenterLstm",
+          "crosspaste_app::"
+        ]
+      },
+      "crosspaste-standalone": {
+        "metric": "stripped_bytes",
+        "baseline_bytes": 21000000,
+        "warn_bytes": 23068672,
+        "max_bytes": 25165824,
+        "forbidden_crates": [
+          "brotli",
+          "zopfli"
+        ]
+      },
+      "crosspaste-linux": {
+        "metric": "stripped_bytes",
+        "baseline_bytes": 26500000,
+        "warn_bytes": 29360128,
+        "max_bytes": 31457280,
+        "forbidden_crates": [
+          "brotli",
+          "zopfli"
+        ]
+      },
+      "linux-x86_64-rpm": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 12200000,
+        "warn_bytes": 13631488,
+        "max_bytes": 14680064
+      },
+      "linux-x86_64-deb": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 12100000,
+        "warn_bytes": 13631488,
+        "max_bytes": 14680064
+      },
+      "linux-x86_64-appimage": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 44000000,
+        "warn_bytes": 47185920,
+        "max_bytes": 50331648
+      },
+      "linux-x86_64-tar.gz": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 24500000,
+        "warn_bytes": 27262976,
+        "max_bytes": 29360128
+      }
+    },
+    "windows-x64": {
+      "crosspaste-cli.exe": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 2224128,
+        "warn_bytes": 2621440,
+        "max_bytes": 3145728
+      },
+      "crosspaste_ffi.dll": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 23047680,
+        "warn_bytes": 24641536,
+        "max_bytes": 26738688
+      },
+      "CrossPaste.exe": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 22292992,
+        "warn_bytes": 24117248,
+        "max_bytes": 26214400
+      },
+      "windows-x64-setup": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 43747590,
+        "warn_bytes": 46137344,
+        "max_bytes": 49283072
+      },
+      "windows-x64-zip": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 63013665,
+        "warn_bytes": 66060288,
+        "max_bytes": 70254592
+      },
+      "windows-x64-msix": {
+        "metric": "raw_bytes",
+        "baseline_bytes": 64852567,
+        "warn_bytes": 68157440,
+        "max_bytes": 72351744
+      }
+    }
+  }
+}

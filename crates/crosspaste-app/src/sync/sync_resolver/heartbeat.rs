@@ -48,14 +48,16 @@ impl SyncResolver {
             &advertise_host_info,
             enumerated_all_interfaces,
         );
-        let should_advertise = crate::concurrency::lock(&self.heartbeat_advertise)
+        let should_advertise = crate::concurrency::lock(&self.peer_state)
+            .heartbeat_advertise()
             .should_advertise(target_app_instance_id, has_local_interface, &advertise_key);
         let advertise_sync_info: Option<SyncInfo> = if should_advertise {
             let ready = self
                 .sync_info_factory
                 .create_sync_info_if_ready(advertise_host_info);
             if ready.is_none() {
-                crate::concurrency::lock(&self.heartbeat_advertise)
+                crate::concurrency::lock(&self.peer_state)
+                    .heartbeat_advertise_mut()
                     .mark_pending(target_app_instance_id);
             }
             ready
@@ -125,7 +127,8 @@ impl SyncResolver {
                             "Reactive TLS bootstrap failed transiently ({err:?}); preserving keys"
                         );
                     }
-                    let mut adv = crate::concurrency::lock(&self.heartbeat_advertise);
+                    let mut state_guard = crate::concurrency::lock(&self.peer_state);
+                    let adv = state_guard.heartbeat_advertise_mut();
                     adv.forget_last_advertised(target_app_instance_id);
                     adv.clear_observed_ip(target_app_instance_id);
                     return state;
@@ -133,7 +136,8 @@ impl SyncResolver {
             }
         }
 
-        let proved_key_possession = crate::concurrency::lock(&self.heartbeat_advertise)
+        let proved_key_possession = crate::concurrency::lock(&self.peer_state)
+            .heartbeat_advertise_mut()
             .record_heartbeat_outcome(
                 target_app_instance_id,
                 result.is_ok(),
@@ -237,7 +241,8 @@ impl SyncResolver {
             enumerated_all_interfaces,
         );
         if self.last_advertised(target_app_instance_id).as_ref() == Some(&advertise_key) {
-            crate::concurrency::lock(&self.heartbeat_advertise)
+            crate::concurrency::lock(&self.peer_state)
+                .heartbeat_advertise_mut()
                 .clear_pending(target_app_instance_id);
             return;
         }
@@ -257,7 +262,8 @@ impl SyncResolver {
                 self.note_peer_v4_capable(target_app_instance_id);
             }
             self.mark_peer_authenticated(target_app_instance_id);
-            let mut adv = crate::concurrency::lock(&self.heartbeat_advertise);
+            let mut state_guard = crate::concurrency::lock(&self.peer_state);
+            let adv = state_guard.heartbeat_advertise_mut();
             if relation.is_some() {
                 let remote_ip = remote_addr.map(|addr| addr.ip().to_string());
                 adv.record_observed_ip(target_app_instance_id, &to, remote_ip.as_deref());
@@ -267,11 +273,15 @@ impl SyncResolver {
     }
 
     pub(super) fn is_pending_heartbeat_advertise(&self, app_instance_id: &str) -> bool {
-        crate::concurrency::lock(&self.heartbeat_advertise).is_pending(app_instance_id)
+        crate::concurrency::lock(&self.peer_state)
+            .heartbeat_advertise()
+            .is_pending(app_instance_id)
     }
 
     pub(super) fn forget_last_advertised(&self, app_instance_id: &str) {
-        crate::concurrency::lock(&self.heartbeat_advertise).forget_last_advertised(app_instance_id);
+        crate::concurrency::lock(&self.peer_state)
+            .heartbeat_advertise_mut()
+            .forget_last_advertised(app_instance_id);
     }
 
     pub(crate) fn record_observed_outbound_ip(
@@ -280,15 +290,15 @@ impl SyncResolver {
         to: &HostAndPort,
         remote_ip: Option<&str>,
     ) {
-        crate::concurrency::lock(&self.heartbeat_advertise).record_observed_ip(
-            app_instance_id,
-            to,
-            remote_ip,
-        );
+        crate::concurrency::lock(&self.peer_state)
+            .heartbeat_advertise_mut()
+            .record_observed_ip(app_instance_id, to, remote_ip);
     }
 
     pub(crate) fn clear_observed_outbound_ip(&self, app_instance_id: &str) {
-        crate::concurrency::lock(&self.heartbeat_advertise).clear_observed_ip(app_instance_id);
+        crate::concurrency::lock(&self.peer_state)
+            .heartbeat_advertise_mut()
+            .clear_observed_ip(app_instance_id);
     }
 
     pub fn observed_outbound_ip(
@@ -297,14 +307,14 @@ impl SyncResolver {
         host: &str,
         port: u16,
     ) -> Option<String> {
-        crate::concurrency::lock(&self.heartbeat_advertise).observed_ip(app_instance_id, host, port)
-    }
-
-    pub(super) fn forget_advertised(&self, app_instance_id: &str) {
-        crate::concurrency::lock(&self.heartbeat_advertise).forget_all(app_instance_id);
+        crate::concurrency::lock(&self.peer_state)
+            .heartbeat_advertise()
+            .observed_ip(app_instance_id, host, port)
     }
 
     pub(super) fn last_advertised(&self, app_instance_id: &str) -> Option<HeartbeatAdvertiseKey> {
-        crate::concurrency::lock(&self.heartbeat_advertise).last_advertised(app_instance_id)
+        crate::concurrency::lock(&self.peer_state)
+            .heartbeat_advertise()
+            .last_advertised(app_instance_id)
     }
 }

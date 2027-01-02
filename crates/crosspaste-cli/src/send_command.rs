@@ -1,22 +1,25 @@
-//! Explicit headless entry point for sending a local file or image from history.
+//! Argument parser for the hidden direct `send-file` CLI command.
 
 use std::ffi::OsString;
-use std::process::ExitCode;
-
-use crosspaste_app::bootstrap::Bootstrap;
-use crosspaste_app::net::client_api::ClientApiError;
-use crosspaste_app::sync::file_push_service::FileSendOutcome;
-
-use crate::terminal_text::terminal_safe;
 
 pub const SEND_COMMAND: &str = "send-file";
-const USAGE: &str = "usage: crosspaste send-file <paste-id> <peer-id>\n\
-                     Run the headless service first and wait for the target device to connect.";
+pub const USAGE: &str = "usage: crosspaste send-file <paste-id> <peer-id>\n\
+                         Run the headless service first and wait for the target device to connect.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SendFile {
     paste_id: i64,
     peer: String,
+}
+
+impl SendFile {
+    pub fn paste_id(&self) -> i64 {
+        self.paste_id
+    }
+
+    pub fn peer(&self) -> &str {
+        &self.peer
+    }
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<SendFile>, &'static str> {
@@ -38,38 +41,6 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<SendFile
         return Err(USAGE);
     }
     Ok(Some(SendFile { paste_id, peer }))
-}
-
-pub async fn run(bootstrap: Bootstrap, command: SendFile) -> ExitCode {
-    let Some(app) = crosspaste_app::app_module::open_with_logging(bootstrap) else {
-        return ExitCode::FAILURE;
-    };
-    match app.send_file_paste(command.paste_id, &command.peer).await {
-        Ok(FileSendOutcome::Pushed) => {
-            println!("Sent paste {} to {}", command.paste_id, command.peer);
-            ExitCode::SUCCESS
-        }
-        Ok(FileSendOutcome::PullAccepted) => {
-            println!(
-                "{} accepted a pull for paste {}",
-                command.peer, command.paste_id
-            );
-            ExitCode::SUCCESS
-        }
-        Err(ClientApiError::Failure(error)) => {
-            // The message is the peer's, printed terminal-safe.
-            eprintln!(
-                "File send failed ({}): {}",
-                error.error_code,
-                terminal_safe(&error.message)
-            );
-            ExitCode::FAILURE
-        }
-        Err(error) => {
-            eprintln!("File send failed: {error:?}");
-            ExitCode::FAILURE
-        }
-    }
 }
 
 #[cfg(test)]

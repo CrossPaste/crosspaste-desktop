@@ -393,7 +393,7 @@ impl SyncTargetPlanner {
         }
     }
 
-    /// Plans an explicit manual send ("Sync to", CLI `send-file`, MCP `sync_paste_to_device`).
+    /// Plans an explicit manual send ("Sync to", CLI `send-file`).
     ///
     /// Intentionally **overrides** auto-sync `PasteSyncConfig` (`sync.contentTypes` and
     /// `sync.fileSizeLimit`, `#5472`) while preserving local ownership (`!paste.remote`),
@@ -404,6 +404,23 @@ impl SyncTargetPlanner {
         peer: Option<&'a SyncRuntimeInfo>,
         selection: &TargetSelection,
         kind: ManualSendKind,
+    ) -> Result<PlannedManualSend<'a>, Code> {
+        Self::plan_manual_send_with_policy(local_id, paste, peer, selection, kind, Option::None)
+    }
+
+    /// Plans a targeted send with an optional live [`PasteSyncConfig`] policy check.
+    ///
+    /// Explicit human manual sends ("Sync to" / CLI `send-file`) pass `sync_policy = None` to
+    /// override auto-sync content-type and file-size filters (`#5472`) while enforcing per-device
+    /// `allow_send` and `CONNECTED` state; unauthenticated MCP callers (`#5505`) pass
+    /// `sync_policy = Some(&config)` to enforce live sync policy.
+    pub fn plan_manual_send_with_policy<'a>(
+        local_id: &str,
+        paste: Option<&'a PasteData>,
+        peer: Option<&'a SyncRuntimeInfo>,
+        selection: &TargetSelection,
+        kind: ManualSendKind,
+        sync_policy: Option<&PasteSyncConfig>,
     ) -> Result<PlannedManualSend<'a>, Code> {
         let peer = peer.ok_or(Code::NOT_FOUND_APP_INSTANCE_ID)?;
         if !selection.can_dispatch() || !selection.matches(&peer.app_instance_id, &peer.platform) {
@@ -416,11 +433,16 @@ impl SyncTargetPlanner {
                     .filter(|paste| !paste.remote)
                     .ok_or(Code::SYNC_PASTE_NOT_FOUND_DATA)?;
                 if paste.is_file_type()
-                    || paste
-                        .appear_items()
-                        .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
+                    || paste.paste_appear_item.as_ref().is_some_and(|item| {
+                        matches!(item, PasteItem::Files(_) | PasteItem::Images(_))
+                    })
                 {
                     return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
+                }
+                if let Some(config) = sync_policy
+                    && !config.allows_paste(paste)
+                {
+                    return Err(Code::SYNC_NOT_ALLOW_SEND_BY_APP);
                 }
                 if !peer.allow_send {
                     return Err(Code::SYNC_NOT_ALLOW_SEND_BY_USER);
@@ -448,6 +470,11 @@ impl SyncTargetPlanner {
                     .ok_or(Code::SYNC_PASTE_NOT_FOUND_DATA)?;
                 if !paste.is_file_type() {
                     return Err(Code::PUSH_NOT_FILE_TYPE);
+                }
+                if let Some(config) = sync_policy
+                    && !config.allows_paste(paste)
+                {
+                    return Err(Code::SYNC_NOT_ALLOW_SEND_BY_APP);
                 }
                 Ok(PlannedManualSend {
                     paste,
@@ -816,6 +843,29 @@ mod tests {
             Some(HostAndPort::new("10.0.0.2", 13129))
         );
 
+        // Policy-bound targeted sends (e.g. MCP callers) enforce restrictive auto-sync config (#5505).
+        assert_eq!(
+            SyncTargetPlanner::plan_manual_send_with_policy(
+                "local",
+                Some(&text),
+                Some(&win),
+                &explicit,
+                ManualSendKind::NonFile,
+                Some(&restrictive),
+            ),
+            Err(Code::SYNC_NOT_ALLOW_SEND_BY_APP)
+        );
+        assert_eq!(
+            SyncTargetPlanner::plan_manual_send_with_policy(
+                "local",
+                Some(&big_file),
+                Some(&win),
+                &explicit,
+                ManualSendKind::File,
+                Some(&restrictive),
+            ),
+            Err(Code::SYNC_NOT_ALLOW_SEND_BY_APP)
+        );
         // Per-device `allow_send = false` still blocks explicit manual sends.
         win.allow_send = false;
         assert_eq!(
@@ -861,6 +911,67 @@ mod tests {
                 ManualSendKind::File,
             ),
             Err(Code::CANT_GET_SYNC_ADDRESS)
+        );
+    }
+
+    #[test]
+    fn manual_non_file_send_allows_mixed_html_paste_with_companion_image() {
+        let companion_image = PasteItem::Images(create::files(
+            vec![],
+            None,
+            vec!["app/1/preview.png".into()],
+            IndexMap::from([(
+                "preview.png".into(),
+                FileInfoTree::File {
+                    size: 128,
+                    hash: "img".into(),
+                },
+            )]),
+            None,
+        ));
+        let mixed_html = PasteData {
+            id: 1,
+            paste_type: PasteType::HTML.code,
+            paste_appear_item: Some(PasteItem::Html(create::html(
+                vec![],
+                "<table></table>".into(),
+                None,
+            ))),
+            paste_collection: crosspaste_core::paste::PasteCollection {
+                paste_items: vec![companion_image.clone()],
+            },
+            ..PasteData::default()
+        };
+        let target = peer("peer-1", Some("10.0.0.2"), Platform::MACOS);
+        let explicit = TargetSelection::explicit_or_none(["peer-1".to_owned()]);
+
+        assert!(
+            SyncTargetPlanner::plan_manual_send(
+                "local",
+                Some(&mixed_html),
+                Some(&target),
+                &explicit,
+                ManualSendKind::NonFile,
+            )
+            .is_ok()
+        );
+
+        // True file/image primary paste still routes through file push, not non-file send_local.
+        let image_primary = PasteData {
+            id: 2,
+            paste_type: PasteType::IMAGE.code,
+            paste_appear_item: Some(companion_image),
+            ..PasteData::default()
+        };
+        assert_eq!(
+            SyncTargetPlanner::plan_manual_send(
+                "local",
+                Some(&image_primary),
+                Some(&target),
+                &explicit,
+                ManualSendKind::NonFile,
+            ),
+            Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE)
         );
     }
 

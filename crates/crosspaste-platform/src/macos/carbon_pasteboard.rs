@@ -10,6 +10,7 @@
 
 use std::ffi::{c_ulong, c_void};
 use std::ptr;
+use std::sync::{Mutex, MutexGuard};
 
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFIndex, CFRelease, CFTypeRef, OSStatus, TCFType};
@@ -19,7 +20,7 @@ use tracing::warn;
 
 use crate::native_formats::{
     MAX_NATIVE_FORMATS_TOTAL_BYTES, NativeFlavorCollector, canonical_from_macos_flavor,
-    is_macos_wps_rtf_flavor,
+    is_iwork_canonical, is_macos_wps_rtf_flavor,
 };
 use crate::pasteboard::NativeClipboardFlavor;
 
@@ -72,19 +73,36 @@ unsafe extern "C" {
     ) -> OSStatus;
 }
 
-struct CarbonPasteboard(PasteboardRef);
+/// Process-wide mutex serializing all Carbon HIServices `Pasteboard*` API calls.
+///
+/// Apple's `HIServices/Pasteboard.h` marks every `Pasteboard*` entry point as not thread-safe.
+/// Holding this guard for the entire `PasteboardCreate`..`CFRelease` lifetime ensures concurrent
+/// `spawn_blocking` clipboard reads and writes never race inside HIServices.
+static CARBON_PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+struct CarbonPasteboard {
+    raw: PasteboardRef,
+    _guard: MutexGuard<'static, ()>,
+}
 
 impl CarbonPasteboard {
     fn open(name: Option<&str>) -> Option<Self> {
+        let guard = CARBON_PASTEBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cf_name = match name {
             Some(custom) => CFString::new(custom),
             None => CFString::from_static_string(K_PASTEBOARD_CLIPBOARD_NAME),
         };
         let mut pb: PasteboardRef = ptr::null_mut();
-        // SAFETY: `cf_name` is a valid `CFStringRef` and `pb` is a valid out-pointer.
+        // SAFETY: `cf_name` is a valid `CFStringRef`, `pb` is a valid out-pointer, and
+        // `CARBON_PASTEBOARD_LOCK` is held for the call.
         let status = unsafe { PasteboardCreate(cf_name.as_concrete_TypeRef(), &mut pb) };
         if status == NO_ERR && !pb.is_null() {
-            Some(Self(pb))
+            Some(Self {
+                raw: pb,
+                _guard: guard,
+            })
         } else {
             None
         }
@@ -93,9 +111,11 @@ impl CarbonPasteboard {
 
 impl Drop for CarbonPasteboard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was created by `PasteboardCreate` and is uniquely owned here.
-            unsafe { CFRelease(self.0 as CFTypeRef) };
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` was created by `PasteboardCreate`, is uniquely owned here, and
+            // `_guard` remains held until after `Drop::drop` finishes so `CFRelease` runs under
+            // `CARBON_PASTEBOARD_LOCK`.
+            unsafe { CFRelease(self.raw as CFTypeRef) };
         }
     }
 }
@@ -124,22 +144,22 @@ pub(crate) fn read_native_flavors(
     let Some(pb) = CarbonPasteboard::open(pasteboard_name) else {
         return result;
     };
-    // SAFETY: `pb.0` is a valid `PasteboardRef`.
+    // SAFETY: `pb.raw` is a valid `PasteboardRef` guarded by `CARBON_PASTEBOARD_LOCK`.
     unsafe {
-        PasteboardSynchronize(pb.0);
+        PasteboardSynchronize(pb.raw);
     }
     let mut item_count: c_ulong = 0;
-    // SAFETY: `pb.0` is valid and `item_count` is a valid out-pointer.
-    if unsafe { PasteboardGetItemCount(pb.0, &mut item_count) } != NO_ERR || item_count == 0 {
+    // SAFETY: `pb.raw` is valid and `item_count` is a valid out-pointer.
+    if unsafe { PasteboardGetItemCount(pb.raw, &mut item_count) } != NO_ERR || item_count == 0 {
         return result;
     }
     let mut item_id: PasteboardItemID = ptr::null_mut();
     // Carbon pasteboard indices are 1-based.
-    if unsafe { PasteboardGetItemIdentifier(pb.0, 1, &mut item_id) } != NO_ERR {
+    if unsafe { PasteboardGetItemIdentifier(pb.raw, 1, &mut item_id) } != NO_ERR {
         return result;
     }
     let mut flavors_ref: CFArrayRef = ptr::null();
-    if unsafe { PasteboardCopyItemFlavors(pb.0, item_id, &mut flavors_ref) } != NO_ERR
+    if unsafe { PasteboardCopyItemFlavors(pb.raw, item_id, &mut flavors_ref) } != NO_ERR
         || flavors_ref.is_null()
     {
         return result;
@@ -159,39 +179,60 @@ pub(crate) fn read_native_flavors(
         let is_rtf = read_rtf_fallback
             && result.rtf_fallback.is_none()
             && is_macos_wps_rtf_flavor(&flavor_name);
-        if canonical.is_none() && !is_rtf {
-            continue;
-        }
-        if let Some(ref cid) = canonical
-            && !collector.can_accept_more(cid)
-            && !is_rtf
-        {
+        let wants_canonical = canonical.as_deref().is_some_and(|cid| {
+            collector.can_accept_more(cid) && (is_iwork_canonical(cid) || max_read_bytes > 0)
+        });
+        if !wants_canonical && !is_rtf {
             continue;
         }
 
         let mut flags: PasteboardFlavorFlags = 0;
-        // SAFETY: `pb.0`, `item_id`, and `flavor_cf` are valid.
+        // SAFETY: `pb.raw`, `item_id`, and `flavor_cf` are valid.
         if unsafe {
-            PasteboardGetItemFlavorFlags(pb.0, item_id, flavor_cf.as_concrete_TypeRef(), &mut flags)
+            PasteboardGetItemFlavorFlags(
+                pb.raw,
+                item_id,
+                flavor_cf.as_concrete_TypeRef(),
+                &mut flags,
+            )
         } != NO_ERR
         {
+            if wants_canonical && let Some(ref cid) = canonical {
+                collector.mark_overflow(cid);
+            }
             continue;
         }
         if (flags & K_PASTEBOARD_FLAVOR_SYSTEM_TRANSLATED) != 0 {
             continue;
         }
 
+        let mut accept_canonical = wants_canonical;
+        if accept_canonical
+            && let Some(ref cid) = canonical
+            && is_iwork_canonical(cid)
+            && collector.is_at_count_limit()
+        {
+            collector.mark_overflow(cid);
+            accept_canonical = false;
+            if !is_rtf {
+                continue;
+            }
+        }
+
         let mut data_ref: CFDataRef = ptr::null();
-        // SAFETY: `pb.0`, `item_id`, and `flavor_cf` are valid; `data_ref` receives an owned CFData.
+        // SAFETY: `pb.raw`, `item_id`, and `flavor_cf` are valid; `data_ref` receives an owned CFData.
         let status = unsafe {
             PasteboardCopyItemFlavorData(
-                pb.0,
+                pb.raw,
                 item_id,
                 flavor_cf.as_concrete_TypeRef(),
                 &mut data_ref,
             )
         };
         if status != NO_ERR || data_ref.is_null() {
+            if accept_canonical && let Some(ref cid) = canonical {
+                collector.mark_overflow(cid);
+            }
             continue;
         }
         // SAFETY: `PasteboardCopyItemFlavorData` transfers ownership ("Copy" rule).
@@ -213,7 +254,7 @@ pub(crate) fn read_native_flavors(
                 }
             }
         }
-        if let Some(cid) = canonical {
+        if accept_canonical && let Some(cid) = canonical {
             let limit = MAX_NATIVE_FORMATS_TOTAL_BYTES
                 .min(collector.remaining_bytes())
                 .min(max_read_bytes);
@@ -238,22 +279,22 @@ pub(crate) fn write_single_item(pasteboard_name: Option<&str>, flavors: &[(&str,
     let Some(pb) = CarbonPasteboard::open(pasteboard_name) else {
         return false;
     };
-    // SAFETY: `pb.0` is a valid `PasteboardRef`.
-    if unsafe { PasteboardClear(pb.0) } != NO_ERR {
+    // SAFETY: `pb.raw` is a valid `PasteboardRef` guarded by `CARBON_PASTEBOARD_LOCK`.
+    if unsafe { PasteboardClear(pb.raw) } != NO_ERR {
         return false;
     }
     unsafe {
-        PasteboardSynchronize(pb.0);
+        PasteboardSynchronize(pb.raw);
     }
     let item_id: PasteboardItemID = 1usize as PasteboardItemID;
     let mut wrote_any = false;
     for &(flavor_name, bytes) in flavors {
         let cf_flavor = CFString::new(flavor_name);
         let cf_data = CFData::from_buffer(bytes);
-        // SAFETY: `pb.0`, `cf_flavor`, and `cf_data` are valid for the duration of the call.
+        // SAFETY: `pb.raw`, `cf_flavor`, and `cf_data` are valid for the duration of the call.
         let status = unsafe {
             PasteboardPutItemFlavor(
-                pb.0,
+                pb.raw,
                 item_id,
                 cf_flavor.as_concrete_TypeRef(),
                 cf_data.as_concrete_TypeRef(),

@@ -39,6 +39,7 @@ internal sealed class PastePanelWindowController : IDisposable
 
     private FloatingPasteButtonWindow? _buttonWindow;
     private FloatingPastePanelWindow? _panelWindow;
+    private nint _buttonHwnd;
 
     private ThemePalette _palette;
     private string? _fontUri;
@@ -271,6 +272,7 @@ internal sealed class PastePanelWindowController : IDisposable
 
         if (_buttonWindow is not null)
         {
+            Volatile.Write(ref _buttonHwnd, 0);
             _buttonWindow.PrimaryClicked -= OnButtonPrimaryClicked;
             _buttonWindow.SecondaryClicked -= OnButtonSecondaryClicked;
             _buttonWindow.Moved -= OnButtonMoved;
@@ -287,6 +289,7 @@ internal sealed class PastePanelWindowController : IDisposable
         }
 
         _buttonWindow = new FloatingPasteButtonWindow(_dispatcherQueue);
+        Volatile.Write(ref _buttonHwnd, _buttonWindow.Hwnd);
         _buttonWindow.PrimaryClicked += OnButtonPrimaryClicked;
         _buttonWindow.SecondaryClicked += OnButtonSecondaryClicked;
         _buttonWindow.Moved += OnButtonMoved;
@@ -448,7 +451,7 @@ internal sealed class PastePanelWindowController : IDisposable
             bool? lastFullscreen = null;
             while (!token.IsCancellationRequested)
             {
-                var buttonHwnd = _buttonWindow?.Hwnd ?? 0;
+                var buttonHwnd = Volatile.Read(ref _buttonHwnd);
                 var fullscreen = buttonHwnd != 0 && Win32Interop.IsFullscreenAppOverMonitor(buttonHwnd);
 
                 if (lastFullscreen != fullscreen)

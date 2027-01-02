@@ -144,6 +144,10 @@ struct FakeState {
     panic_once: bool,
     /// The next clipboard write panics.
     panic_write_once: bool,
+    /// Optional synchronization barrier that pauses the next `write()` after entering the OS
+    /// clipboard write path so tests can race `clear_if_matches_paste_ids` against a blocking
+    /// clipboard write.
+    block_write_once: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 
 impl FakePasteboard {
@@ -275,20 +279,41 @@ impl Pasteboard for FakePasteboard {
     }
 
     fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
+        let block_hook = {
+            let mut state = self.state.lock().unwrap();
+            if std::mem::take(&mut state.panic_write_once) {
+                drop(state);
+                panic!("clipboard write failed");
+            }
+            if contents.representations.is_empty() {
+                return None;
+            }
+            state.block_write_once.take()
+        };
+        if let Some((enter_tx, release_rx)) = block_hook {
+            let _ = enter_tx.send(());
+            let _ = release_rx.recv();
+        }
         let mut state = self.state.lock().unwrap();
-        if std::mem::take(&mut state.panic_write_once) {
-            drop(state);
-            panic!("clipboard write failed");
-        }
-        if contents.representations.is_empty() {
-            return None;
-        }
         state.change_count += 1;
         state.own_write_origin_change_count = None;
         state.from_crosspaste = local_only;
         state.concealed = false;
         state.contents = Some(contents.clone());
         Some(state.change_count)
+    }
+
+    fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
+        let mut state = self.state.lock().unwrap();
+        if state.change_count != expected_change_count {
+            return ClearClipboardOutcome::Changed;
+        }
+        state.change_count += 1;
+        state.own_write_origin_change_count = None;
+        state.from_crosspaste = false;
+        state.concealed = false;
+        state.contents = None;
+        ClearClipboardOutcome::Cleared(state.change_count)
     }
 }
 
@@ -565,7 +590,15 @@ async fn enqueue_remote_paste_is_ignored_when_listening_is_disabled() {
         "[]",
     );
     fixture.service.enqueue_remote_paste(text_paste("ignored"));
-    assert!(fixture.service.remote_write_slot.lock().unwrap().is_none());
+    assert!(
+        fixture
+            .service
+            .remote_write_state
+            .lock()
+            .unwrap()
+            .queued
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1824,4 +1857,231 @@ async fn disabled_image_skips_read_for_image_only_and_keeps_non_image_in_mixed_c
     assert!(!poll(&f, false).await);
     assert_eq!(f.pasteboard.state.lock().unwrap().read_calls, 2);
     assert_eq!(f.dao.get_paste_data_list(10).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn clear_if_matches_drops_queued_and_cancels_in_flight_expired_remote_write() {
+    let f = fixture(RECORD_PRE_LAUNCH, "[]");
+
+    // 1. Queued remote paste expires before `run_remote_writer` picks it up: clearing must drop
+    //    it from the queue so it never lands on the OS clipboard.
+    let mut queued_expired = text_paste("expired-remote-queued");
+    queued_expired.id = 701;
+    f.service.enqueue_remote_paste(queued_expired);
+    assert_eq!(
+        f.service.clear_if_matches_paste_ids(&[701]).await,
+        ClearClipboardAttempt::NotMatchedOrChanged
+    );
+    assert!(
+        crate::concurrency::lock(&f.service.remote_write_state)
+            .queued
+            .is_none(),
+        "expired queued remote paste must be removed before run_remote_writer can write it"
+    );
+    assert!(f.pasteboard.state.lock().unwrap().contents.is_none());
+    assert_eq!(f.pasteboard.state.lock().unwrap().change_count, 0);
+
+    // 2. In-flight remote paste expires while waiting on `write_lock`: `clear_if_matches_paste_ids`
+    //    marks it cancelled so `try_write_remote_pasteboard` skips touching the OS clipboard.
+    let mut in_flight_expired = text_paste("expired-remote-in-flight");
+    in_flight_expired.id = 702;
+    {
+        let mut state = crate::concurrency::lock(&f.service.remote_write_state);
+        state.in_flight_id = Some(702);
+        state.in_flight_cancelled = false;
+    }
+    let write_lock_guard = f.service.write_lock.lock().await;
+    let service_for_write = f.service.clone();
+    let write_task = tokio::spawn(async move {
+        service_for_write
+            .try_write_remote_pasteboard(&in_flight_expired)
+            .await
+    });
+    tokio::task::yield_now().await;
+
+    // Expiration clear runs while `write_prepared` is blocked on `write_lock`: flags cancellation
+    // and then waits for `write_lock`.
+    let service_for_clear = f.service.clone();
+    let clear_task =
+        tokio::spawn(async move { service_for_clear.clear_if_matches_paste_ids(&[702]).await });
+    tokio::task::yield_now().await;
+    drop(write_lock_guard);
+
+    let wrote = write_task.await.unwrap();
+    let clear_attempt = clear_task.await.unwrap();
+    assert!(
+        !wrote,
+        "cancelled in-flight remote write must not write expired text to the OS clipboard"
+    );
+    assert_eq!(clear_attempt, ClearClipboardAttempt::NotMatchedOrChanged);
+    assert!(f.pasteboard.state.lock().unwrap().contents.is_none());
+    assert_eq!(f.pasteboard.state.lock().unwrap().change_count, 0);
+}
+
+#[tokio::test]
+async fn clear_if_matches_cancels_or_clears_in_flight_expired_local_write() {
+    let f = fixture(RECORD_PRE_LAUNCH, "[]");
+
+    // 1. In-flight local copy expires while waiting on `write_lock`: `clear_if_matches_paste_ids`
+    //    marks the local copy cancelled so `try_write_pasteboard` skips touching the OS clipboard.
+    let mut queued_local = text_paste("expired-local-waiting");
+    queued_local.id = 703;
+    let write_lock_guard = f.service.write_lock.lock().await;
+    let service_for_write = f.service.clone();
+    let write_task = tokio::spawn(async move {
+        service_for_write
+            .try_write_pasteboard(&queued_local, true, None)
+            .await
+    });
+    // Wait until the local write is registered in `local_write_state`.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !crate::concurrency::lock(&f.service.local_write_state)
+        .in_flight
+        .iter()
+        .any(|entry| entry.paste_id == 703)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for local write registration"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let service_for_clear = f.service.clone();
+    let clear_task =
+        tokio::spawn(async move { service_for_clear.clear_if_matches_paste_ids(&[703]).await });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !crate::concurrency::lock(&f.service.local_write_state)
+        .in_flight
+        .iter()
+        .any(|entry| entry.paste_id == 703 && entry.cancelled)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for local write cancellation"
+        );
+        tokio::task::yield_now().await;
+    }
+    drop(write_lock_guard);
+
+    let wrote = write_task.await.unwrap();
+    let clear_attempt = clear_task.await.unwrap();
+    assert!(
+        !wrote,
+        "cancelled in-flight local copy must not write expired text to the OS clipboard"
+    );
+    assert_eq!(clear_attempt, ClearClipboardAttempt::NotMatchedOrChanged);
+    assert!(f.pasteboard.state.lock().unwrap().contents.is_none());
+    assert_eq!(f.pasteboard.state.lock().unwrap().change_count, 0);
+
+    // 2. In-flight local copy has already entered the blocking OS clipboard `write()` (holding
+    //    `write_lock` before `current_paste` is updated) when the paste expires:
+    //    `clear_if_matches_paste_ids` must wait on `write_lock`, recheck the newly recorded
+    //    `(change_count, paste_id)`, and clear the OS clipboard immediately afterward.
+    let mut blocking_local = text_paste("expired-local-blocking");
+    blocking_local.id = 704;
+    let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    f.pasteboard.state.lock().unwrap().block_write_once = Some((enter_tx, release_rx));
+
+    let service_for_write = f.service.clone();
+    let write_task = tokio::spawn(async move {
+        service_for_write
+            .try_write_pasteboard(&blocking_local, true, None)
+            .await
+    });
+    tokio::task::spawn_blocking(move || enter_rx.recv_timeout(Duration::from_secs(2)))
+        .await
+        .unwrap()
+        .expect("timed out waiting for blocking OS clipboard write to start");
+
+    let service_for_clear = f.service.clone();
+    let clear_task =
+        tokio::spawn(async move { service_for_clear.clear_if_matches_paste_ids(&[704]).await });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !crate::concurrency::lock(&f.service.local_write_state)
+        .in_flight
+        .iter()
+        .any(|entry| entry.paste_id == 704 && entry.cancelled)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for blocking local write cancellation"
+        );
+        tokio::task::yield_now().await;
+    }
+    // `clear_if_matches_paste_ids` must NOT have returned early while the OS write is in flight.
+    tokio::task::yield_now().await;
+    assert!(
+        !clear_task.is_finished(),
+        "expiration clear must wait for an already-executing local OS clipboard write"
+    );
+
+    release_tx.send(()).unwrap();
+    let wrote = write_task.await.unwrap();
+    let clear_attempt = clear_task.await.unwrap();
+    assert!(wrote);
+    assert_eq!(clear_attempt, ClearClipboardAttempt::Cleared);
+    assert!(
+        f.pasteboard.state.lock().unwrap().contents.is_none(),
+        "OS clipboard must be cleared after a blocking local copy of an expired text finishes"
+    );
+    assert_eq!(*crate::concurrency::lock(&f.service.current_paste), None);
+    assert!(
+        crate::concurrency::lock(&f.service.local_write_state)
+            .in_flight
+            .is_empty(),
+        "in-flight local write guard must clean up after completion"
+    );
+}
+
+#[tokio::test]
+async fn delayed_local_capture_completion_does_not_clobber_newer_write_current_paste() {
+    let f = fixture(RECORD_PRE_LAUNCH, "[]");
+
+    // 1. A local copy observed at change_count=5 finishes after a newer remote write advances
+    //    `owner_change_count` and `current_paste` to (6, 802).
+    f.service.change_count.store(5, Ordering::Release);
+    *crate::concurrency::lock(&f.service.owner_change_count) = Some(6);
+    *crate::concurrency::lock(&f.service.current_paste) = Some((6, 802));
+
+    assert!(!PasteboardService::try_record_captured_current_paste(
+        &f.service.change_count,
+        &f.service.owner_change_count,
+        &f.service.current_paste,
+        5,
+        801,
+    ));
+    assert_eq!(
+        *crate::concurrency::lock(&f.service.current_paste),
+        Some((6, 802)),
+        "stale local capture must not overwrite newer remote write's current_paste binding"
+    );
+
+    // 2. A local copy observed at change_count=5 finishes after an expiration clear bumped
+    //    `change_count` to 6 and cleared `owner_change_count`/`current_paste`.
+    f.service.change_count.store(6, Ordering::Release);
+    *crate::concurrency::lock(&f.service.owner_change_count) = None;
+    *crate::concurrency::lock(&f.service.current_paste) = None;
+    assert!(!PasteboardService::try_record_captured_current_paste(
+        &f.service.change_count,
+        &f.service.owner_change_count,
+        &f.service.current_paste,
+        5,
+        801,
+    ));
+    assert_eq!(*crate::concurrency::lock(&f.service.current_paste), None);
+
+    // 3. Uncontested capture at the active change_count=6 succeeds.
+    assert!(PasteboardService::try_record_captured_current_paste(
+        &f.service.change_count,
+        &f.service.owner_change_count,
+        &f.service.current_paste,
+        6,
+        803,
+    ));
+    assert_eq!(
+        *crate::concurrency::lock(&f.service.current_paste),
+        Some((6, 803))
+    );
 }

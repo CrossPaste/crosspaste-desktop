@@ -16,17 +16,53 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use crosspaste_app::native_messaging::{
+use crosspaste_cli_protocol::native_messaging::{
     DEV_EXTENSION_STATUS_DIR_NAME, DEV_STATE_FILE_NAME, EXTENSION_STATUS_DIR_NAME,
     ExtensionStatusFrame, ExtensionStatusReport, NativeHostState, NativeHostStatusMessage,
-    STATE_FILE_NAME, extension_status_report_path, is_process_alive, normalize_extension_id,
+    STATE_FILE_NAME, extension_status_report_path, normalize_extension_id,
     parse_chrome_origin_extension_id, read_extension_status_report, read_native_host_state,
-    read_native_message, write_native_message, write_restricted_json_atomic,
+    read_native_message, write_native_message,
 };
-use crosspaste_app::paths::{installed_default_user_dir, user_data_dir_override};
-use crosspaste_core::time::now_epoch_millis;
+use crosspaste_cli_protocol::paths::{installed_default_user_dir, user_data_dir_override};
+use crosspaste_cli_protocol::time::now_epoch_millis;
+use serde::Serialize;
+
+use crate::discovery::is_process_alive as is_process_alive_i64;
 
 use super::EXIT_OK;
+
+fn is_process_alive(pid: u32) -> bool {
+    is_process_alive_i64(i64::from(pid))
+}
+
+fn write_restricted_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let encoded = serde_json::to_string_pretty(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "report path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let prefix = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("native-host");
+    let mut temp = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+
+    temp.write_all(encoded.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(4);
@@ -329,7 +365,7 @@ mod tests {
     use std::io::Cursor;
     use std::sync::mpsc;
 
-    use crosspaste_app::native_messaging::{
+    use crosspaste_cli_protocol::native_messaging::{
         EXTENSION_STATUS_TYPE, HOST_STATUS_RUNNING, encode_native_message,
     };
 

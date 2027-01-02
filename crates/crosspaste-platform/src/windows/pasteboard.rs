@@ -54,8 +54,8 @@ use crate::pasteboard::markers::{
     WINDOWS_CROSSPASTE_FORMAT, WINDOWS_EXCLUDE_FROM_MONITORING,
 };
 use crate::pasteboard::{
-    ActiveApp, NativeClipboardFlavor, Pasteboard, PasteboardChange, PasteboardContents,
-    PasteboardReadOptions, PasteboardSnapshot, RemoteSource, Representation,
+    ActiveApp, ClearClipboardOutcome, NativeClipboardFlavor, Pasteboard, PasteboardChange,
+    PasteboardContents, PasteboardReadOptions, PasteboardSnapshot, RemoteSource, Representation,
 };
 
 use super::app_icon::extract_app_icon_png;
@@ -314,6 +314,9 @@ impl Pasteboard for WindowsPasteboard {
                         continue;
                     }
                     let remaining = collector.remaining_bytes().min(max_bytes);
+                    if remaining == 0 {
+                        break;
+                    }
                     if let Some(bytes) = read_clipboard_bytes_bounded(fmt_id, remaining) {
                         collector.push(canonical_id.to_owned(), bytes);
                     }
@@ -453,6 +456,10 @@ impl Pasteboard for WindowsPasteboard {
         supplement_ansi_text: bool,
     ) -> Option<i64> {
         self.write_internal(contents, local_only, supplement_ansi_text)
+    }
+
+    fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
+        self.clear_if_unchanged_internal(expected_change_count)
     }
 
     fn subscribe_changes(
@@ -645,6 +652,46 @@ impl WindowsPasteboard {
             pre_close_seq
         };
         Some(seq)
+    }
+
+    fn clear_if_unchanged_internal(&self, expected_change_count: i64) -> ClearClipboardOutcome {
+        if self.change_count() != expected_change_count {
+            return ClearClipboardOutcome::Changed;
+        }
+        let Some(owner_window) = TempMessageWindow::new() else {
+            return ClearClipboardOutcome::TemporaryFailure;
+        };
+        let Some(guard) = ClipboardGuard::open(Some(owner_window.hwnd)) else {
+            return ClearClipboardOutcome::TemporaryFailure;
+        };
+
+        // Re-check sequence number while holding the Win32 clipboard lock so an external copy
+        // landing between the fast-path check and OpenClipboard is never wiped.
+        let locked_seq = i64::from(unsafe { GetClipboardSequenceNumber() });
+        if locked_seq != expected_change_count {
+            return ClearClipboardOutcome::Changed;
+        }
+
+        // SAFETY: Clipboard is open with `owner_window.hwnd` as owner.
+        if unsafe { EmptyClipboard() }.is_err() {
+            warn!("EmptyClipboard failed during expiration clear");
+            return ClearClipboardOutcome::TemporaryFailure;
+        }
+
+        let pre_close_seq = i64::from(unsafe { GetClipboardSequenceNumber() });
+        drop(guard);
+
+        let post_seq_before_check = i64::from(unsafe { GetClipboardSequenceNumber() });
+        let still_owner = unsafe { GetClipboardOwner() }.ok() == Some(owner_window.hwnd);
+        let post_seq_after_check = i64::from(unsafe { GetClipboardSequenceNumber() });
+        drop(owner_window);
+
+        let seq = if still_owner && post_seq_before_check == post_seq_after_check {
+            post_seq_before_check
+        } else {
+            pre_close_seq
+        };
+        ClearClipboardOutcome::Cleared(seq)
     }
 }
 
@@ -1206,15 +1253,20 @@ fn run_listener_thread(
     ready_tx: mpsc::SyncSender<Result<isize, String>>,
 ) {
     let class_name = ensure_listener_window_class();
-    let state = Box::new(ListenerState {
+    let mut pending_state: Option<Box<ListenerState>> = Some(Box::new(ListenerState {
         on_change,
         app_name_cache,
         last_event_source,
-    });
-    let state_ptr = Box::into_raw(state);
+    }));
+    let pending_ptr: *mut Option<Box<ListenerState>> = &mut pending_state;
 
-    // SAFETY: `state_ptr` is stored in `GWLP_USERDATA` on `WM_NCCREATE` and reclaimed on
-    // `WM_NCDESTROY`. If `CreateWindowExW` fails before `WM_NCCREATE`, we reclaim it below.
+    // SAFETY: `pending_state` lives on this stack frame for the entire synchronous
+    // `CreateWindowExW` call. On `WM_NCCREATE`, after `DefWindowProcW` succeeds,
+    // `listener_wnd_proc` `.take()`s ownership out of `pending_state` and stores the raw pointer
+    // in `GWLP_USERDATA` for `WM_NCDESTROY` to reclaim. If `CreateWindowExW` fails before
+    // ownership is transferred, `pending_state` drops the `Box<ListenerState>` automatically on
+    // return; if ownership was already transferred and creation later aborts, `WM_NCDESTROY`
+    // reclaims `GWLP_USERDATA` while `pending_state` is `None` (no double-free).
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1228,19 +1280,17 @@ fn run_listener_thread(
             Some(HWND_MESSAGE),
             None,
             None,
-            Some(state_ptr.cast()),
+            Some(pending_ptr.cast()),
         )
     };
 
     let hwnd = match hwnd {
         Ok(hwnd) if !hwnd.is_invalid() => hwnd,
         Ok(_) => {
-            unsafe { drop(Box::from_raw(state_ptr)) };
             let _ = ready_tx.send(Err("CreateWindowExW returned invalid HWND".into()));
             return;
         }
         Err(e) => {
-            unsafe { drop(Box::from_raw(state_ptr)) };
             let _ = ready_tx.send(Err(format!("CreateWindowExW failed: {e}")));
             return;
         }
@@ -1273,11 +1323,24 @@ unsafe extern "system" fn listener_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_NCCREATE => {
-            let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-            if !create.lpCreateParams.is_null() {
-                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize) };
+            let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            if result.0 != 0 {
+                let create_ptr = lparam.0 as *const CREATESTRUCTW;
+                if !create_ptr.is_null() {
+                    // SAFETY: `lparam` points to a valid `CREATESTRUCTW` during `WM_NCCREATE`,
+                    // and `lpCreateParams` points to `run_listener_thread`'s stack
+                    // `Option<Box<ListenerState>>`.
+                    let create = unsafe { &*create_ptr };
+                    let pending_ptr = create.lpCreateParams.cast::<Option<Box<ListenerState>>>();
+                    if !pending_ptr.is_null()
+                        && let Some(state) = unsafe { (*pending_ptr).take() }
+                    {
+                        let state_ptr = Box::into_raw(state);
+                        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
+                    }
+                }
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            result
         }
         WM_CLIPBOARDUPDATE => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ListenerState;
@@ -1915,5 +1978,36 @@ mod tests {
             mixed.contents.representations,
             vec![Representation::Text("ok".into())]
         );
+    }
+
+    #[test]
+    fn clear_if_unchanged_clears_only_when_sequence_matches() {
+        let _lock = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pb = WindowsPasteboard::system();
+        let seq = pb
+            .write(
+                &PasteboardContents {
+                    representations: vec![Representation::Text("win-2fa-482910".into())],
+                },
+                true,
+            )
+            .expect("write should succeed");
+
+        assert_eq!(
+            pb.clear_if_unchanged(seq - 1),
+            ClearClipboardOutcome::Changed
+        );
+        assert_eq!(
+            pb.read().unwrap().representations,
+            vec![Representation::Text("win-2fa-482910".into())]
+        );
+
+        let ClearClipboardOutcome::Cleared(cleared_seq) = pb.clear_if_unchanged(seq) else {
+            panic!("matching sequence number should clear clipboard");
+        };
+        assert_ne!(cleared_seq, seq);
+        assert!(pb.read().is_none());
     }
 }

@@ -125,17 +125,21 @@ impl PasteSubsystem {
             storage.paste_dao.clone(),
             storage.task_dao.clone(),
             storage.config_manager.clone(),
+        )
+        .with_pasteboard_service(pasteboard_service.clone());
+        let paste_service = Arc::new(
+            PasteService::new(
+                app_info.app_instance_id.clone(),
+                storage.paste_dao.clone(),
+                storage.paste_tag_dao.clone(),
+                storage.user_data_path_provider.clone(),
+                paste_release_service.clone(),
+                pasteboard_service.clone(),
+                delayed_delete.clone(),
+                clean_scheduler.drain_notifier(),
+            )
+            .with_open_graph_scheduler(open_graph_scheduler.clone()),
         );
-        let paste_service = Arc::new(PasteService::new(
-            app_info.app_instance_id.clone(),
-            storage.paste_dao.clone(),
-            storage.paste_tag_dao.clone(),
-            storage.user_data_path_provider.clone(),
-            paste_release_service.clone(),
-            pasteboard_service.clone(),
-            delayed_delete.clone(),
-            clean_scheduler.drain_notifier(),
-        ));
 
         Self {
             paste_release_service,
@@ -180,6 +184,10 @@ impl PasteSubsystem {
         self.clean_scheduler.start();
         self.delayed_delete
             .resume_pending(&tokio::runtime::Handle::current());
+    }
+
+    pub(super) fn notify_system_wake(&self) {
+        self.clean_scheduler.notify_system_wake();
     }
 
     pub(super) fn stop_pasteboard(&self) {

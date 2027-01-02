@@ -242,7 +242,4 @@ async fn sync_paste(
 }
 
 #[cfg(test)]
-use crate::sync::paste_receive::bind_peer;
-
-#[cfg(test)]
 mod tests;

@@ -310,7 +310,7 @@ async fn telnet(State(routing): Routing, request: Request) -> Response {
         {
             routing
                 .sync_manager
-                .refresh_from_discovery(info, &[source.0.ip()]);
+                .refresh_from_telnet_discovery(info, &[source.0.ip()]);
         }
     }
     let mut response = version_for(&routing.app_info);

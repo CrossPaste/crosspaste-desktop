@@ -17,7 +17,7 @@ use crate::net::plugin::encrypted_http_body::MAX_JSON_RESPONSE_PLAINTEXT_SIZE;
 use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{fail_response, fail_response_with, receive_json, success_json};
 use crate::routing::auth::{AuthorizedIconPull, AuthorizedPull, PairedRoutingState};
-use crate::sync::file_push_service::is_explicit_file_pull_granted;
+use crate::sync::file_push_service::{ExplicitFilePullGrant, explicit_file_pull_grant};
 use crate::sync::files_index::{CHUNK_SIZE, FilesIndex, validate_file_transfer_metadata};
 use crate::sync::sync_manager::SyncManager;
 
@@ -272,11 +272,9 @@ impl PullRouting {
         if !is_local_owned && !paste.remote {
             return Err(Code::NOT_FOUND_FILES_INDEX);
         }
-        let explicitly_granted = is_explicit_file_pull_granted(
-            self.paste_dao.user_data_path_provider(),
-            caller,
-            paste.id,
-        );
+        let pull_grant =
+            explicit_file_pull_grant(self.paste_dao.user_data_path_provider(), caller, paste.id);
+        let explicitly_granted = pull_grant != ExplicitFilePullGrant::None;
         let authorized = if is_local_owned {
             paste.source.as_deref() != Some("MCP") || explicitly_granted
         } else {
@@ -285,9 +283,12 @@ impl PullRouting {
         if !authorized {
             return Err(Code::NOT_FOUND_FILES_INDEX);
         }
-        // Explicit manual sends of local pastes override auto-sync content-type and file-size
-        // settings, while automatic pulls and relayed remote pastes still follow live sync policy.
-        let manual_local_override = is_local_owned && explicitly_granted;
+        // Explicit human manual sends (UI / CLI) of local non-MCP pastes override auto-sync
+        // content-type and file-size settings, while automatic pulls, MCP-originated items,
+        // policy-bound grants, and relayed remote pastes still follow live sync policy.
+        let manual_local_override = is_local_owned
+            && paste.source.as_deref() != Some("MCP")
+            && pull_grant == ExplicitFilePullGrant::ManualOverride;
         if !manual_local_override && !self.live_paste_sync_config().allows_paste(&paste) {
             return Err(Code::SYNC_NOT_ALLOW_SEND_BY_APP);
         }
@@ -331,13 +332,19 @@ impl PullRouting {
         };
         // Kotlin applies the sender's sync policy after selecting the recent window.
         // Local-only MCP items (`source == "MCP"`) are never shared with peers.
-        let mut allowed = pastes.iter().filter(|paste| {
-            paste.source.as_deref() != Some("MCP")
-                && self.live_paste_sync_config().allows_paste(paste)
-        });
+        let mut allowed = pastes
+            .into_iter()
+            .filter(|paste| {
+                paste.source.as_deref() != Some("MCP")
+                    && self.live_paste_sync_config().allows_paste(paste)
+            })
+            .map(|mut paste| {
+                crate::sync::paste_receive::strip_unsyncable_file_companions(&mut paste);
+                paste
+            });
         if matches!(window, PullWindow::Latest) {
             return match allowed.next() {
-                Some(paste) => success_json(paste),
+                Some(paste) => success_json(&paste),
                 None => fail_response(StandardErrorCode::SYNC_PASTE_NOT_FOUND_DATA),
             };
         }
@@ -353,13 +360,13 @@ impl PullRouting {
 
 /// Keep the newest prefix that fits in the UTF-8 JSON budget. Kotlin always retains the
 /// first eligible item so a batch has the same single-item capacity as `/pull/paste`.
-fn encode_batch<'a>(
-    pastes: impl Iterator<Item = &'a PasteData>,
+fn encode_batch<P: std::borrow::Borrow<PasteData>>(
+    pastes: impl Iterator<Item = P>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let mut body = vec![b'['];
     for paste in pastes {
-        let item = serde_json::to_vec(paste)?;
+        let item = serde_json::to_vec(paste.borrow())?;
         if body.len() > 1 {
             // Count the comma and closing bracket before adding the next item.
             if body.len() + item.len() + 2 > max_bytes {

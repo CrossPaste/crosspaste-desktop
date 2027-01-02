@@ -575,6 +575,39 @@ internal sealed partial class StorageSettingsPageView : Grid
 
         if (s.EnableExpirationCleanup)
         {
+            var textRetentionOptions = StorageStore.LoadTextRetentionOptionsForSelection(s.TextRetentionMinutes)
+                .Select(o => (
+                    o.Minutes,
+                    o.Quantity == 0 ? _localeStore.T(o.UnitKey) : $"{o.Quantity} {_localeStore.T(o.UnitKey)}"))
+                .ToArray();
+
+            items.Add(StorageViewPrimitives.CreateRowDivider(_palette));
+            items.Add(StorageViewPrimitives.CreateDropdownRow(
+                _palette,
+                s.Font,
+                title: _localeStore.T("text_retention_period"),
+                icon: CrossPasteIcon.Article,
+                iconColor: _palette.IconColors.Blue,
+                selectedIndex: s.TextRetentionMinutes,
+                options: textRetentionOptions,
+                onSelect: minutes => _settingsStore.Update(new SettingsPatch(TextRetentionMinutes: minutes)),
+                subtitle: _localeStore.T("text_retention_period_desc")));
+
+            if (s.TextRetentionMinutes > 0)
+            {
+                items.Add(StorageViewPrimitives.CreateRowDivider(_palette));
+                items.Add(StorageViewPrimitives.CreateSwitchRow(
+                    _palette,
+                    s.Font,
+                    title: _localeStore.T("clear_clipboard_on_text_expire"),
+                    icon: CrossPasteIcon.ContentPaste,
+                    iconColor: _palette.IconColors.Cyan,
+                    isOn: s.ClearSystemClipboardOnExpire,
+                    enabled: true,
+                    onChange: enabled => _settingsStore.Update(new SettingsPatch(ClearSystemClipboardOnExpire: enabled)),
+                    subtitle: _localeStore.T("clear_clipboard_on_text_expire_desc")));
+            }
+
             items.Add(StorageViewPrimitives.CreateRowDivider(_palette));
             items.Add(StorageViewPrimitives.CreateDropdownRow(
                 _palette,

@@ -145,7 +145,8 @@ impl SyncNetworkCore {
         let sync_progress = Arc::new(PasteSyncProgressManager::new());
         let file_push_service = Arc::new(
             FilePushService::new(push_client_api, storage.user_data_path_provider.clone())
-                .with_progress_manager(sync_progress.clone()),
+                .with_progress_manager(sync_progress.clone())
+                .with_config_manager(storage.config_manager.clone()),
         );
         let icon_pull = Arc::new(SourceIconPull::new(
             pull_client_api.clone(),
@@ -520,13 +521,33 @@ pub struct PasteSender {
 
 impl PasteSender {
     pub async fn send_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
-        self.paste_sync.send_local(paste_id, peer).await
+        self.send_paste_with_policy(paste_id, peer, true).await
+    }
+
+    pub async fn send_paste_with_policy(
+        &self,
+        paste_id: i64,
+        peer: &str,
+        override_auto_sync_filters: bool,
+    ) -> ClientApiResult<()> {
+        self.paste_sync
+            .send_local_with_policy(paste_id, peer, override_auto_sync_filters)
+            .await
     }
 
     pub async fn send_file_paste(
         &self,
         paste_id: i64,
         peer: &str,
+    ) -> ClientApiResult<FileSendOutcome> {
+        self.send_file_paste_with_policy(paste_id, peer, true).await
+    }
+
+    pub async fn send_file_paste_with_policy(
+        &self,
+        paste_id: i64,
+        peer: &str,
+        override_auto_sync_filters: bool,
     ) -> ClientApiResult<FileSendOutcome> {
         let dao = self.paste_dao.clone();
         let peer_dao = self.sync_runtime_info_dao.clone();
@@ -539,28 +560,37 @@ impl PasteSender {
         .await
         .map_err(|error| ClientApiError::with_code(Code::UNKNOWN_ERROR, error.to_string()))?
         .map_err(|error| ClientApiError::with_code(Code::UNKNOWN_ERROR, error.to_string()))?;
-        // Explicit manual sync ("Sync to" / CLI send-file / MCP sync_paste_to_device) overrides
-        // auto-sync content-type and file-size settings (`#5472`) while preserving per-device
-        // `allow_send` and `CONNECTED` checks via `SyncTargetPlanner`, falling back to CrossPaste
-        // Cloud when the peer is cloud-only, offline on LAN, or LAN push fails with a non-policy
-        // error.
+        // Explicit human manual sync ("Sync to" / CLI send-file) overrides auto-sync content-type
+        // and file-size settings (`#5472`) while preserving per-device `allow_send` and
+        // `CONNECTED` checks via `SyncTargetPlanner`, falling back to CrossPaste Cloud when the
+        // peer is cloud-only, offline on LAN, or LAN push fails with a non-policy error;
+        // unauthenticated MCP callers pass `override_auto_sync_filters = false` to enforce live
+        // sync policy across both LAN and cloud paths (`#5505`).
         let selection = TargetSelection::explicit_or_none([peer.to_owned()]);
+        let sync_policy =
+            (!override_auto_sync_filters).then(|| self.paste_sync.live_paste_sync_config());
         let mut disallowed = HashSet::new();
         if info.as_ref().is_some_and(|peer_info| !peer_info.allow_send) {
             disallowed.insert(peer.to_owned());
         }
-        match SyncTargetPlanner::plan_manual_send(
+        match SyncTargetPlanner::plan_manual_send_with_policy(
             &self.local_id,
             paste.as_ref(),
             info.as_ref(),
             &selection,
             ManualSendKind::File,
+            sync_policy.as_ref(),
         ) {
             Ok(planned) => {
                 if let Some(address) = planned.http_address {
                     match self
                         .file_push_service
-                        .push_files(planned.paste.clone(), peer, &address)
+                        .push_files_with_policy(
+                            planned.paste.clone(),
+                            peer,
+                            &address,
+                            override_auto_sync_filters,
+                        )
                         .await
                     {
                         Ok(outcome) => Ok(outcome),
@@ -574,7 +604,7 @@ impl PasteSender {
                                         planned.paste,
                                         &selection,
                                         &failed,
-                                        true,
+                                        override_auto_sync_filters,
                                         &disallowed,
                                     )
                                     .await
@@ -600,7 +630,7 @@ impl PasteSender {
                                 planned.paste,
                                 &selection,
                                 &HashSet::new(),
-                                true,
+                                override_auto_sync_filters,
                                 &disallowed,
                             )
                             .await
@@ -629,12 +659,20 @@ impl PasteSender {
                     && paste.app_instance_id == self.local_id
                     && paste.is_file_type()
                 {
+                    if let Some(policy) = sync_policy.as_ref()
+                        && !policy.allows_paste(paste)
+                    {
+                        return Err(ClientApiError::with_code(
+                            Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+                            Code::SYNC_NOT_ALLOW_SEND_BY_APP.name(),
+                        ));
+                    }
                     match cloud_bridge
                         .on_local_sync_planned(
                             paste,
                             &selection,
                             &HashSet::new(),
-                            true,
+                            override_auto_sync_filters,
                             &disallowed,
                         )
                         .await
@@ -656,6 +694,7 @@ impl PasteSender {
 fn is_file_policy_rejection_for_cloud_fallback(error: &ClientApiError) -> bool {
     error.error_code().is_some_and(|code| {
         code == Code::SYNC_NOT_ALLOW_SEND_BY_USER.code()
+            || code == Code::SYNC_NOT_ALLOW_SEND_BY_APP.code()
             || code == Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER.code()
             || code == Code::SYNC_PASTE_REJECTED_BY_PEER.code()
     })

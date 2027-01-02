@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crosspaste_ui_core::{
     MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, NotificationMessageType,
     PastePanelButtonSize, SettingsPatch, SettingsSnapshot, StorageStatisticsViewModel, ThemeMode,
-    clean_time_options,
+    clean_time_options, text_retention_options_for_selection,
 };
 use gtk4::glib;
 use gtk4::pango;

@@ -42,6 +42,8 @@ pub fn storage_settings_only_counters_changed(
         && prev.enable_expiration_cleanup == next.enable_expiration_cleanup
         && prev.image_clean_time_index == next.image_clean_time_index
         && prev.file_clean_time_index == next.file_clean_time_index
+        && prev.text_retention_minutes == next.text_retention_minutes
+        && prev.clear_system_clipboard_on_expire == next.clear_system_clipboard_on_expire
         && prev.enable_threshold_cleanup == next.enable_threshold_cleanup
 }
 
@@ -399,6 +401,63 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
         ));
     }
     if settings.enable_expiration_cleanup {
+        let text_opts = text_retention_options_for_selection(settings.text_retention_minutes);
+        let text_labels: Vec<String> = text_opts
+            .iter()
+            .map(|opt| {
+                if opt.quantity == 0 {
+                    ctrl.translate(&opt.unit_key)
+                } else {
+                    format!("{} {}", opt.quantity, ctrl.translate(&opt.unit_key))
+                }
+            })
+            .collect();
+        let text_idx = text_opts
+            .iter()
+            .position(|o| o.minutes == settings.text_retention_minutes)
+            .unwrap_or(0);
+        let text_dd = {
+            let c = ctrl.clone();
+            let opts = text_opts.clone();
+            setting_dropdown_button(
+                &text_labels,
+                text_idx,
+                Rc::new(move |idx| {
+                    if let Some(opt) = opts.get(idx) {
+                        c.update_settings_patch(SettingsPatch {
+                            text_retention_minutes: Some(opt.minutes),
+                            ..Default::default()
+                        });
+                    }
+                }),
+            )
+        };
+        clean_rows.push(setting_list_item(
+            Some((CrossPasteIcon::Article, palette.icon_colors.blue)),
+            &ctrl.translate("text_retention_period"),
+            Some(&ctrl.translate("text_retention_period_desc")),
+            Some(text_dd.upcast()),
+            false,
+            None,
+        ));
+
+        if settings.text_retention_minutes > 0 {
+            let c = ctrl.clone();
+            clean_rows.push(setting_switch_item(
+                Some((CrossPasteIcon::ContentPaste, palette.icon_colors.cyan)),
+                &ctrl.translate("clear_clipboard_on_text_expire"),
+                Some(&ctrl.translate("clear_clipboard_on_text_expire_desc")),
+                settings.clear_system_clipboard_on_expire,
+                true,
+                Box::new(move |v| {
+                    c.update_settings_patch(SettingsPatch {
+                        clear_system_clipboard_on_expire: Some(v),
+                        ..Default::default()
+                    });
+                }),
+            ));
+        }
+
         let img_idx = time_opts
             .iter()
             .position(|o| o.index == settings.image_clean_time_index)

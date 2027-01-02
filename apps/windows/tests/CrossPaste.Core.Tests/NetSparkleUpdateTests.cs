@@ -548,6 +548,9 @@ public sealed class NetSparkleUpdateTests
 
             Assert.False(tampered.Succeeded);
             Assert.True(tampered.SignatureInvalid);
+            Assert.False(
+                File.Exists(dl.DownloadedFilePath!),
+                "Tampered download failing Ed25519 verification must be deleted from disk.");
         }
         finally
         {
@@ -1921,5 +1924,117 @@ public sealed class NetSparkleUpdateTests
         await sparkleStore.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: false);
         Assert.False(sparkleStore.HasPortableZipUpdateAvailable);
         Assert.Null(sparkleStore.FormatPortableUpdateTrayLabel(localeStore));
+    }
+
+    [Fact]
+    public async Task NetSparkleUpdateDriver_DownloadTimeoutSurfacesFailureAndPreCancelAbortsCleanly()
+    {
+        var (publicKey, _) = GenerateEd25519KeyPair();
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var baseUrl = $"http://127.0.0.1:{port}";
+
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    break;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        // Accept connection and intentionally stall without sending response headers.
+                        try
+                        {
+                            await Task.Delay(Timeout.InfiniteTimeSpan, serverCts.Token).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Expected on shutdown.
+                        }
+                    }
+                });
+            }
+        }, serverCts.Token);
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "CrossPaste Timeout Dl " + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var settings = SettingsStore.DefaultSnapshot(appVersion: "3.0.1");
+            var candidate = new SparkleUpdateCandidate(
+                Version: "3.2.0",
+                Tag: "3.2.0.1",
+                DownloadUrl: $"{baseUrl}/CrossPaste-3.2.0-x64.exe",
+                ReleaseUrl: $"{baseUrl}/releases/tag/3.2.0.1",
+                Signature: "sig-placeholder");
+
+            // 1. Download timeout must report failure (not silent user cancellation) and leave no partial file.
+            using (var timeoutDriver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: false,
+                publicEd25519KeyOverride: publicKey,
+                targetArchitecture: Architecture.X64,
+                downloadDirectory: tempDir,
+                allowEnvironmentOverrides: false,
+                downloadTimeout: TimeSpan.FromMilliseconds(250)))
+            {
+                var outcome = await timeoutDriver.DownloadUpdateAsync(
+                    settings,
+                    candidate,
+                    onProgressPercent: null,
+                    CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.False(outcome.Succeeded);
+                Assert.False(outcome.Canceled);
+                Assert.False(outcome.SignatureInvalid);
+                Assert.NotNull(outcome.ErrorMessage);
+                Assert.Empty(Directory.GetFiles(tempDir));
+            }
+
+            // 2. Pre-canceled token must abort cleanly without writing partial files to disk.
+            using (var cancelDriver = new NetSparkleUpdateDriver(
+                isPackagedStoreAppOverride: false,
+                publicEd25519KeyOverride: publicKey,
+                targetArchitecture: Architecture.X64,
+                downloadDirectory: tempDir,
+                allowEnvironmentOverrides: false,
+                downloadTimeout: TimeSpan.FromSeconds(5)))
+            using (var canceledCts = new CancellationTokenSource())
+            {
+                canceledCts.Cancel();
+                var outcome = await cancelDriver.DownloadUpdateAsync(
+                    settings,
+                    candidate,
+                    onProgressPercent: null,
+                    canceledCts.Token).WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.False(outcome.Succeeded);
+                Assert.True(outcome.Canceled);
+                Assert.Empty(Directory.GetFiles(tempDir));
+            }
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            await Task.WhenAny(serverTask, Task.Delay(500));
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
     }
 }

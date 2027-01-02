@@ -234,7 +234,6 @@ impl From<DeviceChannelBadgeKind> for ui::DeviceChannelBadgeKind {
         }
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DeviceLanInfo {
     pub user_name: String,

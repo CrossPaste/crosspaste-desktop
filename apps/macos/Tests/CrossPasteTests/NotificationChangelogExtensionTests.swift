@@ -93,14 +93,30 @@ final class NotificationChangelogExtensionTests: XCTestCase {
 
         var socksSettings = SettingsStore.defaultSnapshot()
         socksSettings.useManualProxy = true
-        socksSettings.proxyType = "SOCKS"
-        socksSettings.proxyHost = "127.0.0.1"
+        socksSettings.proxyType = " socks "
+        socksSettings.proxyHost = "[::1]"
         socksSettings.proxyPort = "1080"
+        XCTAssertTrue(UpdateCheckStore.hasValidManualProxy(socksSettings))
         let socksSession = UpdateCheckStore.makeSession(from: socksSettings)
         defer { socksSession.invalidateAndCancel() }
         let socksProxy = socksSession.configuration.connectionProxyDictionary
-        XCTAssertEqual(socksProxy?[kCFNetworkProxiesSOCKSProxy as String] as? String, "127.0.0.1")
+        XCTAssertEqual(socksProxy?[kCFNetworkProxiesSOCKSProxy as String] as? String, "::1")
         XCTAssertEqual(socksProxy?[kCFNetworkProxiesSOCKSPort as String] as? Int, 1080)
+
+        for invalidHost in ["", "http://127.0.0.1", "127.0.0.1:7890", "fe80::1%12", "bad host"] {
+            var badSettings = SettingsStore.defaultSnapshot()
+            badSettings.useManualProxy = true
+            badSettings.proxyType = "HTTP"
+            badSettings.proxyHost = invalidHost
+            badSettings.proxyPort = "7890"
+            XCTAssertFalse(
+                UpdateCheckStore.hasValidManualProxy(badSettings),
+                "Expected invalid manual proxy host to be rejected: \(invalidHost)"
+            )
+            let session = UpdateCheckStore.makeSession(from: badSettings)
+            defer { session.invalidateAndCancel() }
+            XCTAssertNil(session.configuration.connectionProxyDictionary)
+        }
     }
 
     func testSparkleLaunchConfigurationGuardsUnbundledTestAndMissingKey() {
@@ -157,6 +173,21 @@ final class NotificationChangelogExtensionTests: XCTestCase {
             releasesPageURL: endpoints.releasesUrl
         )
         XCTAssertFalse(badKey.shouldStartSparkle)
+
+        for badFeed in ["https://", "https:///appcast.xml", "https://crosspaste.com/\nappcast.xml", "file:///appcast.xml"] {
+            let badFeedConfig = SparkleLaunchConfiguration(
+                isAppBundle: true,
+                isRunningUnderTests: false,
+                feedURLString: badFeed,
+                publicEDKey: validKey,
+                currentVersion: "3.0.0",
+                releasesPageURL: endpoints.releasesUrl
+            )
+            XCTAssertFalse(
+                badFeedConfig.shouldStartSparkle,
+                "Expected invalid Sparkle feed URL to be rejected: \(badFeed)"
+            )
+        }
     }
 
     @MainActor

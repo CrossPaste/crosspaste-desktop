@@ -11,7 +11,7 @@
 //! - Debounces burst notifications before invoking `AppHost::notify_network_changed` and
 //!   `AppHost::notify_system_wake`.
 
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -141,6 +141,70 @@ impl Drop for LinuxNetworkWakeMonitor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollAction {
+    Continue,
+    Recv,
+    DegradeToWakeOnly,
+}
+
+fn classify_poll_result(
+    ready: libc::c_int,
+    revents: libc::c_short,
+    errno: Option<i32>,
+) -> PollAction {
+    if ready < 0 {
+        return if errno == Some(libc::EINTR) {
+            PollAction::Continue
+        } else {
+            PollAction::DegradeToWakeOnly
+        };
+    }
+    if ready == 0 {
+        return PollAction::Continue;
+    }
+    if (revents & (libc::POLLHUP | libc::POLLNVAL)) != 0 {
+        return PollAction::DegradeToWakeOnly;
+    }
+    if (revents & (libc::POLLIN | libc::POLLERR)) != 0 {
+        return PollAction::Recv;
+    }
+    PollAction::DegradeToWakeOnly
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecvOutcome {
+    NotifyNetworkChanged,
+    Ignore,
+    DegradeToWakeOnly,
+}
+
+fn classify_recv_result(n: isize, revents: libc::c_short, errno: Option<i32>) -> RecvOutcome {
+    if n > 0 {
+        return RecvOutcome::NotifyNetworkChanged;
+    }
+    if n == 0 {
+        return if (revents & libc::POLLERR) != 0 {
+            RecvOutcome::DegradeToWakeOnly
+        } else {
+            RecvOutcome::Ignore
+        };
+    }
+    match errno {
+        // On AF_NETLINK sockets, a burst of events overflows the receive buffer and sets
+        // `sk_err = ENOBUFS` (signaled as `POLLERR`). `recv()` clears the error and reports
+        // `ENOBUFS`; treat it as a debounced network change instead of spinning on `POLLERR`.
+        Some(libc::ENOBUFS) => RecvOutcome::NotifyNetworkChanged,
+        Some(libc::EINTR) => RecvOutcome::Ignore,
+        Some(e)
+            if (e == libc::EAGAIN || e == libc::EWOULDBLOCK) && (revents & libc::POLLERR) == 0 =>
+        {
+            RecvOutcome::Ignore
+        }
+        _ => RecvOutcome::DegradeToWakeOnly,
+    }
+}
+
 fn run_monitor_loop<N, W>(stop: Arc<AtomicBool>, on_network_changed: N, on_system_wake: W)
 where
     N: Fn(),
@@ -156,9 +220,9 @@ where
     }
 
     while !stop.load(Ordering::Acquire) {
-        if let Some(fd) = netlink_fd {
+        if let Some(raw_fd) = netlink_fd.as_ref().map(AsRawFd::as_raw_fd) {
             let mut pfd = libc::pollfd {
-                fd,
+                fd: raw_fd,
                 events: libc::POLLIN,
                 revents: 0,
             };
@@ -167,28 +231,60 @@ where
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                // SAFETY: `fd` is a valid open netlink socket and `buf` is writable for `buf.len()`.
-                let n = unsafe {
-                    libc::recv(
-                        fd,
-                        buf.as_mut_ptr().cast::<libc::c_void>(),
-                        buf.len(),
-                        libc::MSG_DONTWAIT,
-                    )
-                };
-                if n > 0 && net_gate.should_emit(Instant::now()) {
-                    on_network_changed();
-                }
-            } else if ready < 0 {
-                let errno = std::io::Error::last_os_error().raw_os_error();
-                if errno != Some(libc::EINTR) {
+            let poll_errno = (ready < 0)
+                .then(|| std::io::Error::last_os_error().raw_os_error())
+                .flatten();
+            match classify_poll_result(ready, pfd.revents, poll_errno) {
+                PollAction::Continue => {}
+                PollAction::DegradeToWakeOnly => {
                     tracing::warn!(
-                        "RTNETLINK poll error (errno={errno:?}); switching to wake-only"
+                        ready,
+                        revents = pfd.revents,
+                        errno = ?poll_errno,
+                        "RTNETLINK poll failed; switching to wake-only"
                     );
-                    close_fd(fd);
+                    drop(netlink_fd);
                     run_wake_only_loop(&stop, &mut wake_detector, &on_system_wake);
                     return;
+                }
+                PollAction::Recv => {
+                    // SAFETY: `raw_fd` is a valid open netlink socket owned by `netlink_fd` and
+                    // `buf` is writable for `buf.len()`.
+                    let n = unsafe {
+                        libc::recv(
+                            raw_fd,
+                            buf.as_mut_ptr().cast::<libc::c_void>(),
+                            buf.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    let recv_errno = (n < 0)
+                        .then(|| std::io::Error::last_os_error().raw_os_error())
+                        .flatten();
+                    match classify_recv_result(n, pfd.revents, recv_errno) {
+                        RecvOutcome::NotifyNetworkChanged => {
+                            if recv_errno == Some(libc::ENOBUFS) {
+                                tracing::debug!(
+                                    "RTNETLINK socket overflowed (ENOBUFS); notifying network change"
+                                );
+                            }
+                            if net_gate.should_emit(Instant::now()) {
+                                on_network_changed();
+                            }
+                        }
+                        RecvOutcome::Ignore => {}
+                        RecvOutcome::DegradeToWakeOnly => {
+                            tracing::warn!(
+                                n,
+                                revents = pfd.revents,
+                                errno = ?recv_errno,
+                                "RTNETLINK recv failed; switching to wake-only"
+                            );
+                            drop(netlink_fd);
+                            run_wake_only_loop(&stop, &mut wake_detector, &on_system_wake);
+                            return;
+                        }
+                    }
                 }
             }
         } else {
@@ -201,10 +297,6 @@ where
         {
             on_system_wake();
         }
-    }
-
-    if let Some(fd) = netlink_fd {
-        close_fd(fd);
     }
 }
 
@@ -226,7 +318,7 @@ fn run_wake_only_loop<W: Fn()>(
     }
 }
 
-fn open_rtnetlink_socket() -> Option<RawFd> {
+fn open_rtnetlink_socket() -> Option<OwnedFd> {
     // SAFETY: Standard POSIX/Linux socket creation with valid AF_NETLINK / NETLINK_ROUTE constants.
     let fd = unsafe {
         libc::socket(
@@ -242,6 +334,8 @@ fn open_rtnetlink_socket() -> Option<RawFd> {
         );
         return None;
     }
+    // SAFETY: `fd` is a newly created, valid, uniquely owned file descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
     // SAFETY: `sockaddr_nl` is a POD C struct; zero-initialization is valid.
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -252,7 +346,7 @@ fn open_rtnetlink_socket() -> Option<RawFd> {
     // SAFETY: `addr` is properly initialized and sized for `bind`.
     let rc = unsafe {
         libc::bind(
-            fd,
+            owned.as_raw_fd(),
             (&addr as *const libc::sockaddr_nl).cast::<libc::sockaddr>(),
             std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
         )
@@ -262,18 +356,10 @@ fn open_rtnetlink_socket() -> Option<RawFd> {
             "Failed to bind RTNETLINK socket: {}",
             std::io::Error::last_os_error()
         );
-        close_fd(fd);
         return None;
     }
 
-    Some(fd)
-}
-
-fn close_fd(fd: RawFd) {
-    // SAFETY: `fd` is an owned file descriptor returned by `libc::socket`.
-    unsafe {
-        libc::close(fd);
-    }
+    Some(owned)
 }
 
 fn read_linux_clocks_ms() -> Option<(i64, i64)> {
@@ -322,5 +408,63 @@ mod tests {
         assert!(!gate.should_emit(t0 + Duration::from_millis(100)));
         assert!(!gate.should_emit(t0 + Duration::from_millis(499)));
         assert!(gate.should_emit(t0 + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn classify_poll_and_recv_handle_pollerr_enobufs_and_fatal_events() {
+        assert_eq!(classify_poll_result(0, 0, None), PollAction::Continue);
+        assert_eq!(
+            classify_poll_result(-1, 0, Some(libc::EINTR)),
+            PollAction::Continue
+        );
+        assert_eq!(
+            classify_poll_result(-1, 0, Some(libc::EBADF)),
+            PollAction::DegradeToWakeOnly
+        );
+        assert_eq!(
+            classify_poll_result(1, libc::POLLHUP, None),
+            PollAction::DegradeToWakeOnly
+        );
+        assert_eq!(
+            classify_poll_result(1, libc::POLLNVAL, None),
+            PollAction::DegradeToWakeOnly
+        );
+        assert_eq!(
+            classify_poll_result(1, libc::POLLERR | libc::POLLHUP, None),
+            PollAction::DegradeToWakeOnly
+        );
+        assert_eq!(
+            classify_poll_result(1, libc::POLLIN, None),
+            PollAction::Recv
+        );
+        assert_eq!(
+            classify_poll_result(1, libc::POLLERR, None),
+            PollAction::Recv
+        );
+
+        assert_eq!(
+            classify_recv_result(64, libc::POLLIN, None),
+            RecvOutcome::NotifyNetworkChanged
+        );
+        assert_eq!(
+            classify_recv_result(-1, libc::POLLERR, Some(libc::ENOBUFS)),
+            RecvOutcome::NotifyNetworkChanged
+        );
+        assert_eq!(
+            classify_recv_result(-1, libc::POLLIN, Some(libc::EAGAIN)),
+            RecvOutcome::Ignore
+        );
+        assert_eq!(
+            classify_recv_result(-1, libc::POLLERR, Some(libc::EAGAIN)),
+            RecvOutcome::DegradeToWakeOnly
+        );
+        assert_eq!(
+            classify_recv_result(-1, libc::POLLERR, Some(libc::EBADF)),
+            RecvOutcome::DegradeToWakeOnly
+        );
+        assert_eq!(
+            classify_recv_result(0, libc::POLLERR, None),
+            RecvOutcome::DegradeToWakeOnly
+        );
     }
 }

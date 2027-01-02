@@ -373,6 +373,7 @@ mod tests {
             role: PakeRole::Acceptor,
             mode: crate::pairing::session::PairingMode::ManualPin,
             qr_token_id: None,
+            qr_generation: None,
             request_id: format!("req-{id}"),
             peer_app_instance_id: format!("peer-{id}"),
             peer_display_name: format!("Device {id}"),

@@ -464,38 +464,42 @@ impl SyncClientApi {
                 "Concurrent peer pin conflict during TLS bootstrap",
             ));
         }
-        match secure_store.find_peer_by_spki_sha256(&observed_server_spki) {
-            Ok(Some(owner)) if owner != target_app_instance_id => {
-                tracing::warn!(
-                    peer = %target_app_instance_id,
-                    owner = %owner,
-                    "TLS bootstrap aborted: confirmed SPKI was claimed by another peer"
-                );
-                return Err(ClientApiError::with_code(
-                    StandardErrorCode::UNTRUSTED_IDENTITY,
-                    "Server SPKI already pinned to another peer",
-                ));
+        let store_for_pin = secure_store.clone();
+        let peer_for_pin = target_app_instance_id.to_owned();
+        let pin_result = tokio::task::spawn_blocking(move || -> Result<(), ClientApiError> {
+            match store_for_pin.find_peer_by_spki_sha256(&observed_server_spki) {
+                Ok(Some(owner)) if owner != peer_for_pin => {
+                    tracing::warn!(
+                        peer = %peer_for_pin,
+                        owner = %owner,
+                        "TLS bootstrap aborted: confirmed SPKI was claimed by another peer"
+                    );
+                    return Err(ClientApiError::with_code(
+                        StandardErrorCode::UNTRUSTED_IDENTITY,
+                        "Server SPKI already pinned to another peer",
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => return Err(ClientApiError::UnknownError),
             }
-            Ok(_) => {}
-            Err(_) => return Err(ClientApiError::UnknownError),
-        }
 
-        secure_store
-            .save_peer_tls_pin(
-                target_app_instance_id,
-                &observed_server_spki,
-                MAX_TRANSPORT_VERSION,
-            )
-            .map_err(|e| {
-                tracing::error!(
-                    peer = %target_app_instance_id,
-                    "Failed to persist peer TLS pin after bootstrap: {e}"
-                );
-                ClientApiError::with_code(
-                    StandardErrorCode::UNTRUSTED_IDENTITY,
-                    "Failed to persist peer TLS pin",
-                )
-            })?;
+            store_for_pin
+                .save_peer_tls_pin(&peer_for_pin, &observed_server_spki, MAX_TRANSPORT_VERSION)
+                .map_err(|e| {
+                    tracing::error!(
+                        peer = %peer_for_pin,
+                        "Failed to persist peer TLS pin after bootstrap: {e}"
+                    );
+                    ClientApiError::with_code(
+                        StandardErrorCode::UNTRUSTED_IDENTITY,
+                        "Failed to persist peer TLS pin",
+                    )
+                })?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| ClientApiError::UnknownError)?;
+        pin_result?;
         self.paste_client
             .invalidate_peer_tls_pool(target_app_instance_id);
         tracing::info!(

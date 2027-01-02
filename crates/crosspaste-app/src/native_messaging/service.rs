@@ -25,8 +25,8 @@ use super::protocol::{
     DEV_CHROME_EXTENSION_IDS_ENV, DEV_EXTENSION_STATUS_DIR_NAME, DEV_STATE_FILE_NAME,
     DISABLE_NATIVE_MESSAGING_REGISTRATION_ENV, EXTENSION_STATUS_DIR_NAME, ExtensionConflictEvent,
     HOST_NAME, MANIFEST_FILE_NAME, NativeHostState, STATE_FILE_NAME, build_manifest_json,
-    evaluate_extension_conflict, read_extension_status_report, resolve_allowed_extension_ids,
-    write_restricted_json_atomic,
+    evaluate_extension_conflict, native_host_state_from_runtime, read_extension_status_report,
+    resolve_allowed_extension_ids, write_restricted_json_atomic,
 };
 
 /// Browser `NativeMessagingHosts` directories relative to `$HOME` on macOS.
@@ -510,7 +510,7 @@ impl NativeMessagingHostService {
     pub fn current_state(&self) -> NativeHostState {
         let snapshot = self.cloud_session.current_snapshot();
         let cloud_sync_enabled = self.config_manager.current().sync.enable_cloud_sync;
-        NativeHostState::from_runtime(std::process::id(), &snapshot, cloud_sync_enabled)
+        native_host_state_from_runtime(std::process::id(), &snapshot, cloud_sync_enabled)
     }
 
     /// Returns the currently active same-machine extension conflict, if any.
@@ -619,7 +619,7 @@ impl NativeMessagingHostService {
             let live_state = {
                 let snapshot = session_rx.borrow_and_update().clone();
                 let cfg_enabled = config_rx.borrow_and_update().1.sync.enable_cloud_sync;
-                NativeHostState::from_runtime(std::process::id(), &snapshot, cfg_enabled)
+                native_host_state_from_runtime(std::process::id(), &snapshot, cfg_enabled)
             };
             if last_written.as_ref() != Some(&live_state) && self.write_state_files(&live_state) {
                 last_written = Some(live_state.clone());

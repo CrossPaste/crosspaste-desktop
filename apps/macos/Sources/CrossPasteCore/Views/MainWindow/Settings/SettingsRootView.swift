@@ -101,6 +101,12 @@ struct SettingsRootView: View {
             .padding(.horizontal, CrossPasteUISize.medium)
             .padding(.bottom, CrossPasteUISize.medium)
         }
+        .onAppear {
+            settingsStore.refreshLaunchAtLogin()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            settingsStore.refreshLaunchAtLogin()
+        }
     }
 
     /// 1:1 visual match with Kotlin `LanguageSettingItemView.kt`: a standard list row with

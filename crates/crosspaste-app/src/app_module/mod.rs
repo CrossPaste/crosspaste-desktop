@@ -380,15 +380,8 @@ impl AppModule {
             remote_ingest,
             cloud_sync_coordinator.clone(),
         );
-        let control = ControlSubsystem::new(
-            &bootstrap,
-            &app_info,
-            &storage,
-            &paste,
-            &sync,
-            cloud_sync_coordinator.clone(),
-            image_writer,
-        );
+        let control =
+            ControlSubsystem::new(&bootstrap, &app_info, &storage, &paste, &sync, image_writer);
         let native_messaging_host = NativeMessagingHostService::new(
             bootstrap.user_dir.clone(),
             dev_native_host_pointer_dir(&bootstrap.user_dir),
@@ -595,11 +588,13 @@ impl AppModule {
         self.cloud_sync_coordinator.on_network_or_wake();
     }
 
-    /// Recovers discovery and peer connections after the host machine wakes from sleep:
-    /// refreshes live interfaces, forces a full mDNS daemon rebuild (replacing stale multicast
-    /// sockets even when the IP address is unchanged), and triggers immediate peer liveness/reconnect.
+    /// Recovers discovery, peer connections, and wall-clock expiration timers after the host
+    /// machine wakes from sleep: refreshes live interfaces, forces a full mDNS daemon rebuild
+    /// (replacing stale multicast sockets even when the IP address is unchanged), triggers
+    /// immediate peer liveness/reconnect, and re-evaluates scheduled text expiration deadlines.
     pub fn notify_system_wake(&self) {
         self.sync.notify_system_wake();
+        self.paste.notify_system_wake();
         self.cloud_sync_coordinator.on_network_or_wake();
     }
 

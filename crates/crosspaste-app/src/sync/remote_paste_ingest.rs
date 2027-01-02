@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use crosspaste_core::dto::push::PushPrepareResponse;
 use crosspaste_core::dto::sync::HostInfo;
 use crosspaste_core::exception::StandardErrorCode as Code;
+use crosspaste_core::paste::native_formats::sanitize_native_formats_in_paste_with_non_file_limit;
 use crosspaste_core::paste::{PasteData, PasteItem};
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::{CloudPasteReceipt, InTransactionGuardReject, SqlPasteDao};
@@ -31,8 +32,8 @@ use crate::striped_mutex::StripedMutex;
 
 use super::files_index::validate_file_transfer_metadata;
 use super::paste_receive::{
-    PasteDisposition, bind_peer, classify, non_file_limit_bytes, store_live_discard,
-    store_live_with_account,
+    PasteDisposition, bind_peer_identity, classify, non_file_limit_bytes, store_live_discard,
+    store_live_with_account, strip_unsyncable_file_companions,
 };
 use super::paste_sync_queue::{PasteSyncQueue, RelayPasteGuard};
 use super::paste_sync_service::policy::{
@@ -191,7 +192,6 @@ pub trait RemoteIngestGuard: Send + Sync {
     ) -> RemoteIngestDecision {
         RemoteIngestDecision::Allow
     }
-
     /// Invoked after an unfinished LAN `LOADING` file receive fails, expires, or is discarded
     /// on startup recovery so any staged `CloudPendingFallbackEntity` can seamlessly take over
     /// via R2 cloud blob download. MUST NOT be called when a receive was suppressed by tombstone
@@ -209,10 +209,11 @@ pub struct NoOpRemoteIngestGuard;
 
 impl RemoteIngestGuard for NoOpRemoteIngestGuard {}
 
-/// Binds an incoming [`PasteData`] to its transport-authenticated [`RemoteOrigin`] identity,
-/// marks `remote = true`, and sanitizes native clipboard formats.
+/// Binds an incoming [`PasteData`] to its transport-authenticated [`RemoteOrigin`] identity and
+/// marks `remote = true` without touching native clipboard formats (each ingress path sanitizes
+/// native formats once with its own budget on the appropriate thread).
 pub fn bind_authenticated_remote_identity(paste: &mut PasteData, origin: &RemoteOrigin) {
-    bind_peer(paste, origin.app_instance_id());
+    bind_peer_identity(paste, origin.app_instance_id());
 }
 
 /// Normalizes and bounds incoming relay-seen peer IDs.
@@ -431,13 +432,15 @@ impl RemotePasteIngest {
                 );
             }
         };
+        let max_non_file_bytes = self.live_max_non_file_bytes();
         bind_authenticated_remote_identity(&mut paste, &origin);
+        strip_unsyncable_file_companions(&mut paste);
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut paste, max_non_file_bytes);
         if let RemoteIngestDecision::Suppress(reason) =
             self.guard.check_before_ingest(&paste, &origin)
         {
             return CloudIngestOutcome::Suppressed(reason);
         }
-        let max_non_file_bytes = self.live_max_non_file_bytes();
         if classify(&paste, max_non_file_bytes) != PasteDisposition::Store {
             return CloudIngestOutcome::DiscardedByPolicy;
         }
@@ -513,7 +516,10 @@ impl RemotePasteIngest {
         origin: RemoteOrigin,
         seen: BTreeSet<String>,
     ) -> Result<Option<i64>, Code> {
+        let max_non_file_bytes = self.live_max_non_file_bytes();
         bind_authenticated_remote_identity(&mut paste, &origin);
+        strip_unsyncable_file_companions(&mut paste);
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut paste, max_non_file_bytes);
         let source = origin.app_instance_id().to_owned();
         let icon_source = paste.source.clone();
         let has_url_item = paste
@@ -521,7 +527,6 @@ impl RemotePasteIngest {
             .any(|item| matches!(item, PasteItem::Url(_)));
         let dao = self.dao.clone();
         let peers = self.peers.clone();
-        let max_non_file_bytes = self.live_max_non_file_bytes();
         let enable_relay = self.live_enable_relay();
         let sync_queue = self.sync_queue.clone();
         let recent = self.recent.clone();
@@ -624,6 +629,8 @@ impl RemotePasteIngest {
             );
             return Err(Code::SYNC_PASTE_ERROR);
         }
+        let max_non_file_bytes = self.live_max_non_file_bytes();
+        sanitize_native_formats_in_paste_with_non_file_limit(paste, max_non_file_bytes);
         if matches!(
             self.guard.check_before_ingest(paste, origin),
             RemoteIngestDecision::Suppress(_)
@@ -631,7 +638,7 @@ impl RemotePasteIngest {
             store_live_discard(self.dao.clone(), paste.clone()).await?;
             return Ok(LiveFileAdmission::Settled);
         }
-        if classify(paste, self.live_max_non_file_bytes()) == PasteDisposition::Discard {
+        if classify(paste, max_non_file_bytes) == PasteDisposition::Discard {
             store_live_discard(self.dao.clone(), paste.clone()).await?;
             return Ok(LiveFileAdmission::Settled);
         }
@@ -852,6 +859,8 @@ pub(super) fn receive_pull_batch_blocking(
         let is_newest = index + 1 == len;
         bind_authenticated_remote_identity(&mut paste, origin);
         paste.create_time = first_time + index as i64;
+        strip_unsyncable_file_companions(&mut paste);
+        sanitize_native_formats_in_paste_with_non_file_limit(&mut paste, max_non_file_bytes);
         if matches!(
             guard.check_before_ingest(&paste, origin),
             RemoteIngestDecision::Suppress(_)
@@ -861,8 +870,15 @@ pub(super) fn receive_pull_batch_blocking(
         }
         let disposition = classify(&paste, max_non_file_bytes);
         if disposition == PasteDisposition::NeedsDownload {
-            // HTTP file pull serves only file and image pastes. Leave mixed records pending.
+            // HTTP file pull serves only file and image pastes; settle any un-downloadable
+            // non-file record defensively so it can never pin `pull_after_id` forever.
             if !paste.is_file_type() {
+                tracing::debug!(
+                    peer,
+                    id = paste.id,
+                    "Discarding un-downloadable non-file pull record"
+                );
+                dao.complete_pull_receipt(&paste, false)?;
                 continue;
             }
             match validate_file_transfer_metadata(&paste) {

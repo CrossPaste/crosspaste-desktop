@@ -814,12 +814,22 @@ async fn malformed_file_records_settle_and_valid_files_remain_pending() {
         [14]
     );
     assert_eq!(dao.pull_after_id(peer).unwrap(), Some(13));
+    // Mixed non-file pastes (12, 15) strip un-downloadable file/image companions, store their
+    // primary non-file content, and settle their pull receipts so only real file paste 14 stays
+    // pending (preventing mixed Office/WPS/iWork pastes from pinning `pull_after_id` forever).
     assert_eq!(
         dao.reserve_pull_receipts(peer, &[10, 11, 12, 13, 14, 15])
             .unwrap(),
-        [14, 15]
+        [14]
     );
-    assert!(dao.get_paste_data_list(10).unwrap().is_empty());
+    let stored = dao.get_paste_data_list(10).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(
+        stored
+            .iter()
+            .all(|paste| paste.paste_collection.paste_items.is_empty()),
+        "un-downloadable file/image companions must be stripped on non-file pull"
+    );
 }
 
 #[tokio::test]

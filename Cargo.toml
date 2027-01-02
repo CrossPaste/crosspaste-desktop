@@ -28,11 +28,14 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sys-locale = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Omit `env-filter` (and `regex-automata`) across the workspace; `crosspaste-app::logging`
+# uses `tracing_subscriber::filter::Targets` + `reload::Layer` for `RUST_LOG` and runtime
+# `enableDebugMode` level switching.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std", "tracing-log"] }
 unic-langid = "0.9"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "v7"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tempfile = "3"
 
 # Keep file/line info for workspace backtraces while stripping dependency debuginfo
@@ -50,6 +53,19 @@ debug = false
 # UniFFI metadata symbols intact during `uniffi-bindgen` extraction (platform packaging
 # scripts strip final executables after linking).
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
+
+# Preserve speed-focused optimization on hot cryptographic and compression crates.
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+[profile.release.package.p256]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3

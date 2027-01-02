@@ -26,7 +26,9 @@ use self::formatter::McpPasteItemFormatter;
 use self::protocol::McpDispatcher;
 use self::resources::McpResourceProvider;
 use self::tools::McpToolProvider;
-use self::transport::{TransportState, mcp_router};
+use self::transport::{
+    DEFAULT_TCP_WRITE_TIMEOUT, TransportState, WriteTimeoutListener, mcp_router,
+};
 
 /// Default MCP server port (Kotlin `DesktopMcpServer.DEFAULT_PORT`).
 pub const DEFAULT_PORT: u16 = 13130;
@@ -166,8 +168,9 @@ impl DesktopMcpServer {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = TcpListener::bind(addr).await?;
         let bound_port = listener.local_addr()?.port();
+        let listener = WriteTimeoutListener::new(listener, DEFAULT_TCP_WRITE_TIMEOUT);
         let (shutdown_http, shutdown_http_rx) = oneshot::channel::<()>();
-        let transport_state = TransportState::new(self.dispatcher.clone());
+        let transport_state = TransportState::new(self.dispatcher.clone(), bound_port);
         let router = mcp_router(transport_state.clone());
         let task = tokio::spawn(async move {
             let server = axum::serve(listener, router).with_graceful_shutdown(async move {
@@ -198,7 +201,6 @@ async fn stop_instance(instance: RunningInstance) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use crosspaste_core::app_info::AppInfo;
@@ -217,7 +219,6 @@ mod tests {
 
     struct TestFixture {
         _dir: tempfile::TempDir,
-        data_dir: PathBuf,
         paste_dao: Arc<SqlPasteDao>,
         tag_dao: Arc<SqlPasteTagDao>,
         sync_dao: Arc<SqlSyncRuntimeInfoDao>,
@@ -264,7 +265,6 @@ mod tests {
             );
             Self {
                 _dir: dir,
-                data_dir,
                 paste_dao,
                 tag_dao,
                 sync_dao,
@@ -318,6 +318,8 @@ mod tests {
         // 2. Legacy POST with expired session returns 404 "Session not found" (Kotlin parity).
         let legacy_missing = client
             .post(format!("{base}/?sessionId=expired"))
+            .header("Content-Type", "application/json")
+            .body("{}")
             .send()
             .await
             .unwrap();
@@ -538,7 +540,8 @@ mod tests {
         assert_eq!(stats_json["types"]["color"]["count"], 1);
 
         // Image paste returns inline ImageContent when platform image encoder is available.
-        let img_path = fx.data_dir.join("sample.png");
+        let external_dir = tempfile::tempdir().unwrap();
+        let img_path = external_dir.path().join("sample.png");
         let writer = system_image_writer();
         let rgba = crosspaste_platform::image::RgbaImage {
             width: 2,
@@ -947,10 +950,17 @@ mod tests {
     #[tokio::test]
     async fn idle_and_capped_sessions_evict_and_close_streams() {
         let fx = TestFixture::new();
-        let state =
-            TransportState::with_limits(fx.server.dispatcher.clone(), Duration::from_millis(50), 2);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let state = TransportState::with_limits(
+            fx.server.dispatcher.clone(),
+            port,
+            transport::TransportLimits {
+                session_idle_timeout: Duration::from_millis(50),
+                max_streamable_sessions: 2,
+                ..transport::TransportLimits::default()
+            },
+        );
         let router = mcp_router(state.clone());
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -1048,11 +1058,11 @@ mod tests {
         let mcp_url = format!("{base}/mcp");
         let client = reqwest::Client::new();
 
-        // 1. Duplicate Origin header smuggling (first valid loopback, second evil) -> 403.
+        // 1. Duplicate Origin header smuggling (first valid same-port loopback, second evil) -> 403.
         let mut smuggled_headers = reqwest::header::HeaderMap::new();
         smuggled_headers.append(
             reqwest::header::ORIGIN,
-            reqwest::header::HeaderValue::from_static("http://localhost:13130"),
+            reqwest::header::HeaderValue::from_str(&format!("http://localhost:{port}")).unwrap(),
         );
         smuggled_headers.append(
             reqwest::header::ORIGIN,
@@ -1212,6 +1222,7 @@ mod tests {
         // 12. Legacy `/sse` + `/message` alias works and rejects missing sessionId / bad JSON.
         let no_sid = client
             .post(format!("{base}/message"))
+            .header("Content-Type", "application/json")
             .body("{}")
             .send()
             .await
@@ -1236,6 +1247,7 @@ mod tests {
 
         let bad_legacy_json = client
             .post(format!("{base}{endpoint}"))
+            .header("Content-Type", "application/json")
             .body("{invalid")
             .send()
             .await
@@ -1471,5 +1483,568 @@ mod tests {
         );
 
         fx.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn post_endpoints_require_json_content_type_and_allow_charset_params() {
+        let fx = TestFixture::new();
+        let port = free_port().await;
+        fx.server.restart(i32::from(port)).await.unwrap();
+
+        let base = format!("http://127.0.0.1:{port}");
+        let mcp_url = format!("{base}/mcp");
+        let client = reqwest::Client::new();
+
+        // Open both legacy SSE endpoints to obtain valid sessionIds.
+        let mut root_sse = client
+            .get(format!("{base}/"))
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        let root_ep = String::from_utf8(root_sse.chunk().await.unwrap().unwrap().to_vec())
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .unwrap()
+            .to_owned();
+
+        let mut alias_sse = client
+            .get(format!("{base}/sse"))
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        let alias_ep = String::from_utf8(alias_sse.chunk().await.unwrap().unwrap().to_vec())
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .unwrap()
+            .to_owned();
+
+        let add_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "add_to_clipboard", "arguments": {"content": "csrf attempt"}}
+        })
+        .to_string();
+
+        let post_targets = [
+            mcp_url.clone(),
+            format!("{base}{root_ep}"),
+            format!("{base}{alias_ep}"),
+        ];
+
+        // Non-JSON and missing Content-Type POSTs must be rejected with 415 without executing tools.
+        for target in &post_targets {
+            let missing_ct = client
+                .post(target)
+                .body(add_payload.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                missing_ct.status(),
+                reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "missing Content-Type on {target}"
+            );
+
+            for bad_ct in [
+                "text/plain",
+                "text/plain; charset=utf-8",
+                "application/x-www-form-urlencoded",
+                "multipart/form-data; boundary=----boundary",
+            ] {
+                let resp = client
+                    .post(target)
+                    .header("Content-Type", bad_ct)
+                    .body(add_payload.clone())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Content-Type {bad_ct} on {target}"
+                );
+            }
+
+            let mut dup_ct = reqwest::header::HeaderMap::new();
+            dup_ct.append(
+                reqwest::header::CONTENT_TYPE,
+                reqwest::header::HeaderValue::from_static("application/json"),
+            );
+            dup_ct.append(
+                reqwest::header::CONTENT_TYPE,
+                reqwest::header::HeaderValue::from_static("text/plain"),
+            );
+            let dup_resp = client
+                .post(target)
+                .headers(dup_ct)
+                .body(add_payload.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                dup_resp.status(),
+                reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "duplicate Content-Type on {target}"
+            );
+        }
+
+        // No clipboard mutation occurred from any rejected POST.
+        assert!(
+            fx.paste_dao
+                .get_latest_loaded_paste_data()
+                .unwrap()
+                .is_none()
+        );
+
+        // `application/json; charset=utf-8` succeeds on Streamable HTTP and both legacy endpoints.
+        let ping_body = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}).to_string();
+        let mcp_ok = client
+            .post(&mcp_url)
+            .header("Content-Type", "application/json; charset=utf-8")
+            .body(ping_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_ok.status(), reqwest::StatusCode::OK);
+        let mcp_json: Value = mcp_ok.json().await.unwrap();
+        assert_eq!(mcp_json["id"], 7);
+
+        let root_ok = client
+            .post(format!("{base}{root_ep}"))
+            .header("Content-Type", "application/json; charset=utf-8")
+            .body(ping_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(root_ok.status(), reqwest::StatusCode::ACCEPTED);
+        let root_msg =
+            String::from_utf8(root_sse.chunk().await.unwrap().unwrap().to_vec()).unwrap();
+        assert!(root_msg.contains("\"id\":7"), "{root_msg}");
+
+        let alias_ok = client
+            .post(format!("{base}{alias_ep}"))
+            .header("Content-Type", "APPLICATION/JSON; charset=UTF-8")
+            .body(ping_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alias_ok.status(), reqwest::StatusCode::ACCEPTED);
+        let alias_msg =
+            String::from_utf8(alias_sse.chunk().await.unwrap().unwrap().to_vec()).unwrap();
+        assert!(alias_msg.contains("\"id\":7"), "{alias_msg}");
+
+        fx.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn rejects_cross_port_loopback_origin_and_cross_site_fetch_metadata() {
+        let fx = TestFixture::new();
+        let port = free_port().await;
+        fx.server.restart(i32::from(port)).await.unwrap();
+
+        let other_port = if port == 3000 { 3001 } else { 3000 };
+        let base = format!("http://127.0.0.1:{port}");
+        let mcp_url = format!("{base}/mcp");
+        let client = reqwest::Client::new();
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+
+        // Cross-port, portless, and https loopback Origins must be rejected with 403.
+        for bad_origin in [
+            format!("http://localhost:{other_port}"),
+            format!("http://127.0.0.1:{other_port}"),
+            format!("http://[::1]:{other_port}"),
+            "http://localhost".to_owned(),
+            "http://127.0.0.1".to_owned(),
+            format!("https://localhost:{port}"),
+            format!("https://127.0.0.1:{port}"),
+        ] {
+            let post_resp = client
+                .post(&mcp_url)
+                .header("Origin", &bad_origin)
+                .json(&ping)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                post_resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "POST /mcp with Origin {bad_origin}"
+            );
+
+            let sse_resp = client
+                .get(format!("{base}/sse"))
+                .header("Origin", &bad_origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                sse_resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "GET /sse with Origin {bad_origin}"
+            );
+        }
+
+        // Duplicate same-port Origin headers are also rejected with 403.
+        let mut dup_origin = reqwest::header::HeaderMap::new();
+        let same_port_origin = format!("http://127.0.0.1:{port}");
+        dup_origin.append(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_str(&same_port_origin).unwrap(),
+        );
+        dup_origin.append(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_str(&same_port_origin).unwrap(),
+        );
+        let dup_origin_resp = client
+            .post(&mcp_url)
+            .headers(dup_origin)
+            .json(&ping)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_origin_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Same-port loopback HTTP Origins pass.
+        for good_origin in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+        ] {
+            let resp = client
+                .post(&mcp_url)
+                .header("Origin", &good_origin)
+                .json(&ping)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "POST /mcp with same-port Origin {good_origin}"
+            );
+        }
+
+        // Sec-Fetch-Site: cross-site and same-site (e.g. cross-port no-cors GET) are rejected with 403.
+        for bad_site in ["cross-site", "same-site", "invalid"] {
+            let sse_root = client
+                .get(format!("{base}/"))
+                .header("Sec-Fetch-Site", bad_site)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                sse_root.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "GET / with Sec-Fetch-Site: {bad_site}"
+            );
+
+            let sse_alias = client
+                .get(format!("{base}/sse"))
+                .header("Sec-Fetch-Site", bad_site)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                sse_alias.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "GET /sse with Sec-Fetch-Site: {bad_site}"
+            );
+
+            let post_resp = client
+                .post(&mcp_url)
+                .header("Sec-Fetch-Site", bad_site)
+                .json(&ping)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                post_resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "POST /mcp with Sec-Fetch-Site: {bad_site}"
+            );
+        }
+
+        // Sec-Fetch-Site: same-origin and none are accepted.
+        for good_site in ["same-origin", "none"] {
+            let resp = client
+                .post(&mcp_url)
+                .header("Sec-Fetch-Site", good_site)
+                .json(&ping)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "POST /mcp with Sec-Fetch-Site: {good_site}"
+            );
+        }
+
+        fx.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_batch_enforces_count_and_cumulative_response_byte_limits() {
+        let fx = TestFixture::new();
+        let port = free_port().await;
+        fx.server.restart(i32::from(port)).await.unwrap();
+
+        let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+        let client = reqwest::Client::new();
+
+        // Exact max batch size succeeds.
+        let at_limit: Vec<Value> = (0..transport::DEFAULT_MAX_BATCH_SIZE)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let ok_resp = mcp_post(&client, &mcp_url, None, Value::Array(at_limit)).await;
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        let ok_arr: Value = ok_resp.json().await.unwrap();
+        assert_eq!(
+            ok_arr.as_array().unwrap().len(),
+            transport::DEFAULT_MAX_BATCH_SIZE
+        );
+
+        // Exceeding max batch size returns 400 + JSON-RPC ERR_INVALID_REQUEST (-32600).
+        let over_limit: Vec<Value> = (0..=transport::DEFAULT_MAX_BATCH_SIZE)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let err_resp = mcp_post(&client, &mcp_url, None, Value::Array(over_limit)).await;
+        assert_eq!(err_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let err_json: Value = err_resp.json().await.unwrap();
+        assert_eq!(err_json["error"]["code"], protocol::ERR_INVALID_REQUEST);
+
+        fx.server.stop().await;
+
+        // Cumulative batch response byte limit rejects oversized batch, reports bounded partial
+        // execution metadata, and short-circuits remaining calls.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let capped_port = listener.local_addr().unwrap().port();
+        let state = TransportState::with_limits(
+            fx.server.dispatcher.clone(),
+            capped_port,
+            transport::TransportLimits {
+                max_batch_response_bytes: 220,
+                ..transport::TransportLimits::default()
+            },
+        );
+        let router = mcp_router(state.clone());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let capped_url = format!("http://127.0.0.1:{capped_port}/mcp");
+        // Item 0 (add_to_clipboard) executes and fits within 220 bytes; item 1 (get_paste_item)
+        // overflows 220 bytes; item 2 (add_to_clipboard) must NOT execute.
+        let capped_resp = mcp_post(
+            &client,
+            &capped_url,
+            None,
+            json!([
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "add_to_clipboard", "arguments": {"content": "executed before overflow"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_paste_item", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add_to_clipboard", "arguments": {"content": "must not execute"}}}
+            ]),
+        )
+        .await;
+        assert_eq!(capped_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(capped_resp.headers().get("Mcp-Session-Id").is_none());
+        let capped_json: Value = capped_resp.json().await.unwrap();
+        assert_eq!(capped_json["error"]["code"], protocol::ERR_INVALID_REQUEST);
+        assert!(
+            capped_json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("after dispatching 2 of 3 request(s)"),
+            "{capped_json}"
+        );
+        assert_eq!(capped_json["error"]["data"]["partialExecution"], true);
+        assert_eq!(capped_json["error"]["data"]["maxResponseBytes"], 220);
+        assert_eq!(capped_json["error"]["data"]["batchSize"], 3);
+        assert_eq!(capped_json["error"]["data"]["dispatchedCount"], 2);
+        assert_eq!(capped_json["error"]["data"]["completedResponses"], 1);
+        assert_eq!(capped_json["error"]["data"]["failedIndex"], 1);
+
+        // Item 0 executed, while trailing item 2 in the aborted batch must NOT have executed.
+        let all_items = fx
+            .paste_dao
+            .search_paste_data(&crosspaste_storage::paste::PasteSearch::new(Vec::new(), 10))
+            .unwrap();
+        assert_eq!(all_items.len(), 1);
+        match all_items[0].paste_appear_item.as_ref().unwrap() {
+            PasteItem::Text(t) => assert_eq!(t.text, "executed before overflow"),
+            other => panic!("expected first text item, got {other:?}"),
+        }
+
+        // Verify an aborted batch containing `initialize` cleans up its unacknowledged session.
+        let init_overflow = mcp_post(
+            &client,
+            &capped_url,
+            None,
+            json!([
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_paste_item", "arguments": {}}}
+            ]),
+        )
+        .await;
+        assert_eq!(init_overflow.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(init_overflow.headers().get("Mcp-Session-Id").is_none());
+
+        state.close_all_streams();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_unscoped_and_per_session_streams_enforce_caps_and_idle_reaping() {
+        let fx = TestFixture::new();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = TransportState::with_limits(
+            fx.server.dispatcher.clone(),
+            port,
+            transport::TransportLimits {
+                session_idle_timeout: Duration::from_millis(250),
+                max_streamable_sessions: 4,
+                max_streams_per_session: 2,
+                max_unscoped_streams: 2,
+                max_sse_sessions: 2,
+                ..transport::TransportLimits::default()
+            },
+        );
+        let router = mcp_router(state.clone());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let mcp_url = format!("{base}/mcp");
+        let client = reqwest::Client::new();
+
+        // 1. Legacy SSE cap = 2 -> 3rd gets 503; idle reaper closes them and frees slots.
+        let mut sse1 = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(sse1.status(), reqwest::StatusCode::OK);
+        let _ = sse1.chunk().await.unwrap().expect("sse1 endpoint");
+
+        let mut sse2 = client.get(format!("{base}/sse")).send().await.unwrap();
+        assert_eq!(sse2.status(), reqwest::StatusCode::OK);
+        let _ = sse2.chunk().await.unwrap().expect("sse2 endpoint");
+
+        let sse3 = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(sse3.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        // Wait for background reaper to evict both idle legacy SSE streams.
+        let sse1_eof = tokio::time::timeout(Duration::from_secs(2), sse1.chunk())
+            .await
+            .expect("idle legacy SSE stream 1 did not close")
+            .unwrap();
+        assert!(sse1_eof.is_none());
+        let sse2_eof = tokio::time::timeout(Duration::from_secs(2), sse2.chunk())
+            .await
+            .expect("idle legacy SSE stream 2 did not close")
+            .unwrap();
+        assert!(sse2_eof.is_none());
+
+        // Slot is now free again.
+        let sse_reopened = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(sse_reopened.status(), reqwest::StatusCode::OK);
+        drop(sse_reopened);
+
+        // 2. Unscoped GET /mcp cap = 2 -> 3rd gets 503; idle reaper closes them and frees slots.
+        let mut u1 = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(u1.status(), reqwest::StatusCode::OK);
+        let mut u2 = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(u2.status(), reqwest::StatusCode::OK);
+
+        let u3 = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(u3.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        let u1_eof = tokio::time::timeout(Duration::from_secs(2), u1.chunk())
+            .await
+            .expect("idle unscoped stream 1 did not close")
+            .unwrap();
+        assert!(u1_eof.is_none());
+        let u2_eof = tokio::time::timeout(Duration::from_secs(2), u2.chunk())
+            .await
+            .expect("idle unscoped stream 2 did not close")
+            .unwrap();
+        assert!(u2_eof.is_none());
+
+        let u_reopened = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(u_reopened.status(), reqwest::StatusCode::OK);
+        drop(u_reopened);
+
+        // 3. Per-session GET /mcp cap = 2 -> 3rd gets 503.
+        let init_resp = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25"}
+            }),
+        )
+        .await;
+        let sid = init_resp
+            .headers()
+            .get("Mcp-Session-Id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let _s1 = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", &sid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(_s1.status(), reqwest::StatusCode::OK);
+        let _s2 = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", &sid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(_s2.status(), reqwest::StatusCode::OK);
+
+        let s3 = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", &sid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(s3.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        state.close_all_streams();
+        task.abort();
     }
 }

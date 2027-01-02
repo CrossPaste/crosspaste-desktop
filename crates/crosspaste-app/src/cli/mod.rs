@@ -3,10 +3,11 @@
 
 pub mod api;
 pub mod binary;
-pub mod editor;
+pub mod direct;
 pub mod endpoint;
 pub mod image_transcoder;
 pub mod pairing;
+pub mod pin_display;
 pub mod routing;
 pub mod server;
 pub mod watch;

@@ -18,6 +18,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
+use crate::config::ConfigManager;
 use crate::net::HostAndPort;
 use crate::net::client_api::push::PushClientApi;
 use crate::net::client_api::{ClientApiError, ClientApiResult};
@@ -56,14 +57,54 @@ fn read_grant_contents(path: &Path) -> std::io::Result<String> {
     }
 }
 
-fn write_grant_atomically(dir: &Path, path: &Path, expires_at: i64) -> std::io::Result<()> {
+/// Scope of a per-peer `/pull/file` grant recorded during push->pull fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExplicitFilePullGrant {
+    /// No active grant for `(peer, paste_id)`.
+    None,
+    /// Authorizes `/pull/file` for `peer`, while still enforcing live `sync.contentTypes` and
+    /// `sync.fileSizeLimit` (used for MCP `sync_paste_to_device` and relayed remote pastes).
+    PolicyBound,
+    /// Authorizes `/pull/file` for `peer` AND overrides auto-sync content-type / file-size
+    /// filters for explicit human UI/CLI manual sends of local non-MCP pastes.
+    ManualOverride,
+}
+
+fn parse_grant_record(raw: &str) -> Option<(i64, bool)> {
+    let trimmed = raw.trim();
+    if let Some((ts, mode)) = trimmed.split_once(':') {
+        let expires_at = ts.parse::<i64>().ok()?;
+        let override_filters = match mode {
+            "override" => true,
+            "policy" => false,
+            _ => return None,
+        };
+        Some((expires_at, override_filters))
+    } else {
+        // Legacy timestamp-only marker: preserve pull access without policy bypass.
+        let expires_at = trimmed.parse::<i64>().ok()?;
+        Some((expires_at, false))
+    }
+}
+
+fn write_grant_atomically(
+    dir: &Path,
+    path: &Path,
+    expires_at: i64,
+    override_auto_sync_filters: bool,
+) -> std::io::Result<()> {
     static WRITE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut temp = tempfile::Builder::new()
         .prefix("grant-")
         .suffix(".tmp")
         .tempfile_in(dir)?;
-    temp.write_all(expires_at.to_string().as_bytes())?;
+    let mode = if override_auto_sync_filters {
+        "override"
+    } else {
+        "policy"
+    };
+    temp.write_all(format!("{expires_at}:{mode}").as_bytes())?;
     temp.flush()?;
     #[cfg(windows)]
     {
@@ -102,14 +143,29 @@ fn explicit_pull_grant_path(paths: &UserDataPathProvider, peer: &str, paste_id: 
     explicit_pull_grants_dir(paths).join(format!("{paste_id}-{hex}.grant"))
 }
 
-/// Records a short-lived per-peer pull grant so a file/image paste delivered via push->pull
-/// fallback (explicit manual sends — including MCP items and items excluded by auto-sync
-/// content-type or file-size settings — as well as relayed remote pastes) can be served over
-/// `/pull/file` to that target peer without exposing it to automatic history pulls.
+/// Records a short-lived per-peer pull grant with manual-override scope (for explicit human
+/// UI/CLI manual sends of local non-MCP pastes).
+#[cfg(test)]
 pub(crate) fn grant_explicit_file_pull(
     paths: &UserDataPathProvider,
     peer: &str,
     paste_id: i64,
+) -> std::io::Result<()> {
+    grant_explicit_file_pull_with_policy(paths, peer, paste_id, true)
+}
+
+/// Records a short-lived per-peer pull grant so a file/image paste delivered via push->pull
+/// fallback can be served over `/pull/file` to that target peer without exposing it to automatic
+/// history pulls.
+///
+/// Only grants with `override_auto_sync_filters == true` permit `/pull/file` to bypass live
+/// `sync.contentTypes` and `sync.fileSizeLimit` filters (and `/pull/file` additionally never
+/// grants that override to `source == "MCP"` or remote pastes).
+pub(crate) fn grant_explicit_file_pull_with_policy(
+    paths: &UserDataPathProvider,
+    peer: &str,
+    paste_id: i64,
+    override_auto_sync_filters: bool,
 ) -> std::io::Result<()> {
     if paste_id <= 0 || peer.is_empty() {
         return Err(std::io::Error::new(
@@ -128,11 +184,8 @@ pub(crate) fn grant_explicit_file_pull(
                 continue;
             }
             if let Ok(raw) = read_grant_contents(&path) {
-                let expired = raw
-                    .trim()
-                    .parse::<i64>()
-                    .ok()
-                    .is_none_or(|expires_at| now > expires_at);
+                let expired =
+                    parse_grant_record(&raw).is_none_or(|(expires_at, _)| now > expires_at);
                 if expired {
                     let _ = std::fs::remove_file(&path);
                 }
@@ -141,39 +194,52 @@ pub(crate) fn grant_explicit_file_pull(
     }
     let expires_at = now.saturating_add(EXPLICIT_PULL_GRANT_TTL_MS);
     let target_path = explicit_pull_grant_path(paths, peer, paste_id);
-    write_grant_atomically(&dir, &target_path, expires_at)
+    write_grant_atomically(&dir, &target_path, expires_at, override_auto_sync_filters)
 }
 
-/// Checks whether `peer` holds an active explicit file-pull grant for `paste_id` (refreshing the
-/// TTL when less than half remains so long chunk transfers stay alive without per-chunk writes,
-/// and deleting expired markers).
+/// Inspects whether `peer` holds an active explicit file-pull grant for `paste_id` (refreshing
+/// the TTL while preserving its grant scope when less than half remains, and deleting expired
+/// markers).
+pub(crate) fn explicit_file_pull_grant(
+    paths: &UserDataPathProvider,
+    peer: &str,
+    paste_id: i64,
+) -> ExplicitFilePullGrant {
+    if paste_id <= 0 || peer.is_empty() {
+        return ExplicitFilePullGrant::None;
+    }
+    let path = explicit_pull_grant_path(paths, peer, paste_id);
+    let Ok(raw) = read_grant_contents(&path) else {
+        return ExplicitFilePullGrant::None;
+    };
+    let now = now_epoch_millis();
+    let Some((expires_at, override_filters)) = parse_grant_record(&raw) else {
+        let _ = std::fs::remove_file(&path);
+        return ExplicitFilePullGrant::None;
+    };
+    if now > expires_at {
+        let _ = std::fs::remove_file(&path);
+        return ExplicitFilePullGrant::None;
+    }
+    if expires_at.saturating_sub(now) < EXPLICIT_PULL_GRANT_REFRESH_THRESHOLD_MS {
+        let refreshed = now.saturating_add(EXPLICIT_PULL_GRANT_TTL_MS);
+        let dir = explicit_pull_grants_dir(paths);
+        let _ = write_grant_atomically(&dir, &path, refreshed, override_filters);
+    }
+    if override_filters {
+        ExplicitFilePullGrant::ManualOverride
+    } else {
+        ExplicitFilePullGrant::PolicyBound
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn is_explicit_file_pull_granted(
     paths: &UserDataPathProvider,
     peer: &str,
     paste_id: i64,
 ) -> bool {
-    if paste_id <= 0 || peer.is_empty() {
-        return false;
-    }
-    let path = explicit_pull_grant_path(paths, peer, paste_id);
-    let Ok(raw) = read_grant_contents(&path) else {
-        return false;
-    };
-    let now = now_epoch_millis();
-    let Some(expires_at) = raw.trim().parse::<i64>().ok() else {
-        let _ = std::fs::remove_file(&path);
-        return false;
-    };
-    if now > expires_at {
-        let _ = std::fs::remove_file(&path);
-        return false;
-    }
-    if expires_at.saturating_sub(now) < EXPLICIT_PULL_GRANT_REFRESH_THRESHOLD_MS {
-        let refreshed = now.saturating_add(EXPLICIT_PULL_GRANT_TTL_MS);
-        let dir = explicit_pull_grants_dir(paths);
-        let _ = write_grant_atomically(&dir, &path, refreshed);
-    }
-    true
+    explicit_file_pull_grant(paths, peer, paste_id) != ExplicitFilePullGrant::None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +253,7 @@ pub struct FilePushService {
     paths: Arc<UserDataPathProvider>,
     chunk_slots: Arc<Semaphore>,
     progress: Option<Arc<PasteSyncProgressManager>>,
+    config_manager: Option<Arc<ConfigManager>>,
 }
 
 impl FilePushService {
@@ -196,11 +263,17 @@ impl FilePushService {
             paths,
             chunk_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_CHUNKS)),
             progress: None,
+            config_manager: None,
         }
     }
 
     pub fn with_progress_manager(mut self, progress: Arc<PasteSyncProgressManager>) -> Self {
         self.progress = Some(progress);
+        self
+    }
+
+    pub fn with_config_manager(mut self, config_manager: Arc<ConfigManager>) -> Self {
+        self.config_manager = Some(config_manager);
         self
     }
 
@@ -210,7 +283,19 @@ impl FilePushService {
         peer: &str,
         address: &HostAndPort,
     ) -> ClientApiResult<FileSendOutcome> {
-        self.push_files_with_seen(paste, peer, address, &[]).await
+        self.push_files_internal(paste, peer, address, &[], true)
+            .await
+    }
+
+    pub async fn push_files_with_policy(
+        &self,
+        paste: PasteData,
+        peer: &str,
+        address: &HostAndPort,
+        override_auto_sync_filters: bool,
+    ) -> ClientApiResult<FileSendOutcome> {
+        self.push_files_internal(paste, peer, address, &[], override_auto_sync_filters)
+            .await
     }
 
     pub async fn push_files_with_seen(
@@ -219,6 +304,18 @@ impl FilePushService {
         peer: &str,
         address: &HostAndPort,
         seen: &[String],
+    ) -> ClientApiResult<FileSendOutcome> {
+        self.push_files_internal(paste, peer, address, seen, false)
+            .await
+    }
+
+    async fn push_files_internal(
+        &self,
+        paste: PasteData,
+        peer: &str,
+        address: &HostAndPort,
+        seen: &[String],
+        override_auto_sync_filters: bool,
     ) -> ClientApiResult<FileSendOutcome> {
         if !paste.is_file_type() {
             return Err(ClientApiError::with_code(
@@ -240,15 +337,32 @@ impl FilePushService {
                 }) =>
             {
                 // Verify that the sender can serve the same source through /pull/file and record a
-                // scoped per-peer grant so explicit manual sends (including MCP items or items
-                // excluded by auto-sync content-type / file-size settings) and relayed remote
-                // pastes can complete fallback pull without opening automatic history pulls.
+                // scoped per-peer grant. Only explicit human UI/CLI manual sends of local non-MCP
+                // pastes receive `override_auto_sync_filters`; MCP sends and relayed remote pastes
+                // stay bound by live sync policy.
                 let paths = self.paths.clone();
                 let source = paste.clone();
                 let target_peer = peer.to_owned();
+                let grant_override = override_auto_sync_filters
+                    && !source.remote
+                    && source.source.as_deref() != Some("MCP");
+                if !grant_override
+                    && let Some(config_manager) = &self.config_manager
+                    && !config_manager.current().sync.allows_paste(&source)
+                {
+                    return Err(ClientApiError::with_code(
+                        Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+                        "Fallback file pull blocked by configured content type or file size policy",
+                    ));
+                }
                 tokio::task::spawn_blocking(move || {
                     let index = FilesIndex::for_send(&source, &paths, CHUNK_SIZE, total_size)?;
-                    grant_explicit_file_pull(&paths, &target_peer, source.id)?;
+                    grant_explicit_file_pull_with_policy(
+                        &paths,
+                        &target_peer,
+                        source.id,
+                        grant_override,
+                    )?;
                     Ok::<_, std::io::Error>(index)
                 })
                 .await
@@ -661,6 +775,97 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.error_code(), Some(Code::PUSH_SESSION_REJECTED.code()));
         assert_eq!(state.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn policy_bound_fallback_checks_live_sync_policy_before_notifying_peer() {
+        let (_dir, paths, mut paste) = source();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let mut initial_cfg = crate::config::AppConfig::default();
+        initial_cfg.sync.content_types.file = false;
+        let config_manager = Arc::new(ConfigManager::for_user_dir(cfg_dir.path(), initial_cfg));
+        let service = service(paths.clone(), Duration::from_millis(200))
+            .with_config_manager(config_manager.clone());
+
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let count = notifications.clone();
+        let server = serve(Router::new().route(
+            "/sync/paste",
+            post(move |request: Request| {
+                let count = count.clone();
+                async move {
+                    if request.headers().contains_key(headers::SYNC_MODE) {
+                        return fail_response(Code::PUSH_SESSION_REJECTED);
+                    }
+                    count.fetch_add(1, Ordering::Relaxed);
+                    success_response()
+                }
+            }),
+        ))
+        .await;
+        let addr = HostAndPort::new(LOOPBACK, server.port);
+
+        // 1. Human manual send of an MCP-sourced file cannot receive a ManualOverride pull grant;
+        //    when live policy blocks files, fallback must fail directly instead of reporting
+        //    PullAccepted while `/pull/file` would reject every chunk.
+        paste.source = Some("MCP".into());
+        let err = service
+            .push_files(paste.clone(), "receiver", &addr)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            Some(Code::SYNC_NOT_ALLOW_SEND_BY_APP.code())
+        );
+        assert_eq!(notifications.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            explicit_file_pull_grant(&paths, "receiver", paste.id),
+            ExplicitFilePullGrant::None
+        );
+
+        // 2. Non-override (`override_auto_sync_filters = false`) fallback on a regular file also
+        //    fails before creating a grant or notifying the peer when live policy blocks it.
+        paste.source = Some("Finder".into());
+        let err = service
+            .push_files_with_policy(paste.clone(), "receiver", &addr, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            Some(Code::SYNC_NOT_ALLOW_SEND_BY_APP.code())
+        );
+        assert_eq!(notifications.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            explicit_file_pull_grant(&paths, "receiver", paste.id),
+            ExplicitFilePullGrant::None
+        );
+
+        // 3. Human manual send of a regular non-MCP file still falls back with ManualOverride.
+        assert_eq!(
+            service.push_files(paste.clone(), "receiver", &addr).await,
+            Ok(FileSendOutcome::PullAccepted)
+        );
+        assert_eq!(notifications.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            explicit_file_pull_grant(&paths, "receiver", paste.id),
+            ExplicitFilePullGrant::ManualOverride
+        );
+
+        // 4. Once live policy allows files, fallback on an MCP-sourced file succeeds with a
+        //    PolicyBound grant.
+        config_manager
+            .update(|cfg| cfg.sync.content_types.file = true)
+            .unwrap();
+        paste.source = Some("MCP".into());
+        assert_eq!(
+            service.push_files(paste.clone(), "receiver", &addr).await,
+            Ok(FileSendOutcome::PullAccepted)
+        );
+        assert_eq!(notifications.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            explicit_file_pull_grant(&paths, "receiver", paste.id),
+            ExplicitFilePullGrant::PolicyBound
+        );
     }
 
     fn routes(
@@ -1083,26 +1288,26 @@ mod tests {
 
         // 1. A fresh grant with >= half TTL remaining is not rewritten on check.
         let fresh_expiry = now_epoch_millis() + EXPLICIT_PULL_GRANT_TTL_MS - 1_000;
-        write_grant_atomically(&grants_dir, &grant_path, fresh_expiry).unwrap();
-        assert!(is_explicit_file_pull_granted(&paths, "receiver", 42));
+        write_grant_atomically(&grants_dir, &grant_path, fresh_expiry, false).unwrap();
         assert_eq!(
-            fs::read_to_string(&grant_path)
-                .unwrap()
-                .trim()
-                .parse::<i64>()
-                .unwrap(),
-            fresh_expiry
+            explicit_file_pull_grant(&paths, "receiver", 42),
+            ExplicitFilePullGrant::PolicyBound
+        );
+        assert_eq!(
+            parse_grant_record(&fs::read_to_string(&grant_path).unwrap()),
+            Some((fresh_expiry, false))
         );
 
-        // 2. A grant with < half TTL remaining refreshes atomically.
+        // 2. A grant with < half TTL remaining refreshes atomically while preserving its scope.
         let near_expiry = now_epoch_millis() + 60_000;
-        write_grant_atomically(&grants_dir, &grant_path, near_expiry).unwrap();
-        assert!(is_explicit_file_pull_granted(&paths, "receiver", 42));
-        let refreshed = fs::read_to_string(&grant_path)
-            .unwrap()
-            .trim()
-            .parse::<i64>()
-            .unwrap();
+        write_grant_atomically(&grants_dir, &grant_path, near_expiry, false).unwrap();
+        assert_eq!(
+            explicit_file_pull_grant(&paths, "receiver", 42),
+            ExplicitFilePullGrant::PolicyBound
+        );
+        let (refreshed, refreshed_override) =
+            parse_grant_record(&fs::read_to_string(&grant_path).unwrap()).unwrap();
+        assert!(!refreshed_override);
         assert!(refreshed >= now_epoch_millis() + EXPLICIT_PULL_GRANT_REFRESH_THRESHOLD_MS);
 
         // 3. Concurrent chunk checks, TTL refreshes, and explicit re-grants must never observe a
@@ -1139,7 +1344,7 @@ mod tests {
                 barrier.wait();
                 for _ in 0..100 {
                     let soon = now_epoch_millis() + 60_000;
-                    write_grant_atomically(&grants_dir, &grant_path, soon).unwrap();
+                    write_grant_atomically(&grants_dir, &grant_path, soon, true).unwrap();
                 }
             }));
         }

@@ -453,28 +453,35 @@ public final class PasteActionController {
             switch firstResult {
             case let .success(outcome):
                 guard outcome.writtenToClipboard else {
+                    ShellLogger.warn("PasteActionController", "Failed to write paste \(firstId) to clipboard")
                     finish(.failed(message: "Failed to write item to clipboard."))
                     return
                 }
                 firstOutcome = outcome
             case let .failure(error):
-                if let cpError = error as? CrossPasteError {
-                    finish(.failed(message: AppLifecycleController.describe(cpError)))
+                let detail = if let cpError = error as? CrossPasteError {
+                    AppLifecycleController.describe(cpError)
                 } else {
-                    finish(.failed(message: error.localizedDescription))
+                    error.localizedDescription
                 }
+                ShellLogger.warn("PasteActionController", "Paste \(firstId) failed: \(detail)")
+                finish(.failed(message: detail))
                 return
             }
 
-            let canAutoPaste = firstOutcome.readyToPaste
-                && permissionChecker.isAccessibilityTrusted(
-                    forTargetBundleIdentifier: targetBundleIdentifier
-                )
+            let accessibilityTrusted = permissionChecker.isAccessibilityTrusted(
+                forTargetBundleIdentifier: targetBundleIdentifier
+            )
+            let canAutoPaste = firstOutcome.readyToPaste && accessibilityTrusted
 
             onBeforeFocusRestore()
             let activationRequested = restoreFocus()
 
             guard canAutoPaste, activationRequested else {
+                ShellLogger.debug(
+                    "PasteActionController",
+                    "Degrading paste \(firstId) to manual paste (readyToPaste=\(firstOutcome.readyToPaste), accessibilityTrusted=\(accessibilityTrusted), activationRequested=\(activationRequested))"
+                )
                 finish(.copiedManualPasteRequired(pasteId: firstId))
                 return
             }
@@ -482,6 +489,10 @@ public final class PasteActionController {
             let focused = await self.waitForTargetFocus(isTargetFrontmost: isTargetFrontmost)
             guard self.activePasteToken == token, !Task.isCancelled else { return }
             guard focused else {
+                ShellLogger.debug(
+                    "PasteActionController",
+                    "Target app did not regain focus in time for paste \(firstId); falling back to manual paste"
+                )
                 finish(.copiedManualPasteRequired(pasteId: firstId))
                 return
             }

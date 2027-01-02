@@ -55,6 +55,7 @@ impl Platform {
     }
 
     /// Maps a cloud or LAN wire platform label (such as `"ios"`, `"macos"`, `"windows"`,
+    /// Maps a cloud or LAN wire platform label (such as `"ios"`, `"macos"`, `"windows"`,
     /// `"linux"`, `"android"`, `"ipad"`, `"harmonyos"`, `"extension"`, `"chrome"`) into a
     /// [`Platform`] with canonical wire `name`.
     pub fn from_wire_name(raw: &str) -> Self {

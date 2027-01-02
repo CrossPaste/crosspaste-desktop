@@ -77,14 +77,36 @@ impl McpToolProvider {
             );
         }
 
+        let bridge = self.app_bridge.clone();
         let tag_dao = self.paste_tag_dao.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             let tag = resolve_tag(&tag_dao, tag_id, tag_name.as_deref())?;
             let link_result = match action {
-                TagLinkAction::Bind => tag_dao.bind_paste_tag_checked(paste_id, tag.id),
-                TagLinkAction::Unbind => tag_dao.unbind_paste_tag_checked(paste_id, tag.id),
-            }
-            .map_err(|e| format!("Error: {e}"))?;
+                TagLinkAction::Bind => {
+                    if let Some(result) = bridge
+                        .as_ref()
+                        .and_then(|b| b.bind_paste_tag(paste_id, tag.id))
+                    {
+                        result.map_err(|e| format!("Error: {e}"))?
+                    } else {
+                        tag_dao
+                            .bind_paste_tag_checked(paste_id, tag.id)
+                            .map_err(|e| format!("Error: {e}"))?
+                    }
+                }
+                TagLinkAction::Unbind => {
+                    if let Some(result) = bridge
+                        .as_ref()
+                        .and_then(|b| b.unbind_paste_tag(paste_id, tag.id))
+                    {
+                        result.map_err(|e| format!("Error: {e}"))?
+                    } else {
+                        tag_dao
+                            .unbind_paste_tag_checked(paste_id, tag.id)
+                            .map_err(|e| format!("Error: {e}"))?
+                    }
+                }
+            };
             Ok::<(PasteTag, TagLinkOutcome), String>((tag, link_result))
         })
         .await;

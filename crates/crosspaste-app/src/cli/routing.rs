@@ -1,5 +1,6 @@
 //! Axum router implementing every `/cli/*` endpoint (1:1 port of Kotlin `CliRouting.kt`).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -16,22 +17,21 @@ use crosspaste_core::paste::search_content::create_search_terms;
 use crosspaste_core::paste::{PasteData, PasteItem, PasteType, create, paste_state, reader};
 use crosspaste_crypto::pairing::key_schedule::constant_time_equals;
 use crosspaste_platform::image::ImageWriter;
-use crosspaste_storage::paste::files::{clear_rendering_files, get_file_paths};
-use crosspaste_storage::paste::{PasteSearch, SqlPasteDao, SqlPasteTagDao};
-use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{Semaphore, mpsc};
-use tracing::warn;
 
 use crate::app_startup::update_launch_at_login_atomically;
 use crate::config::ConfigManager;
 use crate::config::cli_keys::{apply_cli_config_set, blocked_key_hint, resolve_cli_key};
-use crate::paste::paste_release_service::PasteReleaseService;
-use crate::paste::pasteboard_service::PasteboardService;
-use crate::rendering::OpenGraphScheduler;
-use crate::sync::cloud::CloudSyncOutboundBridge;
+use crate::paste::content_editor::{
+    EditPrecondition, PasteContentPatch, PasteEditRequest, UnifiedEditOutcome,
+};
+use crate::paste::paste_service::{
+    PasteAssetResolver, PasteDetailRecord, PasteHistoryQuery, PasteService, PasteServiceError,
+    PasteWriteRequestScope,
+};
 use crate::sync::paste_receive::non_file_limit_bytes;
 use crate::sync::sync_manager::SyncManager;
 
@@ -42,7 +42,6 @@ use super::api::{
     CliPasteDetailDto, CliPasteListDto, CliPasteSummaryDto, CliPasteUpdateRequest, CliStatusDto,
     CliTagCreateRequest, CliTagDto, CliTokenArm,
 };
-use super::editor::{self, EditOutcome};
 use super::image_transcoder::{
     CLI_IMAGE_MAX_SOURCE_BYTES, MAX_BOX_PX, read_image_bytes_bounded, transcode_image,
 };
@@ -60,18 +59,6 @@ const CLI_TEXT_IDENTIFIER: &str = "text/plain";
 const MAX_CLI_JSON_BODY_BYTES: usize = 128 * 1024 * 1024;
 const JSON_BODY_METADATA_OVERHEAD_BYTES: usize = 64 * 1024;
 
-/// Kotlin `PasteTag.colors` palette for new tags created via CLI.
-const TAG_COLORS: [i64; 8] = [
-    0xFFFF_3B30,
-    0xFFFF_9500,
-    0xFFFF_CC00,
-    0xFF4C_D964,
-    0xFF00_7AFF,
-    0xFFAF_52DE,
-    0xFFFF_2D55,
-    0xFF8E_8E93,
-];
-
 #[derive(Clone)]
 pub struct CliRouterState {
     pub app_info: AppInfo,
@@ -79,17 +66,11 @@ pub struct CliRouterState {
     pub config_manager: Arc<ConfigManager>,
     pub supports_paste_copy: Arc<AtomicBool>,
     pub apply_launch_at_login: Arc<AtomicBool>,
-    pub pasteboard_service: Option<Arc<PasteboardService>>,
-    pub paste_dao: Arc<SqlPasteDao>,
-    pub paste_release_service: Arc<PasteReleaseService>,
-    pub paste_tag_dao: Arc<SqlPasteTagDao>,
-    pub open_graph_scheduler: Arc<OpenGraphScheduler>,
+    pub paste_service: Arc<PasteService>,
     pub sync_manager: Arc<SyncManager>,
     pub sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
-    pub user_data_path_provider: Arc<UserDataPathProvider>,
     pub image_writer: Arc<dyn ImageWriter>,
     pub image_transcode_semaphore: Arc<Semaphore>,
-    pub cloud_bridge: Option<Arc<dyn CloudSyncOutboundBridge>>,
 }
 
 pub fn cli_router(state: CliRouterState) -> Router {
@@ -208,12 +189,17 @@ fn parse_id(raw: &str, err_msg: &str) -> Result<i64, (StatusCode, String)> {
 
 async fn handle_status(State(state): State<CliRouterState>) -> Response {
     let config = state.config_manager.current();
-    let paste_dao = state.paste_dao.clone();
+    let paste_service = state.paste_service.clone();
     let sync_dao = state.sync_runtime_info_dao.clone();
     let counts = tokio::task::spawn_blocking(move || {
-        let devices = sync_dao.get_all_sync_runtime_infos()?.len();
-        let pastes = paste_dao.get_active_count()?;
-        Ok::<_, crosspaste_storage::Error>((devices, pastes))
+        let devices = sync_dao
+            .get_all_sync_runtime_infos()
+            .map_err(|err| err.to_string())?
+            .len();
+        let pastes = paste_service
+            .active_paste_count()
+            .map_err(|err| err.to_string())?;
+        Ok::<_, String>((devices, pastes))
     })
     .await;
 
@@ -228,7 +214,7 @@ async fn handle_status(State(state): State<CliRouterState>) -> Response {
             paste_count,
         })
         .into_response(),
-        Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
@@ -244,10 +230,21 @@ async fn handle_paste_latest(
     Query(query): Query<IncludeRawQuery>,
 ) -> Response {
     let include_raw = query.include_raw.as_deref() == Some("true");
-    let dao = state.paste_dao.clone();
-    let paste = tokio::task::spawn_blocking(move || dao.get_latest_loaded_paste_data()).await;
-    match paste {
-        Ok(Ok(paste)) => respond_paste_detail(&state, paste, include_raw).await,
+    let paste_service = state.paste_service.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let Some(record) = paste_service.get_latest_loaded_paste_detail()? else {
+            return Ok::<_, PasteServiceError>(None);
+        };
+        Ok(Some(detail_record_to_dto(
+            &record,
+            include_raw,
+            paste_service.asset_resolver(),
+        )))
+    })
+    .await;
+    match detail {
+        Ok(Ok(Some(dto))) => Json(dto).into_response(),
+        Ok(Ok(None)) => msg(StatusCode::NOT_FOUND, "Paste not found."),
         Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -263,40 +260,37 @@ async fn handle_paste_by_id(
         Err((status, message)) => return msg(status, message),
     };
     let include_raw = query.include_raw.as_deref() == Some("true");
-    let dao = state.paste_dao.clone();
-    let paste = tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(id)).await;
-    match paste {
-        Ok(Ok(paste)) => respond_paste_detail(&state, paste, include_raw).await,
+    let paste_service = state.paste_service.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let record = paste_service.get_paste_detail(id)?;
+        Ok::<_, PasteServiceError>(detail_record_to_dto(
+            &record,
+            include_raw,
+            paste_service.asset_resolver(),
+        ))
+    })
+    .await;
+    match detail {
+        Ok(Ok(dto)) => Json(dto).into_response(),
+        Ok(Err(PasteServiceError::PasteNotFound { .. })) => {
+            msg(StatusCode::NOT_FOUND, "Paste not found.")
+        }
         Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
-async fn respond_paste_detail(
-    state: &CliRouterState,
-    paste: Option<PasteData>,
+fn detail_record_to_dto(
+    record: &PasteDetailRecord,
     include_raw: bool,
-) -> Response {
-    let Some(paste) = paste else {
-        return msg(StatusCode::NOT_FOUND, "Paste not found.");
-    };
-    let tag_dao = state.paste_tag_dao.clone();
-    let path_provider = state.user_data_path_provider.clone();
-    let dto = tokio::task::spawn_blocking(move || {
-        let tagged = !tag_dao.get_paste_tags(paste.id)?.is_empty();
-        Ok::<_, crosspaste_storage::Error>(to_detail_dto(
-            &paste,
-            tagged,
-            include_raw,
-            &path_provider,
-        ))
-    })
-    .await;
-    match dto {
-        Ok(Ok(dto)) => Json(dto).into_response(),
-        Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    }
+    assets: &PasteAssetResolver,
+) -> CliPasteDetailDto {
+    to_detail_dto(
+        &record.paste,
+        !record.tag_ids.is_empty(),
+        include_raw,
+        assets,
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -321,40 +315,36 @@ async fn handle_paste_image(
     let max_width = query.max_width.unwrap_or(MAX_BOX_PX);
     let max_height = query.max_height.unwrap_or(MAX_BOX_PX);
 
-    let dao = state.paste_dao.clone();
-    let paste = match tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(id)).await {
-        Ok(Ok(Some(paste))) => paste,
-        Ok(Ok(None)) => return msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
-        Ok(Err(err)) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
-    let paste = if paste.is_cloud_original_pending() {
-        let Some(bridge) = state.cloud_bridge.as_ref() else {
+    let paste = match state
+        .paste_service
+        .ensure_cloud_original_image_loaded(id)
+        .await
+    {
+        Ok(Some(paste)) => paste,
+        Ok(None) => {
             return msg(
                 StatusCode::BAD_GATEWAY,
                 format!("Failed to download original cloud image for paste #{id}."),
             );
-        };
-        match bridge.ensure_original_image_loaded(&paste).await {
-            Some(upgraded) => upgraded,
-            None => {
-                return msg(
-                    StatusCode::BAD_GATEWAY,
-                    format!("Failed to download original cloud image for paste #{id}."),
-                );
-            }
         }
-    } else {
-        paste
+        Err(PasteServiceError::PasteNotFound { .. }) => {
+            return msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found."));
+        }
+        Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
-    let path_provider = state.user_data_path_provider.clone();
     let path = match paste
         .paste_appear_item
         .as_ref()
         .filter(|it| matches!(it, PasteItem::Files(_) | PasteItem::Images(_)))
-        .and_then(|it| get_file_paths(it, &path_provider).into_iter().nth(index))
-    {
+        .and_then(|it| {
+            state
+                .paste_service
+                .asset_resolver()
+                .resolve_file_paths(it)
+                .into_iter()
+                .nth(index)
+        }) {
         Some(path) => path,
         None => {
             return msg(
@@ -418,57 +408,40 @@ async fn handle_paste_copy(
         Ok(id) => id,
         Err((status, message)) => return msg(status, message),
     };
-    let dao = state.paste_dao.clone();
-    let paste = match tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(id)).await {
-        Ok(Ok(Some(paste))) => paste,
-        Ok(Ok(None)) => return msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
-        Ok(Err(err)) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
-    let paste = if paste.is_cloud_original_pending() {
-        let Some(bridge) = state.cloud_bridge.as_ref() else {
+    let paste = match state
+        .paste_service
+        .ensure_cloud_original_image_loaded(id)
+        .await
+    {
+        Ok(Some(paste)) => paste,
+        Ok(None) => {
             return msg(
                 StatusCode::BAD_GATEWAY,
                 format!("Failed to download original cloud image for paste #{id}."),
             );
-        };
-        match bridge.ensure_original_image_loaded(&paste).await {
-            Some(upgraded) => upgraded,
-            None => {
-                return msg(
-                    StatusCode::BAD_GATEWAY,
-                    format!("Failed to download original cloud image for paste #{id}."),
-                );
-            }
         }
-    } else {
-        paste
+        Err(PasteServiceError::PasteNotFound { .. }) => {
+            return msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found."));
+        }
+        Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
-    let Some(pasteboard) = &state.pasteboard_service else {
-        return msg(
+    match state
+        .paste_service
+        .copy_loaded_paste_async(&paste, PasteWriteRequestScope::Default, true)
+        .await
+    {
+        Ok(_) => msg(StatusCode::OK, format!("Paste #{id} copied.")),
+        Err(PasteServiceError::PasteboardUnavailable) => msg(
             StatusCode::NOT_IMPLEMENTED,
             "System clipboard is unavailable on this platform.",
-        );
-    };
-
-    if !pasteboard.try_write_pasteboard(&paste, true, None).await {
-        return msg(
+        ),
+        Err(PasteServiceError::ClipboardWriteFailed(_)) => msg(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to write paste #{id} to the system clipboard."),
-        );
+        ),
+        Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
-
-    let dao = state.paste_dao.clone();
-    if let Err(err) = tokio::task::spawn_blocking(move || dao.update_create_time(id))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()))
-    {
-        warn!(%err, id, "Failed to bump paste createTime after CLI paste copy");
-    }
-
-    msg(StatusCode::OK, format!("Paste #{id} copied."))
 }
 
 async fn handle_paste_update(
@@ -492,22 +465,6 @@ async fn handle_paste_update(
     if request.content.is_empty() {
         return msg(StatusCode::BAD_REQUEST, "Content must not be empty.");
     }
-    let dao = state.paste_dao.clone();
-    let snapshot =
-        match tokio::task::spawn_blocking(move || dao.get_no_delete_paste_snapshot(id)).await {
-            Ok(Ok(Some(snapshot))) => snapshot,
-            Ok(Ok(None)) => return msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
-            Ok(Err(err)) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-            Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        };
-
-    if snapshot.paste.paste_state != paste_state::LOADED {
-        return msg(
-            StatusCode::CONFLICT,
-            format!("Paste #{id} is still loading; try again shortly."),
-        );
-    }
-
     let content_size = request.content.len() as i64;
     if content_size > non_file_limit_bytes(max_mb) {
         return msg(
@@ -518,53 +475,44 @@ async fn handle_paste_update(
         );
     }
 
-    let old_url_item = match &snapshot.paste.paste_appear_item {
-        Some(PasteItem::Url(url_item)) => Some(url_item.clone()),
-        _ => None,
-    };
-    let type_name = snapshot.paste.paste_type().name.to_owned();
-    let coordinate = snapshot.paste.paste_coordinate();
-    let dao = state.paste_dao.clone();
+    let paste_service = state.paste_service.clone();
     let new_content = request.content;
     let expected_hash = request.expected_hash;
 
     let outcome = tokio::task::spawn_blocking(move || {
-        editor::update_content_raw(&dao, &snapshot, &new_content, &expected_hash)
+        paste_service.edit_paste(
+            id,
+            PasteEditRequest {
+                content: Some(PasteContentPatch::Auto(Cow::Owned(new_content))),
+                title: None,
+                precondition: EditPrecondition::Hash(&expected_hash),
+            },
+        )
     })
     .await;
 
     match outcome {
-        Ok(Ok(EditOutcome::Updated { url_changed, .. })) => {
-            if let Some(cloud_bridge) = state.cloud_bridge.clone() {
-                let dao = state.paste_dao.clone();
-                if let Ok(Ok(Some(updated))) =
-                    tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(id)).await
-                {
-                    cloud_bridge.on_local_paste_content_edited(&updated);
-                }
-            }
-            if url_changed && let Some(old_url) = old_url_item {
-                let old_url_paste_item = PasteItem::Url(old_url);
-                if old_url_paste_item.marketing_path().is_none() {
-                    let path_provider = state.user_data_path_provider.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        clear_rendering_files(&old_url_paste_item, &coordinate, &path_provider)
-                    })
-                    .await;
-                }
-                state.open_graph_scheduler.enqueue(id);
-            }
+        Ok(Ok(UnifiedEditOutcome::Updated(_))) => {
             msg(StatusCode::OK, format!("Paste #{id} updated."))
         }
-        Ok(Ok(EditOutcome::Conflict)) => msg(
+        Ok(Ok(UnifiedEditOutcome::NotFound)) => {
+            msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found."))
+        }
+        Ok(Ok(UnifiedEditOutcome::Loading(_))) => msg(
+            StatusCode::CONFLICT,
+            format!("Paste #{id} is still loading; try again shortly."),
+        ),
+        Ok(Ok(UnifiedEditOutcome::Conflict(_))) => msg(
             StatusCode::CONFLICT,
             format!("Paste #{id} changed while it was being edited; fetch it again and retry."),
         ),
-        Ok(Ok(EditOutcome::NotEditable)) => msg(
+        Ok(Ok(UnifiedEditOutcome::NotEditable { type_name })) => msg(
             StatusCode::BAD_REQUEST,
             format!("Paste #{id} ({type_name}) cannot be edited as text."),
         ),
-        Ok(Ok(EditOutcome::InvalidContent { reason })) => msg(StatusCode::BAD_REQUEST, reason),
+        Ok(Ok(UnifiedEditOutcome::InvalidContent { reason })) => {
+            msg(StatusCode::BAD_REQUEST, reason)
+        }
         Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -578,24 +526,13 @@ async fn handle_paste_delete(
         Ok(id) => id,
         Err((status, message)) => return msg(status, message),
     };
-    let dao = state.paste_dao.clone();
-    let deleted = tokio::task::spawn_blocking(move || {
-        let Some(paste) = dao.get_no_delete_paste_data(id)? else {
-            return Ok::<_, crosspaste_storage::Error>(None);
-        };
-        dao.mark_delete_paste_data(id)?;
-        Ok(Some(paste))
-    })
-    .await;
+    let paste_service = state.paste_service.clone();
+    let deleted =
+        tokio::task::spawn_blocking(move || paste_service.delete_paste_if_active(id)).await;
 
     match deleted {
-        Ok(Ok(Some(paste))) => {
-            if let Some(cloud_bridge) = &state.cloud_bridge {
-                cloud_bridge.on_user_delete_paste(&paste);
-            }
-            msg(StatusCode::OK, format!("Paste #{id} deleted."))
-        }
-        Ok(Ok(None)) => msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
+        Ok(Ok(true)) => msg(StatusCode::OK, format!("Paste #{id} deleted.")),
+        Ok(Ok(false)) => msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
         Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -629,39 +566,39 @@ async fn handle_copy(State(state): State<CliRouterState>, body: Body) -> Respons
         );
     }
 
-    let release = state.paste_release_service.clone();
-    let app_instance_id = state.app_info.app_instance_id.clone();
-    let item_for_release = paste_item.clone();
-    let created = tokio::task::spawn_blocking(move || {
-        release.create_local_paste_data(&app_instance_id, item_for_release, "CLI")
-    })
-    .await;
-
-    let id = match created {
-        Ok(Ok(Some(id))) => id,
-        Ok(Ok(None)) => {
+    let should_write_clipboard = state.supports_paste_copy.load(Ordering::Acquire);
+    let outcome = match state
+        .paste_service
+        .create_local_paste_async(paste_item, "CLI", should_write_clipboard)
+        .await
+    {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => {
             return msg(
                 StatusCode::BAD_REQUEST,
                 "Text was discarded by paste processing rules.",
             );
         }
-        Ok(Err(err)) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
-    if state.supports_paste_copy.load(Ordering::Acquire)
-        && let Some(pasteboard) = &state.pasteboard_service
-        && !pasteboard
-            .try_write_pasteboard_item_with_id(Some(id), &paste_item, true)
-            .await
+    if should_write_clipboard
+        && state.paste_service.has_pasteboard()
+        && !outcome.written_to_clipboard
     {
         return msg(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Stored paste #{id} in history but failed to write the system clipboard."),
+            format!(
+                "Stored paste #{} in history but failed to write the system clipboard.",
+                outcome.paste_id
+            ),
         );
     }
 
-    Json(CliCopyResponse { id }).into_response()
+    Json(CliCopyResponse {
+        id: outcome.paste_id,
+    })
+    .into_response()
 }
 
 struct ListFilters {
@@ -671,7 +608,7 @@ struct ListFilters {
 
 async fn parse_list_filters(
     raw_query: Option<&str>,
-    tag_dao: &Arc<SqlPasteTagDao>,
+    paste_service: &Arc<PasteService>,
 ) -> Result<ListFilters, (StatusCode, String)> {
     let mut type_names = Vec::new();
     let mut tag_name: Option<String> = None;
@@ -701,11 +638,11 @@ async fn parse_list_filters(
     }
 
     let tag_id = if let Some(name) = tag_name {
-        let tag_dao = tag_dao.clone();
+        let paste_service = paste_service.clone();
         let lookup = name.clone();
         let found = tokio::task::spawn_blocking(move || {
-            let tags = tag_dao.get_all_tags()?;
-            Ok::<_, crosspaste_storage::Error>(
+            let tags = paste_service.list_tags()?;
+            Ok::<_, PasteServiceError>(
                 tags.into_iter()
                     .find(|t| t.name.eq_ignore_ascii_case(&lookup))
                     .map(|t| t.id),
@@ -734,7 +671,7 @@ async fn handle_history(
     State(state): State<CliRouterState>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
-    let filters = match parse_list_filters(raw_query.as_deref(), &state.paste_tag_dao).await {
+    let filters = match parse_list_filters(raw_query.as_deref(), &state.paste_service).await {
         Ok(f) => f,
         Err((status, message)) => return msg(status, message),
     };
@@ -783,37 +720,30 @@ async fn handle_history(
     } else {
         create_search_terms(&query_text)
     };
-    let has_search_terms = !search_terms.is_empty();
 
-    let dao = state.paste_dao.clone();
-    let tag_dao = state.paste_tag_dao.clone();
-    let search = PasteSearch {
+    let paste_service = state.paste_service.clone();
+    let query = PasteHistoryQuery {
         search_terms,
-        local: None,
-        paste_type_list: filters.paste_type_list,
-        include_unknown_paste_type: false,
-        sort: sort_newest_first,
-        tag: filters.tag_id,
+        paste_type_codes: filters.paste_type_list,
+        tag_id: filters.tag_id,
+        sort_newest_first,
         limit,
     };
 
     let result = tokio::task::spawn_blocking(move || {
-        let rows = dao.search_paste_data(&search)?;
-        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-        let tag_counts = tag_dao.count_tags_for_pastes(&ids)?;
-        let total = if has_search_terms {
-            rows.len() as i64
-        } else {
-            dao.get_active_count()?
-        };
-        let items: Vec<CliPasteSummaryDto> = rows
+        let page = paste_service.search_history(&query)?;
+        let items: Vec<CliPasteSummaryDto> = page
+            .items
             .iter()
             .map(|row| {
-                let tagged = tag_counts.get(&row.id).copied().unwrap_or(0) > 0;
+                let tagged = page.tagged_paste_ids.contains(&row.id);
                 to_summary_dto(row, tagged)
             })
             .collect();
-        Ok::<_, crosspaste_storage::Error>(CliPasteListDto { items, total })
+        Ok::<_, PasteServiceError>(CliPasteListDto {
+            items,
+            total: page.total,
+        })
     })
     .await;
 
@@ -828,21 +758,20 @@ async fn handle_watch(
     State(state): State<CliRouterState>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
-    let filters = match parse_list_filters(raw_query.as_deref(), &state.paste_tag_dao).await {
+    let filters = match parse_list_filters(raw_query.as_deref(), &state.paste_service).await {
         Ok(f) => f,
         Err((status, message)) => return msg(status, message),
     };
 
     let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(64);
-    let paste_dao = state.paste_dao.clone();
-    let tag_dao = state.paste_tag_dao.clone();
+    let paste_service = state.paste_service.clone();
 
     tokio::spawn(async move {
-        let mut change_rx = paste_dao.subscribe_changes();
+        let mut change_rx = paste_service.subscribe_changes();
         // Establish initial baseline snapshot synchronously before reporting arrivals.
         let baseline = {
-            let dao = paste_dao.clone();
-            tokio::task::spawn_blocking(move || dao.get_paste_data_list(WATCH_WINDOW_LIMIT))
+            let service = paste_service.clone();
+            tokio::task::spawn_blocking(move || service.recent_pastes(WATCH_WINDOW_LIMIT))
                 .await
                 .ok()
                 .and_then(Result::ok)
@@ -865,9 +794,9 @@ async fn handle_watch(
                     if changed.is_err() {
                         break;
                     }
-                    let dao = paste_dao.clone();
+                    let service = paste_service.clone();
                     let Ok(Ok(rows)) = tokio::task::spawn_blocking(move || {
-                        dao.get_paste_data_list(WATCH_WINDOW_LIMIT)
+                        service.recent_pastes(WATCH_WINDOW_LIMIT)
                     }).await else {
                         continue;
                     };
@@ -875,7 +804,7 @@ async fn handle_watch(
                     if arrived.is_empty() {
                         continue;
                     }
-                    let tag_dao_blocking = tag_dao.clone();
+                    let service = paste_service.clone();
                     let type_filter = filters.paste_type_list.clone();
                     let tag_filter = filters.tag_id;
                     let Ok(Ok(lines)) = tokio::task::spawn_blocking(move || {
@@ -884,7 +813,7 @@ async fn handle_watch(
                             if !type_filter.is_empty() && !type_filter.contains(&row.paste_type) {
                                 continue;
                             }
-                            let tag_ids = tag_dao_blocking.get_paste_tags(row.id)?;
+                            let tag_ids = service.get_paste_tags(row.id)?;
                             if let Some(required_tag) = tag_filter
                                 && !tag_ids.contains(&required_tag)
                             {
@@ -896,7 +825,7 @@ async fn handle_watch(
                                 out.push(line);
                             }
                         }
-                        Ok::<_, crosspaste_storage::Error>(out)
+                        Ok::<_, PasteServiceError>(out)
                     }).await else {
                         continue;
                     };
@@ -965,6 +894,7 @@ async fn handle_device_add(
         AddDeviceOutcome::NotDiscoverable(message) => {
             msg(StatusCode::UNPROCESSABLE_ENTITY, message)
         }
+        AddDeviceOutcome::IdentityMismatch(message) => msg(StatusCode::CONFLICT, message),
         AddDeviceOutcome::Unreachable(message) => msg(StatusCode::BAD_GATEWAY, message),
         AddDeviceOutcome::Error(message) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -1001,11 +931,14 @@ async fn handle_device_block(
     State(state): State<CliRouterState>,
     Path(app_instance_id): Path<String>,
 ) -> Response {
-    match state.cli_pairing_service.block_device(&app_instance_id) {
-        BlockOutcome::Blocked(message) => msg(StatusCode::OK, message),
-        BlockOutcome::AlreadyPaired(message) => msg(StatusCode::CONFLICT, message),
-        BlockOutcome::NotFound(message) => msg(StatusCode::NOT_FOUND, message),
-        BlockOutcome::Error(message) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
+    let pairing_service = state.cli_pairing_service.clone();
+    match tokio::task::spawn_blocking(move || pairing_service.block_device(&app_instance_id)).await
+    {
+        Ok(BlockOutcome::Blocked(message)) => msg(StatusCode::OK, message),
+        Ok(BlockOutcome::AlreadyPaired(message)) => msg(StatusCode::CONFLICT, message),
+        Ok(BlockOutcome::NotFound(message)) => msg(StatusCode::NOT_FOUND, message),
+        Ok(BlockOutcome::Error(message)) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
@@ -1013,19 +946,22 @@ async fn handle_device_unblock(
     State(state): State<CliRouterState>,
     Path(app_instance_id): Path<String>,
 ) -> Response {
-    match state.cli_pairing_service.unblock_device(&app_instance_id) {
-        Ok(true) => msg(StatusCode::OK, format!("Unblocked {app_instance_id}.")),
-        Ok(false) => msg(
+    let pairing_service = state.cli_pairing_service.clone();
+    let target = app_instance_id.clone();
+    match tokio::task::spawn_blocking(move || pairing_service.unblock_device(&target)).await {
+        Ok(Ok(true)) => msg(StatusCode::OK, format!("Unblocked {app_instance_id}.")),
+        Ok(Ok(false)) => msg(
             StatusCode::NOT_FOUND,
             format!("Device {app_instance_id} is not blocked."),
         ),
-        Err(message) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Ok(Err(message)) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
 async fn handle_tag_list(State(state): State<CliRouterState>) -> Response {
-    let tag_dao = state.paste_tag_dao.clone();
-    let tags = tokio::task::spawn_blocking(move || tag_dao.get_all_tags()).await;
+    let paste_service = state.paste_service.clone();
+    let tags = tokio::task::spawn_blocking(move || paste_service.list_tags()).await;
     match tags {
         Ok(Ok(tags)) => {
             let list: Vec<CliTagDto> = tags
@@ -1050,19 +986,21 @@ async fn handle_tag_create(
     if request.name.trim().is_empty() {
         return msg(StatusCode::BAD_REQUEST, "Tag name must not be blank.");
     }
-    let tag_dao = state.paste_tag_dao.clone();
+    let paste_service = state.paste_service.clone();
     let name = request.name;
     let created = tokio::task::spawn_blocking(move || {
-        let next_sort = tag_dao.get_max_sort_order()? + 1;
-        let idx = (next_sort.rem_euclid(TAG_COLORS.len() as i64)) as usize;
-        let color = TAG_COLORS[idx];
-        let id = tag_dao.create_paste_tag(&name, color)?;
-        Ok::<_, crosspaste_storage::Error>(CliTagDto { id, name, color })
+        let tag = paste_service.create_tag_with_default_color(&name)?;
+        Ok::<_, PasteServiceError>(CliTagDto {
+            id: tag.id,
+            name: tag.name,
+            color: tag.color,
+        })
     })
     .await;
 
     match created {
         Ok(Ok(tag)) => Json(tag).into_response(),
+        Ok(Err(PasteServiceError::InvalidInput(message))) => msg(StatusCode::BAD_REQUEST, message),
         Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -1076,8 +1014,8 @@ async fn handle_tag_delete(
         Ok(id) => id,
         Err((status, message)) => return msg(status, message),
     };
-    let tag_dao = state.paste_tag_dao.clone();
-    match tokio::task::spawn_blocking(move || tag_dao.delete_paste_tag(id)).await {
+    let paste_service = state.paste_service.clone();
+    match tokio::task::spawn_blocking(move || paste_service.delete_tag(id)).await {
         Ok(Ok(())) => msg(StatusCode::OK, format!("Tag #{id} deleted.")),
         Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
@@ -1327,7 +1265,7 @@ fn to_detail_dto(
     paste: &PasteData,
     tagged: bool,
     include_raw: bool,
-    path_provider: &UserDataPathProvider,
+    assets: &PasteAssetResolver,
 ) -> CliPasteDetailDto {
     let content = paste.paste_appear_item.as_ref().map(reader::get_summary);
     let raw_content = if include_raw {
@@ -1340,7 +1278,8 @@ fn to_detail_dto(
         .as_ref()
         .filter(|it| matches!(it, PasteItem::Files(_) | PasteItem::Images(_)))
         .map(|it| {
-            get_file_paths(it, path_provider)
+            assets
+                .resolve_file_paths(it)
                 .into_iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect()
