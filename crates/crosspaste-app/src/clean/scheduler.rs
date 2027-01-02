@@ -87,6 +87,8 @@ pub struct CleanScheduler {
     now_offset_ms: ClockOffset,
     #[cfg(test)]
     fail_followup_once: FailFollowupOnce,
+    #[cfg(test)]
+    clean_interval: Duration,
     clean_lock: Arc<Mutex<()>>,
     drain_notify: Arc<Notify>,
     wake_notify: Arc<Notify>,
@@ -110,6 +112,8 @@ impl CleanScheduler {
             now_offset_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             #[cfg(test)]
             fail_followup_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            clean_interval: CLEAN_INTERVAL,
             clean_lock: Arc::new(Mutex::new(())),
             drain_notify: Arc::new(Notify::new()),
             wake_notify: Arc::new(Notify::new()),
@@ -133,6 +137,12 @@ impl CleanScheduler {
     #[cfg(test)]
     pub(super) fn with_fail_followup_once(mut self, fail_followup_once: FailFollowupOnce) -> Self {
         self.fail_followup_once = fail_followup_once;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_clean_interval(mut self, clean_interval: Duration) -> Self {
+        self.clean_interval = clean_interval;
         self
     }
 
@@ -176,6 +186,10 @@ impl CleanScheduler {
         let now_offset_ms = self.now_offset_ms.clone();
         #[cfg(test)]
         let fail_followup_once = self.fail_followup_once.clone();
+        #[cfg(test)]
+        let clean_interval = self.clean_interval;
+        #[cfg(not(test))]
+        let clean_interval = CLEAN_INTERVAL;
         let clean_lock = self.clean_lock.clone();
         let drain_notify = self.drain_notify.clone();
         let wake_notify = self.wake_notify.clone();
@@ -441,16 +455,12 @@ impl CleanScheduler {
                                 .await;
                                 if let Some(err) = out.followup_err {
                                     error!(%err, "Unexpected error in clean scheduler cycle");
-                                    if text_expiration_active {
-                                        next_text_expiry =
-                                            Some(tokio::time::Instant::now() + ERROR_RETRY_INTERVAL);
-                                    }
                                     next_tick = tokio::time::Instant::now() + ERROR_RETRY_INTERVAL;
                                 } else {
                                     next_text_expiry = out
                                         .next_delay
                                         .and_then(|wait| tokio::time::Instant::now().checked_add(wait));
-                                    next_tick = tokio::time::Instant::now() + CLEAN_INTERVAL;
+                                    next_tick = tokio::time::Instant::now() + clean_interval;
                                 }
                             }
                             Ok(Err(err)) => {

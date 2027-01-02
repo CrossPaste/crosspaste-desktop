@@ -1899,3 +1899,187 @@ async fn clean_scheduler_clears_clipboard_when_post_expiry_db_maintenance_fails(
 
     scheduler.stop().await;
 }
+
+#[tokio::test]
+async fn periodic_maintenance_error_does_not_delay_existing_text_expiry_deadline() {
+    use crate::paste::paste_release_service::PasteReleaseService;
+    use crate::paste::pasteboard_service::{PasteboardConfig, PasteboardService};
+    use crate::paste::plugin::type_plugin::PasteWriteScope;
+    use crate::paste::source_exclusion::DesktopSourceExclusionService;
+    use crate::paste::transferable_consumer::TransferableConsumer;
+    use crate::paste::transferable_producer::TransferableProducer;
+    use crosspaste_platform::pasteboard::{
+        ActiveApp, ClearClipboardOutcome, Pasteboard, PasteboardChange, PasteboardContents,
+        RemoteSource,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+
+    struct TrackingPasteboard {
+        count: AtomicI64,
+        cleared_calls: AtomicUsize,
+        contents: StdMutex<Option<PasteboardContents>>,
+    }
+
+    impl Pasteboard for TrackingPasteboard {
+        fn change_count(&self) -> i64 {
+            self.count.load(Ordering::SeqCst)
+        }
+        fn change(&self, _known: i64) -> PasteboardChange {
+            PasteboardChange {
+                change_count: self.change_count(),
+                remote: RemoteSource::Local,
+                from_crosspaste: false,
+                concealed: false,
+                types: Vec::new(),
+            }
+        }
+        fn read(&self) -> Option<PasteboardContents> {
+            self.contents.lock().unwrap().clone()
+        }
+        fn active_app(&self) -> Option<ActiveApp> {
+            None
+        }
+        fn write(&self, contents: &PasteboardContents, _local_only: bool) -> Option<i64> {
+            *self.contents.lock().unwrap() = Some(contents.clone());
+            Some(self.count.fetch_add(1, Ordering::SeqCst) + 1)
+        }
+        fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
+            if self
+                .count
+                .compare_exchange(
+                    expected_change_count,
+                    expected_change_count + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                self.cleared_calls.fetch_add(1, Ordering::SeqCst);
+                *self.contents.lock().unwrap() = None;
+                ClearClipboardOutcome::Cleared(expected_change_count + 1)
+            } else {
+                ClearClipboardOutcome::Changed
+            }
+        }
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.storage.expiration_cleanup.enabled = true;
+    cfg.storage.expiration_cleanup.text_retention_minutes = 1;
+    cfg.storage.expiration_cleanup.clear_system_clipboard = true;
+    cfg.storage.threshold_cleanup.enabled = false;
+    let f = Fixture::new(cfg);
+
+    let mock_pb = Arc::new(TrackingPasteboard {
+        count: AtomicI64::new(1),
+        cleared_calls: AtomicUsize::new(0),
+        contents: StdMutex::new(None),
+    });
+    let release = Arc::new(PasteReleaseService::new(
+        f.paste_dao.clone(),
+        f.provider.clone(),
+        Vec::new(),
+    ));
+    let consumer = Arc::new(TransferableConsumer::new(
+        "local".into(),
+        f.paste_dao.clone(),
+        release,
+        Vec::new(),
+    ));
+    let producer = Arc::new(TransferableProducer::new(vec![Arc::new(
+        crate::paste::plugin::type_plugin::DesktopTextTypePlugin,
+    )]));
+    let pb_service = Arc::new(PasteboardService::new(
+        mock_pb.clone(),
+        consumer,
+        producer,
+        DesktopSourceExclusionService::default(),
+        PasteboardConfig {
+            enable_pasteboard_listening: true,
+            last_pasteboard_change_count: 1,
+            paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: Default::default(),
+        },
+    ));
+
+    // Item expires ~450ms from now; first periodic tick runs at t=0 and arms `next_text_expiry`.
+    let item = PasteItem::Text(create::text(Vec::new(), "soon-expiring-otp".into(), None));
+    let paste = PasteData {
+        app_instance_id: "local".into(),
+        paste_type: PasteType::TEXT.code,
+        paste_appear_item: Some(item.clone()),
+        size: 17,
+        hash: "h-soon-expiring-otp".into(),
+        create_time: now_epoch_millis() - (MILLIS_PER_MINUTE - 450),
+        paste_state: paste_state::LOADED,
+        ..PasteData::default()
+    };
+    let id = f
+        .paste_dao
+        .create_paste_data(&paste, Some(paste_state::LOADED))
+        .unwrap();
+    assert!(
+        pb_service
+            .try_write_pasteboard_item_with_id(Some(id), &item, true)
+            .await
+    );
+
+    let fail_once = Arc::new(AtomicBool::new(false));
+    let mut scheduler = CleanScheduler::new(
+        f.paste_dao.clone(),
+        f.task_dao.clone(),
+        f.config_manager.clone(),
+    )
+    .with_pasteboard_service(Some(pb_service))
+    .with_clean_interval(Duration::from_millis(120))
+    .with_fail_followup_once(fail_once.clone());
+    scheduler.start();
+
+    // Wait for the initial periodic tick to finish (which writes CLEAN_TASK_TASK and arms
+    // `next_text_expiry` ~450ms out), then arm an injected failure for the ~120ms periodic tick.
+    let init_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let task_count: i64 = f
+            .paste_dao
+            .database()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM PasteTaskEntity WHERE taskType = ?",
+                [crosspaste_storage::task::task_type::CLEAN_TASK_TASK],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if task_count >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < init_deadline,
+            "initial periodic clean tick did not finish in time"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    fail_once.store(true, Ordering::Release);
+
+    // The ~120ms periodic tick must consume `fail_once` and fail maintenance, yet the already-armed
+    // ~450ms `next_text_expiry` deadline must still fire promptly rather than being pushed out 60s.
+    let expiry_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if !fail_once.load(Ordering::Acquire)
+            && mock_pb.cleared_calls.load(Ordering::SeqCst) == 1
+            && f.paste_dao.get_no_delete_paste_data(id).unwrap().is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < expiry_deadline,
+            "periodic maintenance failure delayed existing text expiry deadline (fail_once={}, cleared={})",
+            fail_once.load(Ordering::Acquire),
+            mock_pb.cleared_calls.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(mock_pb.read().is_none());
+
+    scheduler.stop().await;
+}
