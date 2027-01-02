@@ -847,6 +847,19 @@ impl PasteService {
                     ))
                 })?;
         }
+        self.copy_loaded_paste_async(&paste, scope, update_create_time)
+            .await
+    }
+
+    /// Writes an already-loaded [`PasteData`] to the system clipboard and optionally bumps its
+    /// `createTime`, avoiding a redundant database read when the caller already resolved the row.
+    pub async fn copy_loaded_paste_async(
+        &self,
+        paste: &PasteData,
+        scope: PasteWriteRequestScope,
+        update_create_time: bool,
+    ) -> Result<PasteClipboardOutcome, PasteServiceError> {
+        let paste_id = paste.id;
         let pasteboard = self
             .pasteboard_service
             .as_ref()
@@ -857,7 +870,7 @@ impl PasteService {
         };
 
         if !pasteboard
-            .try_write_pasteboard(&paste, true, write_scope)
+            .try_write_pasteboard(paste, true, write_scope)
             .await
         {
             tracing::warn!(

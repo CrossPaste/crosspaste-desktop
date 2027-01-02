@@ -408,12 +408,12 @@ async fn handle_paste_copy(
         Ok(id) => id,
         Err((status, message)) => return msg(status, message),
     };
-    match state
+    let paste = match state
         .paste_service
         .ensure_cloud_original_image_loaded(id)
         .await
     {
-        Ok(Some(_)) => {}
+        Ok(Some(paste)) => paste,
         Ok(None) => {
             return msg(
                 StatusCode::BAD_GATEWAY,
@@ -424,17 +424,14 @@ async fn handle_paste_copy(
             return msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found."));
         }
         Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    }
+    };
 
     match state
         .paste_service
-        .copy_paste_async(id, PasteWriteRequestScope::Default, true)
+        .copy_loaded_paste_async(&paste, PasteWriteRequestScope::Default, true)
         .await
     {
         Ok(_) => msg(StatusCode::OK, format!("Paste #{id} copied.")),
-        Err(PasteServiceError::PasteNotFound { .. }) => {
-            msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found."))
-        }
         Err(PasteServiceError::PasteboardUnavailable) => msg(
             StatusCode::NOT_IMPLEMENTED,
             "System clipboard is unavailable on this platform.",

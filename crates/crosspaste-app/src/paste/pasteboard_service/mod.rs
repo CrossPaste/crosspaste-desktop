@@ -96,6 +96,39 @@ struct RemoteWriteState {
     in_flight_cancelled: bool,
 }
 
+/// Tracks in-flight local clipboard copies (`try_write_pasteboard` /
+/// `try_write_pasteboard_item_with_id`) so auto-expiration clearing can cancel a pending write
+/// before it touches the OS clipboard, or wait for an already-executing OS write to finish and
+/// clear the clipboard immediately afterward.
+#[derive(Default)]
+struct LocalWriteState {
+    next_token: u64,
+    in_flight: Vec<InFlightLocalWrite>,
+}
+
+struct InFlightLocalWrite {
+    token: u64,
+    paste_id: i64,
+    cancelled: bool,
+}
+
+struct ClearLocalInFlightGuard {
+    state: Arc<Mutex<LocalWriteState>>,
+    token: u64,
+}
+
+impl Drop for ClearLocalInFlightGuard {
+    fn drop(&mut self) {
+        let mut state = crate::concurrency::lock(&self.state);
+        state.in_flight.retain(|entry| entry.token != self.token);
+    }
+}
+
+enum WriteOrigin {
+    Remote,
+    Local { token: Option<u64> },
+}
+
 /// Platform-agnostic clipboard capture, ownership tracking, and write service backed by any
 /// [`Pasteboard`] implementation (macOS, Windows, Linux, or test fakes).
 pub struct PasteboardService {
@@ -129,6 +162,8 @@ pub struct PasteboardService {
     /// `Channel.CONFLATED`).
     remote_write_state: Arc<Mutex<RemoteWriteState>>,
     remote_write_notify: Notify,
+    /// Active local clipboard copy operations tracked for expiration cancellation/clearing.
+    local_write_state: Arc<Mutex<LocalWriteState>>,
     config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
     state_manager: OnceLock<Arc<crate::state::StateManager>>,
     icon_saver: Option<Arc<SourceIconSaver>>,
@@ -233,6 +268,7 @@ impl PasteboardService {
             last_own_write: Mutex::new(None),
             remote_write_state: Arc::new(Mutex::new(RemoteWriteState::default())),
             remote_write_notify: Notify::new(),
+            local_write_state: Arc::new(Mutex::new(LocalWriteState::default())),
             config_manager: OnceLock::new(),
             state_manager: OnceLock::new(),
             icon_saver: None,
@@ -477,35 +513,50 @@ impl PasteboardService {
             return ClearClipboardAttempt::NotMatchedOrChanged;
         }
         // Drop any queued remote paste that just expired before `run_remote_writer` picks it up,
-        // and flag any matching in-flight remote write for cancellation (plus fall through to
-        // `write_lock` so if that write already landed on the OS clipboard we clear it immediately).
-        let cancelled_remote_in_flight = if required_change_count.is_none() {
-            let mut state = crate::concurrency::lock(&self.remote_write_state);
-            if state
-                .queued
-                .as_ref()
-                .is_some_and(|paste| expired_paste_ids.contains(&paste.id))
-            {
-                let dropped_id = state.queued.take().map(|paste| paste.id);
-                debug!(
-                    paste_id = dropped_id,
-                    "Dropped queued remote clipboard write for expired text item"
-                );
-            }
-            if state
-                .in_flight_id
-                .is_some_and(|id| expired_paste_ids.contains(&id))
-            {
-                state.in_flight_cancelled = true;
-                true
-            } else {
-                false
-            }
+        // and flag any matching in-flight remote or local write for cancellation (plus fall
+        // through to `write_lock` so if an OS write already started we wait for it to finish and
+        // clear the OS clipboard immediately afterward).
+        let cancelled_in_flight = if required_change_count.is_none() {
+            let remote_cancelled = {
+                let mut state = crate::concurrency::lock(&self.remote_write_state);
+                if state
+                    .queued
+                    .as_ref()
+                    .is_some_and(|paste| expired_paste_ids.contains(&paste.id))
+                {
+                    let dropped_id = state.queued.take().map(|paste| paste.id);
+                    debug!(
+                        paste_id = dropped_id,
+                        "Dropped queued remote clipboard write for expired text item"
+                    );
+                }
+                if state
+                    .in_flight_id
+                    .is_some_and(|id| expired_paste_ids.contains(&id))
+                {
+                    state.in_flight_cancelled = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            let local_cancelled = {
+                let mut state = crate::concurrency::lock(&self.local_write_state);
+                let mut matched = false;
+                for entry in &mut state.in_flight {
+                    if expired_paste_ids.contains(&entry.paste_id) {
+                        entry.cancelled = true;
+                        matched = true;
+                    }
+                }
+                matched
+            };
+            remote_cancelled || local_cancelled
         } else {
             false
         };
         // Fast path: avoid acquiring `write_lock` or probing the OS clipboard when neither the
-        // active tracked paste ID nor an in-flight remote write matches the expired rows.
+        // active tracked paste ID nor any in-flight remote/local write matches the expired rows.
         let maybe_matches = {
             let current = *crate::concurrency::lock(&self.current_paste);
             let last_own = *crate::concurrency::lock(&self.last_own_write);
@@ -514,7 +565,7 @@ impl PasteboardService {
                     && required_change_count.is_none_or(|req| req == count)
             }) || matches!(last_own, Some((_, Some(id))) if expired_paste_ids.contains(&id))
         };
-        if !maybe_matches && !cancelled_remote_in_flight {
+        if !maybe_matches && !cancelled_in_flight {
             return ClearClipboardAttempt::NotMatchedOrChanged;
         }
 
@@ -603,6 +654,21 @@ impl PasteboardService {
             .await
     }
 
+    fn begin_local_write(&self, paste_id: i64) -> ClearLocalInFlightGuard {
+        let mut state = crate::concurrency::lock(&self.local_write_state);
+        state.next_token = state.next_token.wrapping_add(1);
+        let token = state.next_token;
+        state.in_flight.push(InFlightLocalWrite {
+            token,
+            paste_id,
+            cancelled: false,
+        });
+        ClearLocalInFlightGuard {
+            state: self.local_write_state.clone(),
+            token,
+        }
+    }
+
     /// Writes a single [`PasteItem`] associated with `paste_id` to the clipboard and records
     /// `paste_id` as the active clipboard entry on success.
     pub async fn try_write_pasteboard_item_with_id(
@@ -611,6 +677,7 @@ impl PasteboardService {
         item: &PasteItem,
         local_only: bool,
     ) -> bool {
+        let local_guard = paste_id.map(|id| self.begin_local_write(id));
         let producer = self.producer.clone();
         let item = item.clone();
         let write =
@@ -624,7 +691,14 @@ impl PasteboardService {
                     return false;
                 }
             };
-        self.write_prepared(write, paste_id, false).await
+        self.write_prepared(
+            write,
+            paste_id,
+            WriteOrigin::Local {
+                token: local_guard.as_ref().map(|g| g.token),
+            },
+        )
+        .await
     }
 
     /// Writes a [`PasteData`] to the clipboard (Kotlin `tryWritePasteboard(pasteData)`). When
@@ -637,6 +711,7 @@ impl PasteboardService {
         scope: Option<PasteWriteScope>,
     ) -> bool {
         let paste_id = paste.id;
+        let local_guard = self.begin_local_write(paste_id);
         let producer = self.producer.clone();
         let paste = paste.clone();
         let scope = scope.unwrap_or_else(|| self.default_write_scope());
@@ -652,7 +727,14 @@ impl PasteboardService {
                 return false;
             }
         };
-        self.write_prepared(write, Some(paste_id), false).await
+        self.write_prepared(
+            write,
+            Some(paste_id),
+            WriteOrigin::Local {
+                token: Some(local_guard.token),
+            },
+        )
+        .await
     }
 
     async fn try_write_remote_pasteboard(&self, paste: &PasteData) -> bool {
@@ -671,7 +753,8 @@ impl PasteboardService {
                     return false;
                 }
             };
-        self.write_prepared(write, Some(paste_id), true).await
+        self.write_prepared(write, Some(paste_id), WriteOrigin::Remote)
+            .await
     }
 
     fn legacy_software_compatibility(&self) -> bool {
@@ -684,18 +767,35 @@ impl PasteboardService {
         &self,
         write: PasteboardWrite,
         paste_id: Option<i64>,
-        is_remote: bool,
+        origin: WriteOrigin,
     ) -> bool {
         let _guard = self.write_lock.lock().await;
-        if is_remote {
-            let state = crate::concurrency::lock(&self.remote_write_state);
-            if state.in_flight_id == paste_id && state.in_flight_cancelled {
-                debug!(
-                    ?paste_id,
-                    "Skipping remote clipboard write because paste expired before write"
-                );
-                return false;
+        match origin {
+            WriteOrigin::Remote => {
+                let state = crate::concurrency::lock(&self.remote_write_state);
+                if state.in_flight_id == paste_id && state.in_flight_cancelled {
+                    debug!(
+                        ?paste_id,
+                        "Skipping remote clipboard write because paste expired before write"
+                    );
+                    return false;
+                }
             }
+            WriteOrigin::Local { token: Some(token) } => {
+                let state = crate::concurrency::lock(&self.local_write_state);
+                if state
+                    .in_flight
+                    .iter()
+                    .any(|entry| entry.token == token && entry.cancelled)
+                {
+                    debug!(
+                        ?paste_id,
+                        "Skipping local clipboard write because paste expired before write"
+                    );
+                    return false;
+                }
+            }
+            WriteOrigin::Local { token: None } => {}
         }
         let supplement_ansi_text = self.legacy_software_compatibility();
         let written = blocking(&self.pasteboard, move |p| {
