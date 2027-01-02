@@ -17,6 +17,8 @@ use crosspaste_app::sync::SyncRuntimeInfo;
 use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
 use crosspaste_core::dto::sync::SyncInfo;
 
+use crate::model::ConnectedDeviceViewModel;
+
 use super::models::{
     CloudAccountDevice, CloudDevicesState, CloudLinkState, DeviceChannelBadgeKind, DeviceCloudInfo,
     DeviceConnectState, DeviceLanInfo, DevicePlatformKind, DeviceStatusIcon,
@@ -925,6 +927,24 @@ fn start_recovery(code: PairingV3ErrorCode) -> PairingV3Recovery {
         | PairingV3ErrorCode::PairingDisabled => PairingV3Recovery::RetryStart,
         _ => PairingV3Recovery::None,
     }
+}
+
+/// Filters merged peer devices down to currently reachable manual "Sync to" targets.
+///
+/// Always keeps LAN-online devices (including dual-channel peers reachable over LAN) and only
+/// includes peers reachable solely over CrossPaste Cloud when local cloud sending is enabled.
+pub fn filter_connected_sync_targets(
+    devices: Vec<DeviceUiModel>,
+    cloud_allow_send: bool,
+) -> Vec<ConnectedDeviceViewModel> {
+    devices
+        .into_iter()
+        .filter(|device| device.lan_online || (device.cloud_online && cloud_allow_send))
+        .map(|device| ConnectedDeviceViewModel {
+            app_instance_id: device.app_instance_id,
+            display_name: device.display_name,
+        })
+        .collect()
 }
 
 fn pin_recovery(code: PairingV3ErrorCode) -> PairingV3Recovery {

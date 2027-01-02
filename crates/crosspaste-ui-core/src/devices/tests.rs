@@ -1139,3 +1139,82 @@ fn unified_status_pill_prioritizes_lan_and_tracks_local_cloud_send_receive() {
     assert!(p_conn.solid_fill);
     assert_eq!(p_conn.label_key, "sync_status_connecting");
 }
+
+#[test]
+fn connected_sync_targets_filter_cloud_only_peers_when_cloud_send_disabled() {
+    let make_device =
+        |id: &str, name: &str, channel, lan_online: bool, cloud_online: bool| DeviceUiModel {
+            app_instance_id: id.into(),
+            device_id: format!("dev-{id}"),
+            device_name: name.into(),
+            note_name: None,
+            display_name: name.into(),
+            platform_kind: DevicePlatformKind::Macos,
+            platform_display_name: "macOS".into(),
+            platform_version: "15".into(),
+            arch: "arm64".into(),
+            channel,
+            online: lan_online || cloud_online,
+            lan_online,
+            cloud_online,
+            allow_send: true,
+            allow_receive: true,
+            lan: None,
+            cloud: None,
+        };
+
+    let devices = vec![
+        make_device(
+            "lan-on",
+            "Mac LAN",
+            DeviceTransportChannel::Lan,
+            true,
+            false,
+        ),
+        make_device(
+            "dual-both",
+            "iPhone Dual",
+            DeviceTransportChannel::Dual,
+            true,
+            true,
+        ),
+        make_device(
+            "dual-cloud-only",
+            "iPad Cloud Fallback",
+            DeviceTransportChannel::Dual,
+            false,
+            true,
+        ),
+        make_device(
+            "cloud-only",
+            "Work PC Cloud",
+            DeviceTransportChannel::Cloud,
+            false,
+            true,
+        ),
+        make_device(
+            "offline",
+            "Offline Device",
+            DeviceTransportChannel::Cloud,
+            false,
+            false,
+        ),
+    ];
+
+    // Cloud send enabled: LAN, dual, and pure-cloud online devices are all valid targets.
+    let ids_send_on: Vec<String> = filter_connected_sync_targets(devices.clone(), true)
+        .into_iter()
+        .map(|d| d.app_instance_id)
+        .collect();
+    assert_eq!(
+        ids_send_on,
+        vec!["lan-on", "dual-both", "dual-cloud-only", "cloud-only"]
+    );
+
+    // Receive-only mode (cloud send disabled): only LAN-reachable targets remain.
+    let ids_send_off: Vec<String> = filter_connected_sync_targets(devices, false)
+        .into_iter()
+        .map(|d| d.app_instance_id)
+        .collect();
+    assert_eq!(ids_send_off, vec!["lan-on", "dual-both"]);
+}

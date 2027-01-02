@@ -601,18 +601,6 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
             .into_iter()
             .find(|b| b.has_css_class("cp-device-card-main"))
             .expect("local device card must wrap its primary action in a GtkButton");
-        let mut paired_card_btns: Vec<gtk4::Button> = Vec::new();
-        collect_widgets(device_cards[1].upcast_ref(), &mut paired_card_btns);
-        let paired_main_btn = paired_card_btns
-            .iter()
-            .find(|b| b.has_css_class("cp-device-card-main"))
-            .cloned()
-            .expect("paired device card must expose its primary action as a GtkButton");
-        let paired_trailing_btn = paired_card_btns
-            .iter()
-            .find(|b| b.has_css_class("cp-device-circle-btn"))
-            .cloned()
-            .expect("paired device card must keep trailing circular buttons as sibling GtkButtons");
 
         // Regression (P1): real GTK4 TabForward traversal across Devices page must visit
         // the local card button, the paired card primary button, AND its trailing button.

@@ -54,6 +54,7 @@ pub struct CloudSyncCoordinator {
     fallback_wake_tx: watch::Sender<u64>,
     observer_task: Mutex<Option<JoinHandle<()>>>,
     entitlement_refresh_task: Mutex<Option<JoinHandle<()>>>,
+    fallback_recovery_task: Mutex<Option<JoinHandle<()>>>,
     provisional_reconcile_mutex: AsyncMutex<()>,
 }
 
@@ -92,6 +93,7 @@ impl CloudSyncCoordinator {
             fallback_wake_tx,
             observer_task: Mutex::new(None),
             entitlement_refresh_task: Mutex::new(None),
+            fallback_recovery_task: Mutex::new(None),
             provisional_reconcile_mutex: AsyncMutex::new(()),
         })
     }
@@ -204,12 +206,21 @@ impl CloudSyncCoordinator {
         }));
     }
 
+    async fn stop_fallback_recovery(&self) {
+        let handle = lock(&self.fallback_recovery_task).take();
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
     /// Gracefully stops all cloud WebSocket and SQLite workers. Idempotent.
     pub async fn stop(&self) {
         self.running_tx.send_replace(false);
         let handles = [
             lock(&self.observer_task).take(),
             lock(&self.entitlement_refresh_task).take(),
+            lock(&self.fallback_recovery_task).take(),
         ];
         for handle in handles.into_iter().flatten() {
             handle.abort();
@@ -258,6 +269,7 @@ impl CloudSyncCoordinator {
             if let Some(prev) = previous_account_id.as_deref()
                 && current_account_id.as_deref() != Some(prev)
             {
+                self.stop_fallback_recovery().await;
                 if let Some(manager) = &self.blob_download_manager {
                     manager.stop().await;
                 }
@@ -316,14 +328,17 @@ impl CloudSyncCoordinator {
                     && let (Some(manager), Some(account_id)) =
                         (&self.blob_download_manager, current_account_id.clone())
                 {
+                    self.stop_fallback_recovery().await;
                     let manager = Arc::clone(manager);
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         manager.recover_pending_fallbacks(&account_id).await;
                     });
+                    *lock(&self.fallback_recovery_task) = Some(handle);
                 }
                 was_running_cloud_listener = true;
             } else {
                 last_fallback_wake = next_fallback_wake;
+                self.stop_fallback_recovery().await;
                 if let Some(manager) = &self.blob_download_manager {
                     manager.stop().await;
                 }

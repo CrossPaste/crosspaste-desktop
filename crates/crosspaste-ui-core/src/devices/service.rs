@@ -41,9 +41,9 @@ use crate::notifications::{
 use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 use super::helpers::{
-    StickyDeviceGroups, filter_nearby_devices, is_legacy_transport_state, map_pin_result,
-    map_refresh_result, map_start_result, merge_device_ui_models,
-    resolve_origin_device_display_name, sync_info_to_nearby_vm,
+    StickyDeviceGroups, filter_connected_sync_targets, filter_nearby_devices,
+    is_legacy_transport_state, map_pin_result, map_refresh_result, map_start_result,
+    merge_device_ui_models, resolve_origin_device_display_name, sync_info_to_nearby_vm,
 };
 use super::models::{
     AddDeviceOutcome, CloudDeviceSource, CloudDevicesState, DeviceConnectState, DevicePlatformKind,
@@ -379,9 +379,12 @@ impl DevicesService {
     }
 
     /// Computes a lightweight merged [`DeviceUiModel`] list from in-memory LAN runtime infos and
-    /// cloud state without cloning the sync handler map or reading per-peer [`SecureStore`]
-    /// transport metadata.
-    fn current_devices_lightweight(&self) -> Vec<DeviceUiModel> {
+    /// an already-loaded cloud state without cloning the sync handler map or reading per-peer
+    /// [`SecureStore`] transport metadata.
+    fn current_devices_lightweight_with_cloud_state(
+        &self,
+        cloud_state: &CloudDevicesState,
+    ) -> Vec<DeviceUiModel> {
         let local_device_id = self.sync_manager.local_device_id();
         let lan_entries: Vec<_> = self
             .sync_manager
@@ -389,13 +392,17 @@ impl DevicesService {
             .into_iter()
             .map(|info| (info, VersionRelation::EqualTo, None))
             .collect();
-        let cloud_state = self.cloud_source.current_state();
         merge_device_ui_models(
             &lan_entries,
-            &cloud_state,
+            cloud_state,
             &self.app_info.app_instance_id,
             &local_device_id,
         )
+    }
+
+    fn current_devices_lightweight(&self) -> Vec<DeviceUiModel> {
+        let cloud_state = self.cloud_source.current_state();
+        self.current_devices_lightweight_with_cloud_state(&cloud_state)
     }
 
     /// Resolves a peer device by `app_instance_id` across LAN, Cloud, and Dual channels.
@@ -438,16 +445,20 @@ impl DevicesService {
         })
     }
 
-    /// Returns currently online devices available as "Sync to" targets via [`DeviceUiModel`].
+    /// Returns currently reachable devices available as "Sync to" targets via [`DeviceUiModel`].
+    ///
+    /// Keeps LAN-online devices (including dual-channel peers reachable over LAN) and only
+    /// includes peers reachable solely via CrossPaste Cloud when cloud sending is active.
     pub fn connected_devices(&self) -> Vec<ConnectedDeviceViewModel> {
-        self.current_devices_lightweight()
-            .into_iter()
-            .filter(|device| device.online)
-            .map(|device| ConnectedDeviceViewModel {
-                app_instance_id: device.app_instance_id,
-                display_name: device.display_name,
-            })
-            .collect()
+        let cloud_state = self.cloud_source.current_state();
+        let cloud_allow_send = cloud_state.has_cloud_entitlement
+            && self
+                .config_manager
+                .current()
+                .sync
+                .effective_cloud_allow_send();
+        let devices = self.current_devices_lightweight_with_cloud_state(&cloud_state);
+        filter_connected_sync_targets(devices, cloud_allow_send)
     }
 
     /// Returns `true` when any known peer device (LAN or Cloud) is an Apple device.
