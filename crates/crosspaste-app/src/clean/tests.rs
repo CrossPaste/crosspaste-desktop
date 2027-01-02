@@ -1700,3 +1700,202 @@ async fn clean_scheduler_retries_transient_clipboard_clear_and_aborts_if_superse
 
     scheduler.stop().await;
 }
+
+#[tokio::test]
+async fn clean_scheduler_clears_clipboard_when_post_expiry_db_maintenance_fails() {
+    use crate::paste::paste_release_service::PasteReleaseService;
+    use crate::paste::pasteboard_service::{PasteboardConfig, PasteboardService};
+    use crate::paste::plugin::type_plugin::PasteWriteScope;
+    use crate::paste::source_exclusion::DesktopSourceExclusionService;
+    use crate::paste::transferable_consumer::TransferableConsumer;
+    use crate::paste::transferable_producer::TransferableProducer;
+    use crosspaste_platform::pasteboard::{
+        ActiveApp, ClearClipboardOutcome, Pasteboard, PasteboardChange, PasteboardContents,
+        RemoteSource,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+
+    struct TrackingPasteboard {
+        count: AtomicI64,
+        cleared_calls: AtomicUsize,
+        contents: StdMutex<Option<PasteboardContents>>,
+    }
+
+    impl Pasteboard for TrackingPasteboard {
+        fn change_count(&self) -> i64 {
+            self.count.load(Ordering::SeqCst)
+        }
+        fn change(&self, _known: i64) -> PasteboardChange {
+            PasteboardChange {
+                change_count: self.change_count(),
+                remote: RemoteSource::Local,
+                from_crosspaste: false,
+                concealed: false,
+                types: Vec::new(),
+            }
+        }
+        fn read(&self) -> Option<PasteboardContents> {
+            self.contents.lock().unwrap().clone()
+        }
+        fn active_app(&self) -> Option<ActiveApp> {
+            None
+        }
+        fn write(&self, contents: &PasteboardContents, _local_only: bool) -> Option<i64> {
+            *self.contents.lock().unwrap() = Some(contents.clone());
+            Some(self.count.fetch_add(1, Ordering::SeqCst) + 1)
+        }
+        fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
+            if self
+                .count
+                .compare_exchange(
+                    expected_change_count,
+                    expected_change_count + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                self.cleared_calls.fetch_add(1, Ordering::SeqCst);
+                *self.contents.lock().unwrap() = None;
+                ClearClipboardOutcome::Cleared(expected_change_count + 1)
+            } else {
+                ClearClipboardOutcome::Changed
+            }
+        }
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.storage.expiration_cleanup.enabled = true;
+    cfg.storage.expiration_cleanup.text_retention_minutes = 1;
+    cfg.storage.expiration_cleanup.clear_system_clipboard = true;
+    cfg.storage.threshold_cleanup.enabled = false;
+    let f = Fixture::new(cfg);
+
+    let mock_pb = Arc::new(TrackingPasteboard {
+        count: AtomicI64::new(1),
+        cleared_calls: AtomicUsize::new(0),
+        contents: StdMutex::new(None),
+    });
+    let release = Arc::new(PasteReleaseService::new(
+        f.paste_dao.clone(),
+        f.provider.clone(),
+        Vec::new(),
+    ));
+    let consumer = Arc::new(TransferableConsumer::new(
+        "local".into(),
+        f.paste_dao.clone(),
+        release,
+        Vec::new(),
+    ));
+    let producer = Arc::new(TransferableProducer::new(vec![Arc::new(
+        crate::paste::plugin::type_plugin::DesktopTextTypePlugin,
+    )]));
+    let pb_service = Arc::new(PasteboardService::new(
+        mock_pb.clone(),
+        consumer,
+        producer,
+        DesktopSourceExclusionService::default(),
+        PasteboardConfig {
+            enable_pasteboard_listening: true,
+            last_pasteboard_change_count: 1,
+            paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: Default::default(),
+        },
+    ));
+
+    // Path 1: initial periodic tick commits text soft-delete, then subsequent DB maintenance
+    // fails — system clipboard must still be cleared instead of dropping the expired ID.
+    let item1 = PasteItem::Text(create::text(Vec::new(), "periodic-otp".into(), None));
+    let paste1 = PasteData {
+        app_instance_id: "local".into(),
+        paste_type: PasteType::TEXT.code,
+        paste_appear_item: Some(item1.clone()),
+        size: 12,
+        hash: "h-periodic-otp".into(),
+        create_time: now_epoch_millis() - 2 * MILLIS_PER_MINUTE,
+        paste_state: paste_state::LOADED,
+        ..PasteData::default()
+    };
+    let id1 = f
+        .paste_dao
+        .create_paste_data(&paste1, Some(paste_state::LOADED))
+        .unwrap();
+    assert!(
+        pb_service
+            .try_write_pasteboard_item_with_id(Some(id1), &item1, true)
+            .await
+    );
+
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let clock_offset = Arc::new(AtomicI64::new(0));
+    let mut scheduler = CleanScheduler::new(
+        f.paste_dao.clone(),
+        f.task_dao.clone(),
+        f.config_manager.clone(),
+    )
+    .with_pasteboard_service(Some(pb_service.clone()))
+    .with_clock_offset(clock_offset.clone())
+    .with_fail_followup_once(fail_once.clone());
+    scheduler.start();
+
+    let deadline1 = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if mock_pb.cleared_calls.load(Ordering::SeqCst) == 1
+            && !fail_once.load(Ordering::Acquire)
+            && f.paste_dao.get_no_delete_paste_data(id1).unwrap().is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline1,
+            "periodic tick must clear system clipboard even when post-soft-delete DB maintenance fails"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(mock_pb.read().is_none());
+
+    // Path 2: event-driven `run_text_expiry_cycle` commits text soft-delete, then subsequent DB
+    // maintenance fails — system clipboard must still be cleared. Insert the paste while not yet
+    // expired so the clipboard tracks `id2` before we advance the scheduler clock and wake it.
+    let item2 = PasteItem::Text(create::text(Vec::new(), "cycle-otp".into(), None));
+    let paste2 = PasteData {
+        app_instance_id: "local".into(),
+        paste_type: PasteType::TEXT.code,
+        paste_appear_item: Some(item2.clone()),
+        size: 9,
+        hash: "h-cycle-otp".into(),
+        create_time: now_epoch_millis(),
+        paste_state: paste_state::LOADED,
+        ..PasteData::default()
+    };
+    let id2 = f
+        .paste_dao
+        .create_paste_data(&paste2, Some(paste_state::LOADED))
+        .unwrap();
+    assert!(
+        pb_service
+            .try_write_pasteboard_item_with_id(Some(id2), &item2, true)
+            .await
+    );
+    fail_once.store(true, Ordering::Release);
+    clock_offset.store(2 * MILLIS_PER_MINUTE, Ordering::SeqCst);
+    scheduler.notify_system_wake();
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if mock_pb.cleared_calls.load(Ordering::SeqCst) == 2
+            && !fail_once.load(Ordering::Acquire)
+            && f.paste_dao.get_no_delete_paste_data(id2).unwrap().is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "text expiry cycle must clear system clipboard even when post-soft-delete DB maintenance fails"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(mock_pb.read().is_none());
+
+    scheduler.stop().await;
+}

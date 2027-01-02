@@ -584,6 +584,17 @@ impl AppHost {
     /// lifecycle operations, stops application services, closes SQLite, and releases `app.lock`.
     /// Safe to call more than once.
     pub fn shutdown(&self) {
+        // Cancel any in-flight process-plugin executions before waiting on
+        // `storage_lifecycle_lock.write()`, since `run_plugin_on_paste` holds a read guard across
+        // synchronous plugin execution and would otherwise delay shutdown until plugin timeout.
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(plugins) = plugins {
+            plugins.signal_cancel();
+        }
         let _storage_guard = self
             .storage_lifecycle_lock
             .write()

@@ -664,9 +664,11 @@ class PackagingManifestAndScriptTests(unittest.TestCase):
         self.assertIn("check_bundled_crossmouse_glibc", build_sh)
         self.assertIn("CROSSPASTE_BUNDLED_PLUGIN_MAX_GLIBC", build_sh)
         self.assertIn("patchelf --set-rpath '$ORIGIN/../../..' \"${cm_bin}\"", build_sh)
+        self.assertIn("patchelf is required to build an AppImage with bundled CrossMouse", build_sh)
 
         verify_sh = (SCRIPTS_DIR / "verify-package.sh").read_text(encoding="utf-8")
         self.assertIn("verify_appimage_bundled_crossmouse_runtime", verify_sh)
+        self.assertIn("bundled CrossMouse requires patchelf-patched ELF RUNPATH", verify_sh)
         self.assertIn('$ORIGIN/../../..', verify_sh)
 
     def test_dual_mode_tarball_pure_agpl_and_bundled_crossmouse(self) -> None:

@@ -34,6 +34,25 @@ const CLIPBOARD_CLEAR_RETRY_BACKOFFS: &[Duration] = &[
 pub(super) type ClockOffset = Arc<std::sync::atomic::AtomicI64>;
 
 #[cfg(test)]
+pub(super) type FailFollowupOnce = Arc<std::sync::atomic::AtomicBool>;
+
+#[cfg(test)]
+fn maybe_inject_followup_error(flag: &FailFollowupOnce) -> Result<(), crosspaste_storage::Error> {
+    if flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Err(crosspaste_storage::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+struct CleanCycleOutput {
+    expired_text_ids: Vec<i64>,
+    clear_clipboard: bool,
+    next_delay: Option<Duration>,
+    observed_rev: Option<u64>,
+    followup_err: Option<crosspaste_storage::Error>,
+}
+
+#[cfg(test)]
 fn current_scheduler_time_ms(offset: &ClockOffset) -> i64 {
     now_epoch_millis().saturating_add(offset.load(std::sync::atomic::Ordering::SeqCst))
 }
@@ -66,6 +85,8 @@ pub struct CleanScheduler {
     clipboard_retry_backoffs: &'static [Duration],
     #[cfg(test)]
     now_offset_ms: ClockOffset,
+    #[cfg(test)]
+    fail_followup_once: FailFollowupOnce,
     clean_lock: Arc<Mutex<()>>,
     drain_notify: Arc<Notify>,
     wake_notify: Arc<Notify>,
@@ -87,6 +108,8 @@ impl CleanScheduler {
             clipboard_retry_backoffs: CLIPBOARD_CLEAR_RETRY_BACKOFFS,
             #[cfg(test)]
             now_offset_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            #[cfg(test)]
+            fail_followup_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             clean_lock: Arc::new(Mutex::new(())),
             drain_notify: Arc::new(Notify::new()),
             wake_notify: Arc::new(Notify::new()),
@@ -104,6 +127,12 @@ impl CleanScheduler {
     #[cfg(test)]
     pub(super) fn with_clock_offset(mut self, now_offset_ms: ClockOffset) -> Self {
         self.now_offset_ms = now_offset_ms;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_fail_followup_once(mut self, fail_followup_once: FailFollowupOnce) -> Self {
+        self.fail_followup_once = fail_followup_once;
         self
     }
 
@@ -145,6 +174,8 @@ impl CleanScheduler {
         let clipboard_retry_backoffs = self.clipboard_retry_backoffs;
         #[cfg(test)]
         let now_offset_ms = self.now_offset_ms.clone();
+        #[cfg(test)]
+        let fail_followup_once = self.fail_followup_once.clone();
         let clean_lock = self.clean_lock.clone();
         let drain_notify = self.drain_notify.clone();
         let wake_notify = self.wake_notify.clone();
@@ -210,6 +241,8 @@ impl CleanScheduler {
                             clipboard_retry_backoffs,
                             #[cfg(test)]
                             &now_offset_ms,
+                            #[cfg(test)]
+                            &fail_followup_once,
                         ).await;
                     }
                     changed = wait_config_change(config_open, &mut config_rx) => {
@@ -236,6 +269,8 @@ impl CleanScheduler {
                             clipboard_retry_backoffs,
                             #[cfg(test)]
                             &now_offset_ms,
+                            #[cfg(test)]
+                            &fail_followup_once,
                         ).await;
                     }
                     changed = wait_paste_change(
@@ -257,6 +292,8 @@ impl CleanScheduler {
                             clipboard_retry_backoffs,
                             #[cfg(test)]
                             &now_offset_ms,
+                            #[cfg(test)]
+                            &fail_followup_once,
                         ).await;
                     }
                     _ = sleep_until_optional(next_text_expiry) => {
@@ -271,6 +308,8 @@ impl CleanScheduler {
                             clipboard_retry_backoffs,
                             #[cfg(test)]
                             &now_offset_ms,
+                            #[cfg(test)]
+                            &fail_followup_once,
                         ).await;
                     }
                     _ = sleep_until_optional(pending_clipboard_clear.map(|p| p.next_attempt_at)) => {
@@ -288,6 +327,8 @@ impl CleanScheduler {
                         let cm = config_manager.clone();
                         #[cfg(test)]
                         let tick_offset = now_offset_ms.clone();
+                        #[cfg(test)]
+                        let tick_fail_followup = fail_followup_once.clone();
                         let tick_result = tokio::task::spawn_blocking(move || {
                             #[cfg(test)]
                             let now = current_scheduler_time_ms(&tick_offset);
@@ -297,6 +338,7 @@ impl CleanScheduler {
                             let empty_extra = PasteTaskExtraInfo::Base(Default::default());
                             let mut expired_text_ids = Vec::new();
                             let mut clear_clipboard = false;
+                            let mut cleanup_err: Option<crosspaste_storage::Error> = None;
                             if cfg.storage.expiration_cleanup.enabled
                                 || cfg.storage.threshold_cleanup.enabled
                             {
@@ -306,57 +348,76 @@ impl CleanScheduler {
                                     &empty_extra,
                                 )?;
                                 let _ = tdao.executing_task(clean_task_id);
-                                match run_paste_cleanup_detailed(&pdao, &cm, now) {
-                                    Ok(outcome) => {
-                                        let _ = tdao.success_task(clean_task_id, None);
-                                        if outcome.queued_count > 0 {
-                                            info!(
-                                                queued = outcome.queued_count,
-                                                "Automatic paste cleanup queued deletions"
-                                            );
-                                        }
-                                        expired_text_ids = outcome.expired_text_paste_ids;
-                                        clear_clipboard = outcome.clear_system_clipboard;
+                                let outcome = run_paste_cleanup_detailed(&pdao, &cm, now);
+                                expired_text_ids = outcome.expired_text_paste_ids;
+                                clear_clipboard = outcome.clear_system_clipboard;
+                                if let Some(err) = outcome.error {
+                                    let _ = tdao.failure_task(clean_task_id, false, None);
+                                    cleanup_err = Some(err);
+                                } else {
+                                    let _ = tdao.success_task(clean_task_id, None);
+                                    if outcome.queued_count > 0 {
+                                        info!(
+                                            queued = outcome.queued_count,
+                                            "Automatic paste cleanup queued deletions"
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(err) = cleanup_err {
+                                return Ok(CleanCycleOutput {
+                                    expired_text_ids,
+                                    clear_clipboard,
+                                    next_delay: None,
+                                    observed_rev: None,
+                                    followup_err: Some(err),
+                                });
+                            }
+                            let followup = (|| -> Result<(Option<Duration>, u64), crosspaste_storage::Error> {
+                                #[cfg(test)]
+                                maybe_inject_followup_error(&tick_fail_followup)?;
+                                let reclaimed = drain_delete_paste_tasks(&pdao, &tdao)?;
+                                if reclaimed > 0 {
+                                    info!(reclaimed, "Automatic cleanup reclaimed deleted paste items");
+                                }
+                                let task_clean_id = tdao.create_task(
+                                    None,
+                                    task_type::CLEAN_TASK_TASK,
+                                    &empty_extra,
+                                )?;
+                                let _ = tdao.executing_task(task_clean_id);
+                                match run_task_cleanup(&tdao, now) {
+                                    Ok(()) => {
+                                        let _ = tdao.success_task(task_clean_id, None);
                                     }
                                     Err(err) => {
-                                        let _ = tdao.failure_task(clean_task_id, false, None);
+                                        let _ = tdao.failure_task(task_clean_id, false, None);
                                         return Err(err);
                                     }
                                 }
-                            }
-                            let reclaimed = drain_delete_paste_tasks(&pdao, &tdao)?;
-                            if reclaimed > 0 {
-                                info!(reclaimed, "Automatic cleanup reclaimed deleted paste items");
-                            }
-                            let task_clean_id = tdao.create_task(
-                                None,
-                                task_type::CLEAN_TASK_TASK,
-                                &empty_extra,
-                            )?;
-                            let _ = tdao.executing_task(task_clean_id);
-                            match run_task_cleanup(&tdao, now) {
-                                Ok(()) => {
-                                    let _ = tdao.success_task(task_clean_id, None);
+                                pdao.shrink_memory();
+                                let observed_rev = pdao.database().paste_change_revision();
+                                #[cfg(test)]
+                                let after_now = current_scheduler_time_ms(&tick_offset);
+                                #[cfg(not(test))]
+                                let after_now = current_scheduler_time_ms();
+                                let next_delay =
+                                    compute_next_text_expiry_delay(&pdao, &cm, after_now)?;
+                                Ok((next_delay, observed_rev))
+                            })();
+                            let (next_delay, observed_rev, followup_err) = match followup {
+                                Ok((next_delay, observed_rev)) => {
+                                    (next_delay, Some(observed_rev), None)
                                 }
-                                Err(err) => {
-                                    let _ = tdao.failure_task(task_clean_id, false, None);
-                                    return Err(err);
-                                }
-                            }
-                            pdao.shrink_memory();
-                            let observed_rev = pdao.database().paste_change_revision();
-                            #[cfg(test)]
-                            let after_now = current_scheduler_time_ms(&tick_offset);
-                            #[cfg(not(test))]
-                            let after_now = current_scheduler_time_ms();
-                            let next_delay =
-                                compute_next_text_expiry_delay(&pdao, &cm, after_now)?;
-                            Ok::<(Vec<i64>, bool, Option<Duration>, u64), crosspaste_storage::Error>((
+                                Err(err) => (None, None, Some(err)),
+                            };
+                            Ok::<CleanCycleOutput, crosspaste_storage::Error>(CleanCycleOutput {
                                 expired_text_ids,
                                 clear_clipboard,
                                 next_delay,
                                 observed_rev,
-                            ))
+                                followup_err,
+                            })
                         }).await;
 
                         text_expiration_active = is_text_expiration_active(&config_manager);
@@ -364,21 +425,33 @@ impl CleanScheduler {
                             pending_clipboard_clear = None;
                         }
                         match tick_result {
-                            Ok(Ok((expired_text_ids, clear_clipboard, next_delay, observed_rev))) => {
-                                if *paste_changes_rx.borrow() == observed_rev {
+                            Ok(Ok(out)) => {
+                                if let Some(observed_rev) = out.observed_rev
+                                    && *paste_changes_rx.borrow() == observed_rev
+                                {
                                     paste_changes_rx.borrow_and_update();
                                 }
                                 handle_expired_clipboard_clear(
-                                    clear_clipboard,
-                                    &expired_text_ids,
+                                    out.clear_clipboard,
+                                    &out.expired_text_ids,
                                     pasteboard_service.as_ref(),
                                     &mut pending_clipboard_clear,
                                     clipboard_retry_backoffs,
                                 )
                                 .await;
-                                next_text_expiry =
-                                    next_delay.and_then(|wait| tokio::time::Instant::now().checked_add(wait));
-                                next_tick = tokio::time::Instant::now() + CLEAN_INTERVAL;
+                                if let Some(err) = out.followup_err {
+                                    error!(%err, "Unexpected error in clean scheduler cycle");
+                                    if text_expiration_active {
+                                        next_text_expiry =
+                                            Some(tokio::time::Instant::now() + ERROR_RETRY_INTERVAL);
+                                    }
+                                    next_tick = tokio::time::Instant::now() + ERROR_RETRY_INTERVAL;
+                                } else {
+                                    next_text_expiry = out
+                                        .next_delay
+                                        .and_then(|wait| tokio::time::Instant::now().checked_add(wait));
+                                    next_tick = tokio::time::Instant::now() + CLEAN_INTERVAL;
+                                }
                             }
                             Ok(Err(err)) => {
                                 error!(%err, "Unexpected error in clean scheduler cycle");
@@ -545,6 +618,7 @@ async fn run_text_expiry_cycle(
     pending_clipboard_clear: &mut Option<PendingClipboardClear>,
     retry_backoffs: &'static [Duration],
     #[cfg(test)] now_offset_ms: &ClockOffset,
+    #[cfg(test)] fail_followup_once: &FailFollowupOnce,
 ) -> Option<tokio::time::Instant> {
     let _guard = clean_lock.lock().await;
     let pdao = paste_dao.clone();
@@ -552,6 +626,8 @@ async fn run_text_expiry_cycle(
     let cm = config_manager.clone();
     #[cfg(test)]
     let cycle_offset = now_offset_ms.clone();
+    #[cfg(test)]
+    let cycle_fail_followup = fail_followup_once.clone();
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         let now = current_scheduler_time_ms(&cycle_offset);
@@ -563,44 +639,62 @@ async fn run_text_expiry_cycle(
             .expiration_cleanup
             .clear_system_clipboard;
         let expired_ids = run_text_expiration_cleanup(&pdao, &cm, now)?;
-        if !expired_ids.is_empty() {
-            let reclaimed = drain_delete_paste_tasks(&pdao, &tdao)?;
-            info!(
-                expired = expired_ids.len(),
-                reclaimed, "Text expiration cleanup removed expired items"
-            );
-        }
-        let observed_rev = pdao.database().paste_change_revision();
-        #[cfg(test)]
-        let after_now = current_scheduler_time_ms(&cycle_offset);
-        #[cfg(not(test))]
-        let after_now = current_scheduler_time_ms();
-        let next_delay = compute_next_text_expiry_delay(&pdao, &cm, after_now)?;
-        Ok::<(Vec<i64>, bool, Option<Duration>, u64), crosspaste_storage::Error>((
-            expired_ids,
+        let followup = (|| -> Result<(Option<Duration>, u64), crosspaste_storage::Error> {
+            #[cfg(test)]
+            maybe_inject_followup_error(&cycle_fail_followup)?;
+            if !expired_ids.is_empty() {
+                let reclaimed = drain_delete_paste_tasks(&pdao, &tdao)?;
+                info!(
+                    expired = expired_ids.len(),
+                    reclaimed, "Text expiration cleanup removed expired items"
+                );
+            }
+            let observed_rev = pdao.database().paste_change_revision();
+            #[cfg(test)]
+            let after_now = current_scheduler_time_ms(&cycle_offset);
+            #[cfg(not(test))]
+            let after_now = current_scheduler_time_ms();
+            let next_delay = compute_next_text_expiry_delay(&pdao, &cm, after_now)?;
+            Ok((next_delay, observed_rev))
+        })();
+        let (next_delay, observed_rev, followup_err) = match followup {
+            Ok((next_delay, observed_rev)) => (next_delay, Some(observed_rev), None),
+            Err(err) => (None, None, Some(err)),
+        };
+        Ok::<CleanCycleOutput, crosspaste_storage::Error>(CleanCycleOutput {
+            expired_text_ids: expired_ids,
             clear_clipboard,
             next_delay,
             observed_rev,
-        ))
+            followup_err,
+        })
     })
     .await;
 
     match result {
-        Ok(Ok((expired_ids, clear_clipboard, next_delay, observed_rev))) => {
+        Ok(Ok(out)) => {
             // Only mark our observed revision as seen so any concurrent insert after
             // `observed_rev` still wakes the scheduler on the next select iteration.
-            if *paste_changes_rx.borrow() == observed_rev {
+            if let Some(observed_rev) = out.observed_rev
+                && *paste_changes_rx.borrow() == observed_rev
+            {
                 paste_changes_rx.borrow_and_update();
             }
             handle_expired_clipboard_clear(
-                clear_clipboard,
-                &expired_ids,
+                out.clear_clipboard,
+                &out.expired_text_ids,
                 pasteboard_service,
                 pending_clipboard_clear,
                 retry_backoffs,
             )
             .await;
-            next_delay.and_then(|wait| tokio::time::Instant::now().checked_add(wait))
+            if let Some(err) = out.followup_err {
+                error!(%err, "Error in text expiration cleanup cycle");
+                Some(tokio::time::Instant::now() + ERROR_RETRY_INTERVAL)
+            } else {
+                out.next_delay
+                    .and_then(|wait| tokio::time::Instant::now().checked_add(wait))
+            }
         }
         Ok(Err(err)) => {
             error!(%err, "Error in text expiration cleanup cycle");

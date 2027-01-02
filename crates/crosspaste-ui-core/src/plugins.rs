@@ -312,8 +312,15 @@ impl PluginsService {
         service
     }
 
-    pub fn shutdown(&self) {
+    /// Signals any in-flight process-plugin executions to cancel and terminate their process groups
+    /// without blocking on `lifecycle_gate`. Call before acquiring `storage_lifecycle_lock.write()`
+    /// during host shutdown so a long-running plugin holding a storage read guard cancels promptly.
+    pub fn signal_cancel(&self) {
         let _ = self.host_cancel_tx.send_replace(true);
+    }
+
+    pub fn shutdown(&self) {
+        self.signal_cancel();
         if let Some(task) = self
             .watcher_task
             .lock()
@@ -350,7 +357,7 @@ impl PluginsService {
             .lifecycle_gate
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !*active {
+        if !*active || *self.host_cancel_tx.borrow() {
             return Err(UiError::HostStopped);
         }
         let repo = self.repository.clone();
@@ -369,7 +376,7 @@ impl PluginsService {
             .lifecycle_gate
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !*active {
+        if !*active || *self.host_cancel_tx.borrow() {
             return Err(UiError::HostStopped);
         }
         let repo = self.repository.clone();
@@ -386,7 +393,7 @@ impl PluginsService {
             .lifecycle_gate
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !*active {
+        if !*active || *self.host_cancel_tx.borrow() {
             return Err(UiError::HostStopped);
         }
         let path = Path::new(directory_path);
@@ -417,7 +424,7 @@ impl PluginsService {
             .lifecycle_gate
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !*active {
+        if !*active || *self.host_cancel_tx.borrow() {
             return Err(UiError::HostStopped);
         }
         let path = Path::new(directory_path);
@@ -508,7 +515,7 @@ impl PluginsService {
             .lifecycle_gate
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !*active {
+        if !*active || *self.host_cancel_tx.borrow() {
             return Err(UiError::HostStopped);
         }
         let plugin = self

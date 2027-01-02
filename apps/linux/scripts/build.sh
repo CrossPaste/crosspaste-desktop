@@ -988,7 +988,8 @@ bundle_appimage_runtime() {
     # Prefer ELF RUNPATH when patchelf is installed so bundled GTK4 libs never pollute
     # LD_LIBRARY_PATH for child host processes (curl, xdg-open, tesseract, host tools).
     # Patch the bundled CrossMouse plugin binary explicitly so it resolves bundled usr/lib
-    # via $ORIGIN/../../.. even though AppRun skips exporting LD_LIBRARY_PATH.
+    # via $ORIGIN/../../.. even though AppRun skips exporting LD_LIBRARY_PATH and plugin
+    # launching strips LD_LIBRARY_PATH from the inherited environment.
     if command -v patchelf >/dev/null 2>&1; then
         patchelf --set-rpath '$ORIGIN/../lib' "${appdir}/usr/bin/crosspaste-linux"
         if [[ -f "${cm_bin}" ]]; then
@@ -1002,6 +1003,9 @@ bundle_appimage_runtime() {
             [[ -f "${loader}" ]] && patchelf --set-rpath '$ORIGIN/../..' "${loader}" || true
         done
         touch "${lib_dir}/.rpath-patched"
+    elif [[ -f "${cm_bin}" ]]; then
+        echo "error: patchelf is required to build an AppImage with bundled CrossMouse (plugin launching strips LD_LIBRARY_PATH, so bundled CrossMouse requires ELF RUNPATH '\$ORIGIN/../../..')" >&2
+        exit 1
     fi
 }
 

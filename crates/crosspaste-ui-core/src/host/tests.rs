@@ -2752,3 +2752,128 @@ fn crossmouse_promo_commands_succeed_even_when_state_persistence_fails() {
 
     host.shutdown();
 }
+
+#[cfg(unix)]
+#[test]
+fn app_host_shutdown_cancels_in_flight_slow_plugin_promptly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(start_test_host(dir.path(), 0));
+    let plugins_root = std::path::PathBuf::from(host.plugins_directory().unwrap());
+    let plugin_dir = plugins_root.join("slow-shutdown-test");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+
+    let marker = dir.path().join("plugin-started");
+    let script = plugin_dir.join("slow.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho started > '{}'\nexec sleep 30\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let manifest = serde_json::json!({
+        "id": "com.test.slow-shutdown",
+        "name": { "en": "Slow Shutdown Test" },
+        "version": "1.0.0",
+        "minAppVersion": "1.0.0",
+        "runtime": "process",
+        "pasteTypes": ["text"],
+        "output": "notification",
+        "platforms": {
+            "macos": { "command": ["./slow.sh"] },
+            "linux": { "command": ["./slow.sh"] }
+        }
+    });
+    std::fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let paste_id = {
+        let (paste_dao, _) = host.paste_and_task_daos().unwrap();
+        let text = "slow-plugin-input";
+        let paste = PasteData {
+            app_instance_id: "ui-core-test".into(),
+            paste_type: PasteType::TEXT.code,
+            create_time: now_epoch_millis(),
+            paste_appear_item: Some(PasteItem::Text(create::text(Vec::new(), text.into(), None))),
+            size: text.len() as i64,
+            hash: "h-slow-plugin".into(),
+            paste_state: paste_state::LOADED,
+            ..Default::default()
+        };
+        paste_dao
+            .create_paste_data(&paste, Some(paste_state::LOADED))
+            .unwrap()
+    };
+    let loaded = host.reload_plugins().unwrap();
+    let plugin_path = loaded
+        .plugins
+        .iter()
+        .find(|p| p.id.as_deref() == Some("com.test.slow-shutdown"))
+        .expect("reloaded plugin snapshot must include test plugin")
+        .directory_path
+        .clone();
+    let approval = PluginEnableApproval {
+        id: "com.test.slow-shutdown".into(),
+        version: "1.0.0".into(),
+        runtime: "process".into(),
+        paste_types: vec!["text".into()],
+        hosts: Vec::new(),
+        capabilities: Vec::new(),
+    };
+    let enabled = host
+        .set_plugin_enabled(plugin_path.clone(), true, Some(approval))
+        .unwrap();
+    assert!(
+        enabled
+            .plugins
+            .iter()
+            .find(|p| p.id.as_deref() == Some("com.test.slow-shutdown"))
+            .unwrap()
+            .runnable,
+        "approved test plugin must be runnable"
+    );
+
+    let run_host = host.clone();
+    let run_dir = plugin_path;
+    let run_thread =
+        std::thread::spawn(move || run_host.run_plugin_on_paste(run_dir, paste_id, None));
+
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(
+            !run_thread.is_finished(),
+            "run_plugin_on_paste exited before starting plugin: {:?}",
+            run_thread.join()
+        );
+        assert!(
+            Instant::now() < start_deadline,
+            "timed out waiting for slow plugin process to start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // `run_plugin_on_paste` is now holding `storage_lifecycle_lock.read()` while waiting on the
+    // 30-second plugin process. `AppHost::shutdown()` must signal cancellation before waiting for
+    // `storage_lifecycle_lock.write()` so shutdown completes promptly rather than blocking for 30s.
+    let shutdown_started = Instant::now();
+    host.shutdown();
+    let elapsed = shutdown_started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "AppHost::shutdown blocked for {elapsed:?} instead of cancelling in-flight plugin promptly"
+    );
+
+    let run_result = run_thread.join().unwrap();
+    assert!(
+        run_result.is_ok(),
+        "in-flight cancelled plugin execution should return cleanly, got {run_result:?}"
+    );
+}

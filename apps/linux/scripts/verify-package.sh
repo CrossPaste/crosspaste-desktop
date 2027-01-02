@@ -210,7 +210,10 @@ verify_appimage_bundled_crossmouse_runtime() {
     local cm_bin="${squash_root}/usr/lib/crosspaste/plugins/com.crosspaste.mouse/crossmouse"
     local lib_dir="${squash_root}/usr/lib"
     [[ -f "${cm_bin}" ]] || return 0
-    [[ -f "${lib_dir}/.rpath-patched" ]] || return 0
+    if [[ ! -f "${lib_dir}/.rpath-patched" ]]; then
+        echo "error: [AppImage] bundled CrossMouse requires patchelf-patched ELF RUNPATH (missing usr/lib/.rpath-patched)" >&2
+        exit 1
+    fi
 
     if ! command -v readelf >/dev/null 2>&1; then
         echo "error: [AppImage] readelf is required to verify bundled CrossMouse RUNPATH and DT_NEEDED" >&2
