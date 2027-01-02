@@ -17,6 +17,10 @@ public sealed class SettingsStore : IDisposable
         new(static handle => handle.Cancel());
     private readonly ManagedSubscription<INetworkInterfacesSubscriptionHandle> _networkInterfacesSubscription =
         new(static handle => handle.Cancel());
+    private readonly object _pendingUpdatesGate = new();
+    private readonly HashSet<Task> _pendingUpdateTasks = new();
+    private bool? _pendingAutoStartUp;
+    private long _pendingAutoStartUpGeneration;
     private SettingsSnapshot _snapshot;
     private ulong _appliedHostRevision;
     private NetworkInterfaceViewModel[] _networkInterfaces = Array.Empty<NetworkInterfaceViewModel>();
@@ -42,12 +46,44 @@ public sealed class SettingsStore : IDisposable
     public event Action<SettingsSnapshot>? SettingsChanged;
     public event Action? NetworkInterfacesChanged;
     public event Action<string?>? ErrorChanged;
+    public event Action? PendingUpdatesChanged;
 
     public SettingsSnapshot Snapshot => _snapshot;
     public IReadOnlyList<NetworkInterfaceViewModel> NetworkInterfaces => _networkInterfaces;
     public bool IsLoadingNetworkInterfaces => _isLoadingNetworkInterfaces;
     public bool IsAttached => _host is not null;
     public bool AllowOfflineMutations => _allowOfflineMutations;
+
+    /// <summary>
+    /// Whether an asynchronous <see cref="SettingsPatch.EnableAutoStartUp"/> update (for example,
+    /// an MSIX <c>StartupTask</c> WinRT broker RPC) is currently in flight.
+    /// </summary>
+    public bool IsUpdatingAutoStartUp
+    {
+        get
+        {
+            lock (_pendingUpdatesGate)
+            {
+                return _pendingAutoStartUp.HasValue;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Returns the pending <see cref="SettingsPatch.EnableAutoStartUp"/> value while an async
+    /// update is in flight, or the committed snapshot value otherwise, so rebuilt Settings views
+    /// retain the user's in-progress selection.
+    /// </summary>
+    public bool EffectiveAutoStartUp
+    {
+        get
+        {
+            lock (_pendingUpdatesGate)
+            {
+                return _pendingAutoStartUp ?? _snapshot.EnableAutoStartUp;
+            }
+        }
+    }
 
     public string? LastErrorMessage
     {
@@ -123,6 +159,8 @@ public sealed class SettingsStore : IDisposable
         EnableExpirationCleanup: true,
         ImageCleanTimeIndex: 6,
         FileCleanTimeIndex: 6,
+        TextRetentionMinutes: 0,
+        ClearSystemClipboardOnExpire: false,
         EnableThresholdCleanup: true,
         MaxStorageMib: 2048,
         CleanupPercentage: 20,
@@ -194,6 +232,18 @@ public sealed class SettingsStore : IDisposable
         _networkInterfaces = Array.Empty<NetworkInterfaceViewModel>();
         _isLoadingNetworkInterfaces = true;
         _appliedNetworkInterfacesRevision = 0;
+
+        bool clearedPendingAutoStart;
+        lock (_pendingUpdatesGate)
+        {
+            clearedPendingAutoStart = _pendingAutoStartUp.HasValue;
+            _pendingAutoStartUp = null;
+            _pendingAutoStartUpGeneration++;
+        }
+        if (clearedPendingAutoStart)
+        {
+            PendingUpdatesChanged?.Invoke();
+        }
     }
 
     public bool Update(SettingsPatch patch)
@@ -219,19 +269,23 @@ public sealed class SettingsStore : IDisposable
         }
         catch (CrossPasteException ex)
         {
-            LastErrorMessage = FfiErrorFormatter.Describe(ex);
+            var message = FfiErrorFormatter.Describe(ex);
+            ShellLogger.Warn("SettingsStore", $"Failed to update settings: {message}");
+            LastErrorMessage = message;
             return false;
         }
         catch (Exception ex)
         {
+            ShellLogger.Warn("SettingsStore", $"Failed to update settings: {ex.Message}");
             LastErrorMessage = ex.Message;
             return false;
         }
     }
 
     /// <summary>
-    /// Runs a settings update off the UI thread (used for operations that perform socket bind/stop,
-    /// such as toggling or rebinding the local MCP server) and publishes the result on the UI dispatcher.
+    /// Runs a settings update off the UI thread (used for operations that perform socket bind/stop
+    /// or cross-process WinRT broker RPCs, such as MCP server or MSIX StartupTask toggles) and
+    /// publishes the result on the UI dispatcher while tracking in-flight tasks for graceful exit.
     /// </summary>
     public Task<bool> UpdateAsync(SettingsPatch patch, Action<bool>? completion = null)
     {
@@ -250,6 +304,28 @@ public sealed class SettingsStore : IDisposable
             return Task.FromResult(false);
         }
 
+        long autoStartGeneration = 0;
+        var workDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_pendingUpdatesGate)
+        {
+            if (patch.EnableAutoStartUp is bool pendingAutoStartUp)
+            {
+                if (_pendingAutoStartUp.HasValue)
+                {
+                    completion?.Invoke(false);
+                    return Task.FromResult(false);
+                }
+                _pendingAutoStartUp = pendingAutoStartUp;
+                autoStartGeneration = ++_pendingAutoStartUpGeneration;
+            }
+            _pendingUpdateTasks.Add(workDone.Task);
+        }
+
+        if (autoStartGeneration != 0)
+        {
+            PendingUpdatesChanged?.Invoke();
+        }
+
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _ = Task.Run(() =>
         {
@@ -262,31 +338,117 @@ public sealed class SettingsStore : IDisposable
             catch (CrossPasteException ex)
             {
                 error = FfiErrorFormatter.Describe(ex);
+                ShellLogger.Warn("SettingsStore", $"Async settings update failed: {error}");
             }
             catch (Exception ex)
             {
                 error = ex.Message;
+                ShellLogger.Warn("SettingsStore", $"Async settings update failed: {error}");
+            }
+            finally
+            {
+                lock (_pendingUpdatesGate)
+                {
+                    _pendingUpdateTasks.Remove(workDone.Task);
+                }
+                workDone.TrySetResult();
             }
 
-            _dispatcher.TryEnqueue(() =>
+            if (!_dispatcher.TryEnqueue(() =>
             {
+                var clearedAutoStart = false;
+                if (autoStartGeneration != 0)
+                {
+                    lock (_pendingUpdatesGate)
+                    {
+                        if (_pendingAutoStartUpGeneration == autoStartGeneration)
+                        {
+                            _pendingAutoStartUp = null;
+                            clearedAutoStart = true;
+                        }
+                    }
+                }
+
+                if (!ReferenceEquals(_host, host))
+                {
+                    if (clearedAutoStart)
+                    {
+                        PendingUpdatesChanged?.Invoke();
+                    }
+                    completion?.Invoke(next is not null);
+                    tcs.TrySetResult(next is not null);
+                    return;
+                }
+
                 if (next is not null)
                 {
                     LastErrorMessage = null;
                     ApplySnapshot(next, enforceMonotonicRevision: true);
+                    if (clearedAutoStart)
+                    {
+                        PendingUpdatesChanged?.Invoke();
+                    }
                     completion?.Invoke(true);
                     tcs.TrySetResult(true);
                 }
                 else
                 {
                     LastErrorMessage = error ?? "Settings update failed.";
+                    if (clearedAutoStart)
+                    {
+                        PendingUpdatesChanged?.Invoke();
+                    }
                     completion?.Invoke(false);
                     tcs.TrySetResult(false);
                 }
-            });
+            }))
+            {
+                if (autoStartGeneration != 0)
+                {
+                    lock (_pendingUpdatesGate)
+                    {
+                        if (_pendingAutoStartUpGeneration == autoStartGeneration)
+                        {
+                            _pendingAutoStartUp = null;
+                        }
+                    }
+                }
+                tcs.TrySetResult(false);
+            }
         });
 
         return tcs.Task;
+    }
+
+    /// <summary>
+    /// Waits off the UI thread (up to <paramref name="timeout"/>) for any in-flight
+    /// <see cref="UpdateAsync"/> host calls to finish before tearing down the Rust host on exit.
+    /// Safe to call after <see cref="Detach"/> / <see cref="Dispose"/>.
+    /// </summary>
+    public async Task DrainPendingUpdatesAsync(TimeSpan timeout)
+    {
+        Task[] pending;
+        lock (_pendingUpdatesGate)
+        {
+            if (_pendingUpdateTasks.Count == 0)
+            {
+                return;
+            }
+            pending = _pendingUpdateTasks.ToArray();
+        }
+
+        try
+        {
+            await Task.WhenAll(pending).WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            ShellLogger.Warn("SettingsStore", "Timed out waiting for pending async settings updates.");
+        }
+        catch (Exception ex)
+        {
+            ShellLogger.Warn("SettingsStore", $"Waiting for pending async settings updates failed: {ex.Message}");
+        }
     }
 
     public void SeedChangelogVersionIfNeeded()
@@ -420,11 +582,14 @@ public sealed class SettingsStore : IDisposable
         }
         catch (CrossPasteException ex)
         {
-            LastErrorMessage = FfiErrorFormatter.Describe(ex);
+            var message = FfiErrorFormatter.Describe(ex);
+            ShellLogger.Warn("SettingsStore", $"Failed to update settings: {message}");
+            LastErrorMessage = message;
             return false;
         }
         catch (Exception ex)
         {
+            ShellLogger.Warn("SettingsStore", $"Failed to update settings: {ex.Message}");
             LastErrorMessage = ex.Message;
             return false;
         }
@@ -688,6 +853,8 @@ public sealed class SettingsStore : IDisposable
             EnableExpirationCleanup = patch.EnableExpirationCleanup ?? _snapshot.EnableExpirationCleanup,
             ImageCleanTimeIndex = patch.ImageCleanTimeIndex ?? _snapshot.ImageCleanTimeIndex,
             FileCleanTimeIndex = patch.FileCleanTimeIndex ?? _snapshot.FileCleanTimeIndex,
+            TextRetentionMinutes = patch.TextRetentionMinutes ?? _snapshot.TextRetentionMinutes,
+            ClearSystemClipboardOnExpire = patch.ClearSystemClipboardOnExpire ?? _snapshot.ClearSystemClipboardOnExpire,
             EnableThresholdCleanup = patch.EnableThresholdCleanup ?? _snapshot.EnableThresholdCleanup,
             MaxStorageMib = patch.MaxStorageMib ?? _snapshot.MaxStorageMib,
             CleanupPercentage = patch.CleanupPercentage ?? _snapshot.CleanupPercentage,
@@ -777,6 +944,8 @@ public sealed class SettingsStore : IDisposable
             && a.EnableExpirationCleanup == b.EnableExpirationCleanup
             && a.ImageCleanTimeIndex == b.ImageCleanTimeIndex
             && a.FileCleanTimeIndex == b.FileCleanTimeIndex
+            && a.TextRetentionMinutes == b.TextRetentionMinutes
+            && a.ClearSystemClipboardOnExpire == b.ClearSystemClipboardOnExpire
             && a.EnableThresholdCleanup == b.EnableThresholdCleanup
             && a.MaxStorageMib == b.MaxStorageMib
             && a.CleanupPercentage == b.CleanupPercentage

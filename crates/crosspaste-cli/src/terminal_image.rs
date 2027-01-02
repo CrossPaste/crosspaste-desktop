@@ -15,7 +15,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
-use crosspaste_app::cli::image_transcoder::{CliRawImage, MAX_BOX_PX};
+use crosspaste_cli_protocol::image::{CliRawImage, MAX_BOX_PX};
 
 use crate::terminal::query_terminal_raw;
 

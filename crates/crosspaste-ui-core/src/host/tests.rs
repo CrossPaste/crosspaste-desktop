@@ -143,6 +143,7 @@ fn start_test_host_with_pasteboard(
             register_native_messaging_host: false,
             pasteboard: Some(pasteboard),
             allow_storage_migration: !cfg!(debug_assertions),
+            init_logging: false,
         },
     )
     .expect("test AppHost should start")
@@ -374,6 +375,7 @@ fn negative_search_window_height_clamps_to_minimum() {
             register_native_messaging_host: false,
             pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
             allow_storage_migration: !cfg!(debug_assertions),
+            init_logging: false,
         },
     )
     .unwrap();
@@ -1142,6 +1144,7 @@ fn concurrent_import_and_migration_preserves_all_reported_imported_records() {
                 register_native_messaging_host: false,
                 pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
                 allow_storage_migration: true,
+                init_logging: false,
             },
         )
         .expect("host with migration enabled should start"),
@@ -1315,6 +1318,7 @@ fn universal_clipboard_saves_one_time_hint_when_apple_peer_is_paired() {
             register_native_messaging_host: false,
             pasteboard: Some(pasteboard.clone()),
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .unwrap();
@@ -1447,6 +1451,7 @@ fn consume_dropped_content_records_paste_and_warns_when_oversized() {
             register_native_messaging_host: false,
             pasteboard: None,
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .unwrap();
@@ -1524,6 +1529,7 @@ fn mcp_server_settings_start_restart_preserve_on_busy_port_and_stop() {
             register_native_messaging_host: false,
             pasteboard: None,
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .unwrap();
@@ -1618,6 +1624,7 @@ fn concurrent_storage_statistics_and_migration_preserves_uncheckpointed_wal_reco
                 register_native_messaging_host: false,
                 pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
                 allow_storage_migration: true,
+                init_logging: false,
             },
         )
         .expect("host with migration enabled should start"),
@@ -1736,6 +1743,7 @@ fn first_launch_seeds_guide_cards_and_locale_switch_updates_them() {
             register_native_messaging_host: false,
             pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .expect("first-launch AppHost should start");
@@ -1815,6 +1823,7 @@ fn startup_installs_crosspaste_source_icon_and_supports_color_rtf_and_ocr_record
             register_native_messaging_host: false,
             pasteboard: Some(pasteboard.clone()),
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .expect("AppHost should start");

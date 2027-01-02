@@ -13,7 +13,7 @@ use crosspaste_storage::sync::{ConnectInfo, SyncRuntimeInfo, sync_state};
 use crate::device::is_self_sync_info;
 use crate::net::normalize_routable_ipv4;
 use crate::net::sync_api::MAX_TRANSPORT_VERSION;
-use crate::sync::sync_event::DiscoveryHint;
+use crate::sync::sync_event::{DiscoveryHint, DiscoverySource};
 
 /// Pure plan produced for [`super::SyncManager::trust_sync_info`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +124,7 @@ pub(super) fn plan_discovery_refresh(
     local_device_id: &str,
     info: &SyncInfo,
     source_addresses: &[IpAddr],
+    source: DiscoverySource,
 ) -> Option<DiscoveryRefreshPlan> {
     let port = u16::try_from(info.endpoint_info.port).ok()?;
     if port == 0
@@ -154,6 +155,7 @@ pub(super) fn plan_discovery_refresh(
         peer: info.app_info.app_instance_id.clone(),
         port,
         addresses,
+        source,
     });
     Some(DiscoveryRefreshPlan { v4_capable, hint })
 }
@@ -333,9 +335,17 @@ mod tests {
         );
         let sources: Vec<IpAddr> =
             vec!["192.168.1.20".parse().unwrap(), "0.0.0.0".parse().unwrap()];
-        let plan = plan_discovery_refresh("desktop", "dev-desktop", &info, &sources).unwrap();
+        let plan = plan_discovery_refresh(
+            "desktop",
+            "dev-desktop",
+            &info,
+            &sources,
+            DiscoverySource::Mdns,
+        )
+        .unwrap();
         assert!(plan.v4_capable);
         let hint = plan.hint.unwrap();
+        assert_eq!(hint.source, DiscoverySource::Mdns);
         assert_eq!(
             hint.addresses,
             vec!["192.168.1.20".parse::<IpAddr>().unwrap()]

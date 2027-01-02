@@ -22,8 +22,8 @@ use std::time::Duration;
 use crosspaste_core::app_info::APP_NAME;
 use crosspaste_core::paste::{PasteData, PasteItem};
 use crosspaste_platform::pasteboard::{
-    ActiveApp, FullscreenState, Pasteboard, PasteboardChange, PasteboardReadOptions,
-    PasteboardSnapshot,
+    ActiveApp, ClearClipboardOutcome, FullscreenState, Pasteboard, PasteboardChange,
+    PasteboardReadOptions, PasteboardSnapshot,
 };
 use crosspaste_storage::path::UserDataPathProvider;
 use tokio::sync::Notify;
@@ -61,6 +61,23 @@ const MIN_SOURCE_LOOKUP: Duration = Duration::from_millis(20);
 const READ_RETRY_INITIAL: Duration = Duration::from_millis(20);
 const READ_RETRY_BUDGET: Duration = Duration::from_millis(1000);
 
+/// Result of attempting to clear the live OS system clipboard for expired text paste IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearClipboardAttempt {
+    /// The live OS clipboard matched an expired paste ID and was cleared.
+    Cleared,
+    /// The live OS clipboard did not match any expired paste ID, had already changed, or
+    /// clearing is unsupported on this backend — no retry is needed.
+    NotMatchedOrChanged,
+    /// The live OS clipboard still matched an expired paste ID, but the OS clear failed
+    /// transiently (for example, Windows `OpenClipboard` lock contention). Callers may retry
+    /// with bounded backoff using `paste_id` and `expected_change_count`.
+    RetryableFailure {
+        paste_id: i64,
+        expected_change_count: i64,
+    },
+}
+
 /// The pasteboard settings of `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasteboardConfig {
@@ -68,6 +85,15 @@ pub struct PasteboardConfig {
     pub last_pasteboard_change_count: i64,
     pub paste_write_scope: PasteWriteScope,
     pub content_types: ContentTypeFlags,
+}
+
+/// Coordinates queued and in-flight remote clipboard writes with auto-expiration clears so an
+/// expired text item can never land on the OS clipboard after its history row was deleted.
+#[derive(Default)]
+struct RemoteWriteState {
+    queued: Option<PasteData>,
+    in_flight_id: Option<i64>,
+    in_flight_cancelled: bool,
 }
 
 /// Platform-agnostic clipboard capture, ownership tracking, and write service backed by any
@@ -79,7 +105,7 @@ pub struct PasteboardService {
     source_exclusion: DesktopSourceExclusionService,
     capture_policy: ClipboardCapturePolicy,
     config: PasteboardConfig,
-    change_count: AtomicI64,
+    change_count: Arc<AtomicI64>,
     was_listening: AtomicBool,
     /// Serializes clipboard writes against `poll_pasteboard`'s change-count/ownership check so a
     /// poll can never observe a new `changeCount` from `write()` before `owner_change_count` is
@@ -89,7 +115,7 @@ pub struct PasteboardService {
     write_lock: tokio::sync::Mutex<()>,
     /// The change count of our last clipboard write while we still own the clipboard (`None` once
     /// another app writes to the clipboard).
-    owner_change_count: Mutex<Option<i64>>,
+    owner_change_count: Arc<Mutex<Option<i64>>>,
     /// `(change_count, paste_id)` for the paste currently represented on the system clipboard,
     /// updated on local capture release and on CrossPaste clipboard writes (matching Kotlin
     /// `CurrentPaste`, additionally bound to the clipboard's `change_count` so external copies,
@@ -99,8 +125,9 @@ pub struct PasteboardService {
     /// across transient intervening external events so a delayed Wayland own-write echo resync can
     /// rebind `owner_change_count` and `current_paste` to the new monotonic `change_count`.
     last_own_write: Mutex<Option<(i64, Option<i64>)>>,
-    /// Conflated one-slot queue for incoming remote pastes (Kotlin `Channel.CONFLATED`).
-    remote_write_slot: Mutex<Option<PasteData>>,
+    /// Conflated one-slot queue plus in-flight tracking for incoming remote pastes (Kotlin
+    /// `Channel.CONFLATED`).
+    remote_write_state: Arc<Mutex<RemoteWriteState>>,
     remote_write_notify: Notify,
     config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
     state_manager: OnceLock<Arc<crate::state::StateManager>>,
@@ -197,14 +224,14 @@ impl PasteboardService {
             producer,
             source_exclusion,
             capture_policy: ClipboardCapturePolicy::new(),
-            change_count: AtomicI64::new(config.last_pasteboard_change_count),
+            change_count: Arc::new(AtomicI64::new(config.last_pasteboard_change_count)),
             was_listening: AtomicBool::new(config.enable_pasteboard_listening),
             config,
             write_lock: tokio::sync::Mutex::new(()),
-            owner_change_count: Mutex::new(None),
+            owner_change_count: Arc::new(Mutex::new(None)),
             current_paste: Arc::new(Mutex::new(None)),
             last_own_write: Mutex::new(None),
-            remote_write_slot: Mutex::new(None),
+            remote_write_state: Arc::new(Mutex::new(RemoteWriteState::default())),
             remote_write_notify: Notify::new(),
             config_manager: OnceLock::new(),
             state_manager: OnceLock::new(),
@@ -419,6 +446,155 @@ impl PasteboardService {
         None
     }
 
+    /// Clears the OS system clipboard ONLY if its live content still corresponds to one of
+    /// `expired_paste_ids` (matching the tracked `change_count` or resynced Wayland own-write
+    /// origin). Never touches the clipboard when the user has already copied newer content.
+    pub async fn clear_if_matches_paste_ids(
+        &self,
+        expired_paste_ids: &[i64],
+    ) -> ClearClipboardAttempt {
+        self.clear_matching_paste_ids(expired_paste_ids, None).await
+    }
+
+    /// Retries a previously failed system clipboard clear for a specific `(paste_id,
+    /// expected_change_count)` pair, aborting immediately if the tracked or live clipboard has
+    /// moved on to newer content.
+    pub async fn retry_clear_if_matches(
+        &self,
+        paste_id: i64,
+        expected_change_count: i64,
+    ) -> ClearClipboardAttempt {
+        self.clear_matching_paste_ids(&[paste_id], Some(expected_change_count))
+            .await
+    }
+
+    async fn clear_matching_paste_ids(
+        &self,
+        expired_paste_ids: &[i64],
+        required_change_count: Option<i64>,
+    ) -> ClearClipboardAttempt {
+        if expired_paste_ids.is_empty() {
+            return ClearClipboardAttempt::NotMatchedOrChanged;
+        }
+        // Drop any queued remote paste that just expired before `run_remote_writer` picks it up,
+        // and flag any matching in-flight remote write for cancellation (plus fall through to
+        // `write_lock` so if that write already landed on the OS clipboard we clear it immediately).
+        let cancelled_remote_in_flight = if required_change_count.is_none() {
+            let mut state = crate::concurrency::lock(&self.remote_write_state);
+            if state
+                .queued
+                .as_ref()
+                .is_some_and(|paste| expired_paste_ids.contains(&paste.id))
+            {
+                let dropped_id = state.queued.take().map(|paste| paste.id);
+                debug!(
+                    paste_id = dropped_id,
+                    "Dropped queued remote clipboard write for expired text item"
+                );
+            }
+            if state
+                .in_flight_id
+                .is_some_and(|id| expired_paste_ids.contains(&id))
+            {
+                state.in_flight_cancelled = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        // Fast path: avoid acquiring `write_lock` or probing the OS clipboard when neither the
+        // active tracked paste ID nor an in-flight remote write matches the expired rows.
+        let maybe_matches = {
+            let current = *crate::concurrency::lock(&self.current_paste);
+            let last_own = *crate::concurrency::lock(&self.last_own_write);
+            current.is_some_and(|(count, id)| {
+                expired_paste_ids.contains(&id)
+                    && required_change_count.is_none_or(|req| req == count)
+            }) || matches!(last_own, Some((_, Some(id))) if expired_paste_ids.contains(&id))
+        };
+        if !maybe_matches && !cancelled_remote_in_flight {
+            return ClearClipboardAttempt::NotMatchedOrChanged;
+        }
+
+        let _guard = self.write_lock.lock().await;
+        let current = *crate::concurrency::lock(&self.current_paste);
+        let last_own = *crate::concurrency::lock(&self.last_own_write);
+
+        let direct_match = current.filter(|&(count, id)| {
+            expired_paste_ids.contains(&id) && required_change_count.is_none_or(|req| req == count)
+        });
+        let resync_match = match last_own {
+            Some((write_count, Some(id))) if expired_paste_ids.contains(&id) => {
+                Some((write_count, id))
+            }
+            _ => None,
+        };
+        if direct_match.is_none() && resync_match.is_none() {
+            return ClearClipboardAttempt::NotMatchedOrChanged;
+        }
+
+        let outcome = blocking(&self.pasteboard, move |p| {
+            if let Some((expected_count, paste_id)) = direct_match {
+                match p.clear_if_unchanged(expected_count) {
+                    ClearClipboardOutcome::Cleared(new_count) => {
+                        return Ok((new_count, paste_id));
+                    }
+                    ClearClipboardOutcome::TemporaryFailure => {
+                        return Err(Some((paste_id, expected_count)));
+                    }
+                    ClearClipboardOutcome::Changed | ClearClipboardOutcome::Unsupported => {}
+                }
+            }
+            if let Some((write_count, paste_id)) = resync_match {
+                let live = p.change_count();
+                let resync_count_matches =
+                    required_change_count.is_none_or(|req| req == write_count || req == live);
+                if resync_count_matches
+                    && p.own_write_origin_change_count(live) == Some(write_count)
+                {
+                    match p.clear_if_unchanged(live) {
+                        ClearClipboardOutcome::Cleared(new_count) => {
+                            return Ok((new_count, paste_id));
+                        }
+                        ClearClipboardOutcome::TemporaryFailure => {
+                            return Err(Some((paste_id, live)));
+                        }
+                        ClearClipboardOutcome::Changed | ClearClipboardOutcome::Unsupported => {}
+                    }
+                }
+            }
+            Err(None)
+        })
+        .await;
+
+        match outcome {
+            Ok((new_change_count, paste_id)) => {
+                self.change_count.store(new_change_count, Ordering::Release);
+                *crate::concurrency::lock(&self.owner_change_count) = None;
+                *crate::concurrency::lock(&self.current_paste) = None;
+                *crate::concurrency::lock(&self.last_own_write) = None;
+                info!(
+                    paste_id,
+                    "Cleared system clipboard for expired text history item"
+                );
+                ClearClipboardAttempt::Cleared
+            }
+            Err(Some((paste_id, expected_change_count))) => {
+                warn!(
+                    paste_id,
+                    "System clipboard clear temporarily failed; eligible for bounded retry"
+                );
+                ClearClipboardAttempt::RetryableFailure {
+                    paste_id,
+                    expected_change_count,
+                }
+            }
+            Err(None) => ClearClipboardAttempt::NotMatchedOrChanged,
+        }
+    }
+
     /// Writes a single [`PasteItem`] to the clipboard (Kotlin `tryWritePasteboard(pasteItem)`).
     /// Returns `true` when the clipboard was updated.
     #[allow(dead_code)] // Retained for callers that write standalone items without a paste ID.
@@ -448,7 +624,7 @@ impl PasteboardService {
                     return false;
                 }
             };
-        self.write_prepared(write, paste_id).await
+        self.write_prepared(write, paste_id, false).await
     }
 
     /// Writes a [`PasteData`] to the clipboard (Kotlin `tryWritePasteboard(pasteData)`). When
@@ -476,7 +652,26 @@ impl PasteboardService {
                 return false;
             }
         };
-        self.write_prepared(write, Some(paste_id)).await
+        self.write_prepared(write, Some(paste_id), false).await
+    }
+
+    async fn try_write_remote_pasteboard(&self, paste: &PasteData) -> bool {
+        let paste_id = paste.id;
+        let producer = self.producer.clone();
+        let paste = paste.clone();
+        let scope = self.default_write_scope();
+        let write =
+            match tokio::task::spawn_blocking(move || producer.produce_paste(&paste, true, scope))
+                .await
+            {
+                Ok(Some(write)) => write,
+                Ok(None) => return false,
+                Err(e) => {
+                    error!("Failed to produce paste data for clipboard write: {e}");
+                    return false;
+                }
+            };
+        self.write_prepared(write, Some(paste_id), true).await
     }
 
     fn legacy_software_compatibility(&self) -> bool {
@@ -485,8 +680,23 @@ impl PasteboardService {
             .is_some_and(|m| m.current().platform.windows.legacy_software_compatibility)
     }
 
-    async fn write_prepared(&self, write: PasteboardWrite, paste_id: Option<i64>) -> bool {
+    async fn write_prepared(
+        &self,
+        write: PasteboardWrite,
+        paste_id: Option<i64>,
+        is_remote: bool,
+    ) -> bool {
         let _guard = self.write_lock.lock().await;
+        if is_remote {
+            let state = crate::concurrency::lock(&self.remote_write_state);
+            if state.in_flight_id == paste_id && state.in_flight_cancelled {
+                debug!(
+                    ?paste_id,
+                    "Skipping remote clipboard write because paste expired before write"
+                );
+                return false;
+            }
+        }
         let supplement_ansi_text = self.legacy_software_compatibility();
         let written = blocking(&self.pasteboard, move |p| {
             p.write_with_options(&write.contents, write.local_only, supplement_ansi_text)
@@ -515,26 +725,50 @@ impl PasteboardService {
         if !self.is_listening() {
             return;
         }
-        *crate::concurrency::lock(&self.remote_write_slot) = Some(paste);
+        crate::concurrency::lock(&self.remote_write_state).queued = Some(paste);
         self.remote_write_notify.notify_one();
     }
 
     async fn run_remote_writer(self: Arc<Self>) {
+        struct ClearInFlightGuard {
+            state: Arc<Mutex<RemoteWriteState>>,
+            paste_id: i64,
+        }
+        impl Drop for ClearInFlightGuard {
+            fn drop(&mut self) {
+                let mut state = crate::concurrency::lock(&self.state);
+                if state.in_flight_id == Some(self.paste_id) {
+                    state.in_flight_id = None;
+                    state.in_flight_cancelled = false;
+                }
+            }
+        }
+
         let mut stop_rx = self.stop_tx.subscribe();
         loop {
             if *stop_rx.borrow_and_update() {
                 break;
             }
-            let next = { crate::concurrency::lock(&self.remote_write_slot).take() };
+            let next = {
+                let mut state = crate::concurrency::lock(&self.remote_write_state);
+                let next = state.queued.take();
+                state.in_flight_id = next.as_ref().map(|paste| paste.id);
+                state.in_flight_cancelled = false;
+                next
+            };
             match next {
                 Some(paste) => {
+                    let _in_flight_guard = ClearInFlightGuard {
+                        state: self.remote_write_state.clone(),
+                        paste_id: paste.id,
+                    };
                     if self.is_listening() {
                         // Run each write in its own task so a panic in a platform clipboard call
                         // is logged and does not kill the remote writer loop, while `AbortOnDrop`
                         // ensures stopping/aborting the writer does not detach the nested task.
                         let service = self.clone();
                         let mut task = AbortOnDrop(tokio::spawn(async move {
-                            service.try_write_pasteboard(&paste, true, None).await;
+                            service.try_write_remote_pasteboard(&paste).await;
                         }));
                         tokio::select! {
                             biased;
@@ -665,7 +899,7 @@ impl PasteboardService {
             );
             let first_change = first_read && known == self.last_persisted_change_count();
             self.change_count
-                .store(change.change_count, Ordering::Relaxed);
+                .store(change.change_count, Ordering::Release);
 
             let is_own_write = {
                 let mut owner = crate::concurrency::lock(&self.owner_change_count);
@@ -799,6 +1033,8 @@ impl PasteboardService {
         }
         let consumer = self.consumer.clone();
         let pasteboard = self.pasteboard.clone();
+        let change_count = self.change_count.clone();
+        let owner_change_count = self.owner_change_count.clone();
         let current_paste = self.current_paste.clone();
         let stop_rx = self.stop_tx.subscribe();
         let filter_options = CaptureFilterOptions {
@@ -812,8 +1048,13 @@ impl PasteboardService {
             match consumer.consume_with_options(&snapshot.contents, context, filter_options) {
                 Ok(Some(released_id)) => {
                     if !*stop_rx.borrow() && pasteboard.change_count() == expected_change_count {
-                        *crate::concurrency::lock(&current_paste) =
-                            Some((expected_change_count, released_id));
+                        Self::try_record_captured_current_paste(
+                            &change_count,
+                            &owner_change_count,
+                            &current_paste,
+                            expected_change_count,
+                            released_id,
+                        );
                     }
                 }
                 Ok(None) => {}
@@ -836,6 +1077,26 @@ impl PasteboardService {
             None
         } else {
             active
+        }
+    }
+
+    fn try_record_captured_current_paste(
+        change_count: &AtomicI64,
+        owner_change_count: &Mutex<Option<i64>>,
+        current_paste: &Mutex<Option<(i64, i64)>>,
+        expected_change_count: i64,
+        released_id: i64,
+    ) -> bool {
+        let owner = crate::concurrency::lock(owner_change_count);
+        let mut current = crate::concurrency::lock(current_paste);
+        if change_count.load(Ordering::Acquire) == expected_change_count
+            && owner.is_none_or(|c| c == expected_change_count)
+            && current.is_none_or(|(c, _)| c <= expected_change_count)
+        {
+            *current = Some((expected_change_count, released_id));
+            true
+        } else {
+            false
         }
     }
 

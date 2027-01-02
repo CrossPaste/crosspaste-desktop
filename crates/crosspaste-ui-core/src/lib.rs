@@ -25,6 +25,7 @@ mod host;
 pub mod i18n;
 mod image_size;
 pub mod layout_metrics;
+pub mod logging;
 mod model;
 pub mod network_interfaces;
 pub mod network_profile;
@@ -123,6 +124,10 @@ pub use color::{
     source_icon_detect_symmetric_trim, source_icon_side_card_crop_rect,
     source_icon_side_card_display_size, source_icon_side_card_request_size,
     source_icon_trim_crop_rect, source_icon_trim_request_size,
+};
+pub use crosspaste_app::cli::direct::{
+    DIRECT_EXIT_ERROR, DIRECT_EXIT_OK, DIRECT_EXIT_USAGE, SEND_FILE_USAGE, run_headless,
+    run_headless_exit_code, run_send_file, run_send_file_exit_code,
 };
 pub use crosspaste_app::config::{
     DEFAULT_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB, MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
@@ -256,6 +261,10 @@ pub use layout_metrics::{
     search_window_top_bar_column_widths, theme_mode_slider_index, theme_mode_slider_thumb_offset_x,
     vertical_scrollbar_wheel_step_dip,
 };
+pub use logging::{
+    ShellLogLevel, current_log_file_path, init_early_stderr_logging, record_shell_crash_log,
+    shell_log,
+};
 pub use model::{
     ConnectedDeviceViewModel, DEFAULT_HISTORY_LIMIT, DEFAULT_SEARCH_WINDOW_HEIGHT, HistoryCursor,
     HistoryQuery, HistorySnapshot, MAX_HISTORY_LIMIT, MAX_PREVIEW_CHARS, MAX_RICH_PREVIEW_BYTES,
@@ -313,7 +322,9 @@ pub use shortcuts::{
 };
 pub use storage::{
     CleanTimeOptionViewModel, ExportRequest, ExportResult, ImportResult,
-    StorageStatisticsViewModel, TransferProgressListener, clean_time_options, format_storage_bytes,
+    StorageStatisticsViewModel, TextRetentionOptionViewModel, TransferProgressListener,
+    clean_time_options, format_storage_bytes, text_retention_options,
+    text_retention_options_for_selection,
 };
 pub use sync_progress::{
     PasteSyncProgressItem, SyncProgressListener, SyncProgressService, SyncProgressSnapshot,
@@ -327,8 +338,9 @@ pub use theme::{
 };
 pub use updates::{
     RELEASES_PAGE_URL, ReleaseMetadata, UPDATE_METADATA_PROPERTIES_URL, UPDATE_VERSION_API_URL,
-    UpdateCheckEvaluation, UpdateEndpoints, evaluate_release_metadata, is_valid_proxy_port,
-    normalize_proxy_type, parse_desktop_version_json, parse_metadata_properties,
+    UpdateCheckEvaluation, UpdateEndpoints, evaluate_release_metadata, is_safe_release_tag,
+    is_valid_http_url, is_valid_proxy_port, normalize_proxy_type, parse_desktop_version_json,
+    parse_metadata_properties,
 };
 pub use virtual_strip::{
     VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS, VIRTUAL_STRIP_UNMEASURED_FALLBACK_CARDS,

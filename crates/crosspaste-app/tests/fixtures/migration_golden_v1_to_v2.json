@@ -73,7 +73,9 @@
           "expirationCleanup": {
             "enabled": true,
             "imageCleanTimeIndex": 6,
-            "fileCleanTimeIndex": 6
+            "fileCleanTimeIndex": 6,
+            "textRetentionMinutes": 0,
+            "clearSystemClipboard": false
           },
           "thresholdCleanup": {
             "enabled": true,
@@ -305,7 +307,9 @@
           "expirationCleanup": {
             "enabled": false,
             "imageCleanTimeIndex": 2,
-            "fileCleanTimeIndex": 3
+            "fileCleanTimeIndex": 3,
+            "textRetentionMinutes": 0,
+            "clearSystemClipboard": false
           },
           "thresholdCleanup": {
             "enabled": false,
@@ -451,7 +455,9 @@
           "expirationCleanup": {
             "enabled": true,
             "imageCleanTimeIndex": 6,
-            "fileCleanTimeIndex": 6
+            "fileCleanTimeIndex": 6,
+            "textRetentionMinutes": 0,
+            "clearSystemClipboard": false
           },
           "thresholdCleanup": {
             "enabled": true,

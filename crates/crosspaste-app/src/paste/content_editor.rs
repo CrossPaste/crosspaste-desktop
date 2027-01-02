@@ -1,26 +1,14 @@
-//! Guarded paste content editing, ported 1:1 from Kotlin `PasteContentEditor.kt`.
-//!
-//! Content edits keep every stored clipboard flavor consistent:
-//! - The appear item is rebuilt with the new content while preserving `identifiers` and `extraInfo`
-//!   (such as user-edited title and HTML background color).
-//! - Plain-text companions in `paste_collection` are re-derived via [`reader::get_text`] (or an
-//!   explicit plain-text companion supplied by the HTML rich-text serializer) and dropped when the
-//!   new content has no plain-text representation.
-//! - Other text-like companions (`Html`, `Rtf`, `Url`, `Color`) are dropped rather than left stale.
-//! - Non-text companions (`Files`, `Images`) are preserved.
-//! - The write uses a single old-value CAS statement (`SqlPasteDao::update_paste_content_raw_json`)
-//!   keyed by `(paste_id, original_content_hash)` and the exact raw stored row snapshot, keeping
-//!   CAS working on legacy Kotlin rows (e.g. string-encoded `extraInfo`) while still surfacing
-//!   concurrent edits or deletions as [`PasteEditOutcome::Conflict`].
+//! Guarded paste content editing adapters over the unified storage-layer CAS editor
+//! (`crosspaste_storage::paste::editor`).
 
-use crosspaste_core::paste::{
-    PasteItem, create, paste_state, reader, search_content::create_search_content,
-};
+use crosspaste_core::paste::PasteItem;
+use crosspaste_storage::paste::SqlPasteDao;
 pub use crosspaste_storage::paste::{
-    GUIDE_INDEX_KEY, rebuild_raw_collection_for_edit, strip_content_edit_extra_info,
-    strip_guide_index, strip_guide_index_from_item,
+    EditConflictReason, EditPrecondition, GUIDE_INDEX_KEY, PasteContentPatch, PasteEditApplied,
+    PasteEditRequest, UnifiedEditOutcome, apply_paste_edit, build_paste_search_content,
+    rebuild_raw_collection_for_edit, strip_content_edit_extra_info, strip_guide_index,
+    strip_guide_index_from_item,
 };
-use crosspaste_storage::paste::{RawPasteSnapshot, SqlPasteDao};
 
 use super::paste_service::PasteServiceError;
 
@@ -35,6 +23,19 @@ pub enum PasteEditOutcome {
     NotEditable,
     /// The edited content is invalid for this paste type.
     InvalidContent { reason: String },
+}
+
+impl From<UnifiedEditOutcome> for PasteEditOutcome {
+    fn from(outcome: UnifiedEditOutcome) -> Self {
+        match outcome {
+            UnifiedEditOutcome::Updated(_) => Self::Updated,
+            UnifiedEditOutcome::NotFound
+            | UnifiedEditOutcome::Loading(_)
+            | UnifiedEditOutcome::Conflict(_) => Self::Conflict,
+            UnifiedEditOutcome::NotEditable { .. } => Self::NotEditable,
+            UnifiedEditOutcome::InvalidContent { reason } => Self::InvalidContent { reason },
+        }
+    }
 }
 
 /// Raw editable payload loaded from storage for a `LOADED` text or HTML paste.
@@ -88,50 +89,9 @@ pub(crate) fn load_paste_for_edit(
     }
 }
 
-/// Saves edited plain-text content for a `Text` paste using optimistic concurrency.
-pub(crate) fn update_paste_text_content(
-    paste_dao: &SqlPasteDao,
-    paste_id: i64,
-    new_text: String,
-    original_content_hash: &str,
-) -> Result<PasteEditOutcome, PasteServiceError> {
-    if new_text.is_empty() {
-        return Ok(PasteEditOutcome::InvalidContent {
-            reason: "text content cannot be empty".into(),
-        });
-    }
-    let Some(snapshot) = paste_dao.get_no_delete_paste_snapshot(paste_id)? else {
-        return Ok(PasteEditOutcome::Conflict);
-    };
-    if snapshot.paste.paste_state != paste_state::LOADED
-        || snapshot.paste.hash != original_content_hash
-    {
-        return Ok(PasteEditOutcome::Conflict);
-    }
-    let Some(main_item) = snapshot.paste.paste_appear_item.as_ref() else {
-        return Ok(PasteEditOutcome::NotEditable);
-    };
-    let PasteItem::Text(text_item) = main_item else {
-        return Ok(PasteEditOutcome::NotEditable);
-    };
-
-    let new_main = PasteItem::Text(create::text(
-        text_item.identifiers.clone(),
-        new_text,
-        strip_content_edit_extra_info(text_item.extra_info.as_ref()),
-    ));
-    apply_edit(
-        paste_dao,
-        &snapshot,
-        main_item,
-        new_main,
-        None,
-        original_content_hash,
-    )
-}
-
 /// Saves edited HTML content along with its derived plain-text companion using optimistic
 /// concurrency.
+#[cfg(test)]
 pub(crate) fn update_paste_html_content(
     paste_dao: &SqlPasteDao,
     paste_id: i64,
@@ -139,122 +99,19 @@ pub(crate) fn update_paste_html_content(
     plain_text_companion: String,
     original_content_hash: &str,
 ) -> Result<PasteEditOutcome, PasteServiceError> {
-    let Some(snapshot) = paste_dao.get_no_delete_paste_snapshot(paste_id)? else {
-        return Ok(PasteEditOutcome::Conflict);
-    };
-    if snapshot.paste.paste_state != paste_state::LOADED
-        || snapshot.paste.hash != original_content_hash
-    {
-        return Ok(PasteEditOutcome::Conflict);
-    }
-    let Some(main_item) = snapshot.paste.paste_appear_item.as_ref() else {
-        return Ok(PasteEditOutcome::NotEditable);
-    };
-    let PasteItem::Html(html_item) = main_item else {
-        return Ok(PasteEditOutcome::NotEditable);
-    };
+    use std::borrow::Cow;
 
-    let new_main = PasteItem::Html(create::html(
-        html_item.identifiers.clone(),
-        new_html,
-        strip_content_edit_extra_info(html_item.extra_info.as_ref()),
-    ));
-    apply_edit(
+    Ok(apply_paste_edit(
         paste_dao,
-        &snapshot,
-        main_item,
-        new_main,
-        Some(plain_text_companion),
-        original_content_hash,
-    )
-}
-
-/// Recolors a `Color` paste using optimistic concurrency (matching Kotlin
-/// `PasteContentEditor.updateColor`), rebuilding its derived plain-text companion (`#RRGGBBAA`)
-/// and FTS search content while preserving `identifiers` and `extraInfo`.
-pub(crate) fn update_paste_color(
-    paste_dao: &SqlPasteDao,
-    paste_id: i64,
-    new_color_argb: i32,
-    original_color_argb: i32,
-) -> Result<PasteEditOutcome, PasteServiceError> {
-    let Some(snapshot) = paste_dao.get_no_delete_paste_snapshot(paste_id)? else {
-        return Ok(PasteEditOutcome::Conflict);
-    };
-    if snapshot.paste.paste_state != paste_state::LOADED {
-        return Ok(PasteEditOutcome::Conflict);
-    }
-    let Some(main_item) = snapshot.paste.paste_appear_item.as_ref() else {
-        return Ok(PasteEditOutcome::NotEditable);
-    };
-    let PasteItem::Color(color_item) = main_item else {
-        return Ok(PasteEditOutcome::NotEditable);
-    };
-    if color_item.color != original_color_argb {
-        return Ok(PasteEditOutcome::Conflict);
-    }
-
-    let new_main = PasteItem::Color(create::color(
-        color_item.identifiers.clone(),
-        new_color_argb,
-        strip_content_edit_extra_info(color_item.extra_info.as_ref()),
-    ));
-    let expected_hash = snapshot.paste.hash.clone();
-    apply_edit(
-        paste_dao,
-        &snapshot,
-        main_item,
-        new_main,
-        None,
-        &expected_hash,
-    )
-}
-
-fn apply_edit(
-    paste_dao: &SqlPasteDao,
-    snapshot: &RawPasteSnapshot,
-    main_item: &PasteItem,
-    new_main: PasteItem,
-    derived_text_override: Option<String>,
-    original_content_hash: &str,
-) -> Result<PasteEditOutcome, PasteServiceError> {
-    let paste = &snapshot.paste;
-    let derived_text = derived_text_override.unwrap_or_else(|| reader::get_text(&new_main));
-
-    // Refuse to overwrite if the stored collection is not a valid JSON array.
-    let Some((new_collection_json, companions_size_delta)) =
-        rebuild_raw_collection_for_edit(&snapshot.raw_collection, &derived_text)
-    else {
-        return Ok(PasteEditOutcome::Conflict);
-    };
-
-    let added_size = (new_main.size() - main_item.size()) + companions_size_delta;
-
-    let mut search_parts: Vec<String> = Vec::new();
-    if let Some(title) = new_main.user_edit_name() {
-        let trimmed = title.trim();
-        if !trimmed.is_empty() {
-            search_parts.push(trimmed.to_owned());
-        }
-    }
-    if let Some(body) = reader::get_search_content(&new_main) {
-        search_parts.push(body);
-    }
-    let search_refs: Vec<&str> = search_parts.iter().map(String::as_str).collect();
-    let search_content = create_search_content(paste.source.as_deref(), search_refs);
-
-    let applied = paste_dao.update_paste_content_raw_json(
-        snapshot,
-        &new_main,
-        &new_collection_json,
-        &search_content,
-        added_size,
-        original_content_hash,
-    )?;
-
-    if applied {
-        Ok(PasteEditOutcome::Updated)
-    } else {
-        Ok(PasteEditOutcome::Conflict)
-    }
+        paste_id,
+        PasteEditRequest {
+            content: Some(PasteContentPatch::Html {
+                html: Cow::Owned(new_html),
+                plain_text_companion: Some(Cow::Owned(plain_text_companion)),
+            }),
+            title: None,
+            precondition: EditPrecondition::Hash(original_content_hash),
+        },
+    )?
+    .into())
 }

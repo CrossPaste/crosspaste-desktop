@@ -193,8 +193,9 @@ impl McpToolProvider {
                     "to send an item explicitly). Every call creates a new item, even for ",
                     "duplicate content, recorded with source 'MCP'. ",
                     "'type' defaults to 'text'; supported types: text, url, html, rtf, color, file, image. ",
-                    "For file/image, 'content' must be the absolute path of an existing file on this machine ",
-                    "(images: png, jpg, jpeg, gif, bmp, webp, heic, heif, tiff, svg); the file is referenced ",
+                    "For file/image, 'content' must be the absolute path of an existing regular file (or regular directory for 'file') ",
+                    "outside CrossPaste's own data/config directories (symbolic links and special files are rejected; ",
+                    "images: png, jpg, jpeg, gif, bmp, webp, heic, heif, tiff, svg); the file is referenced ",
                     "by path, not copied. For color, 'content' may be #RGB, #RRGGBB, #RRGGBBAA, rgb(), rgba(), ",
                     "hsl(), hsla() or a CSS color name. html must contain extractable text and rtf must start ",
                     "with '{\\rtf'. On success returns the new item's ID (usable with get_paste_item); ",
@@ -390,7 +391,8 @@ impl McpToolProvider {
                     "Explicitly send one local, loaded clipboard history item to a single connected paired device. ",
                     "Requires both 'paste_id' and 'device_id' (from list_devices). ",
                     "Refuses remote items, still-loading or deleted items, self-sync, unknown or disconnected devices, ",
-                    "devices with outbound sending disabled, and file/image sends to browser extensions. ",
+                    "devices with outbound sending disabled, items blocked by configured sync content-type or file-size policies, ",
+                    "and file/image sends to browser extensions. ",
                     "Routes text/url/html/rtf/color items through live sync and file/image items through file push."
                 )
                 .to_owned(),

@@ -60,11 +60,11 @@ impl DesktopSourceExclusionService {
         let Some(source) = source else {
             return false;
         };
-        self.exclusions.iter().any(|e| e == source)
-            || self
-                .patterns
-                .iter()
-                .any(|pattern| contains_ignore_case(source, pattern))
+        self.exclusions.iter().any(|e| !e.is_empty() && e == source)
+            || self.patterns.iter().any(|pattern| {
+                let trimmed = pattern.trim();
+                !trimmed.is_empty() && contains_ignore_case(source, trimmed)
+            })
     }
 
     pub fn decode_list(raw: &str) -> Vec<String> {
@@ -72,30 +72,11 @@ impl DesktopSourceExclusionService {
     }
 
     pub fn encode_exclusions(items: Vec<String>) -> Result<String, serde_json::Error> {
-        let mut normalized = Vec::with_capacity(items.len());
-        for item in items {
-            if !item.is_empty() && !normalized.contains(&item) {
-                normalized.push(item);
-            }
-        }
-        serde_json::to_string(&normalized)
+        serde_json::to_string(&Self::normalize_exclusions(items))
     }
 
     pub fn encode_patterns(items: Vec<String>) -> Result<String, serde_json::Error> {
-        let mut normalized: Vec<String> = Vec::with_capacity(items.len());
-        for item in items {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !normalized.iter().any(|existing| {
-                existing.eq_ignore_ascii_case(trimmed)
-                    || existing.to_lowercase() == trimmed.to_lowercase()
-            }) {
-                normalized.push(trimmed.to_owned());
-            }
-        }
-        serde_json::to_string(&normalized)
+        serde_json::to_string(&Self::normalize_patterns(items))
     }
 }
 
@@ -167,5 +148,22 @@ mod tests {
     fn an_undecodable_list_excludes_nothing() {
         let service = DesktopSourceExclusionService::new("not json", "[1]");
         assert!(!service.is_excluded(Some("Bitwarden")));
+    }
+
+    #[test]
+    fn blank_patterns_and_empty_exclusions_do_not_exclude_normal_apps() {
+        let service = DesktopSourceExclusionService::from_lists(
+            vec!["".into()],
+            vec!["".into(), "   ".into(), "\t\n".into()],
+        );
+        assert!(!service.is_excluded(Some("Notes")));
+        assert!(!service.is_excluded(Some("My   App")));
+        assert!(!service.is_excluded(Some("")));
+        assert!(!service.is_excluded(None));
+
+        let mixed = DesktopSourceExclusionService::new(r#"[""]"#, r#"["", "   ", " bitw "]"#);
+        assert!(!mixed.is_excluded(Some("Notes")));
+        assert!(!mixed.is_excluded(Some("My   App")));
+        assert!(mixed.is_excluded(Some("Bitwarden")));
     }
 }

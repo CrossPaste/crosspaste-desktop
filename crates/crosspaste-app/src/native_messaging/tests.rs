@@ -129,7 +129,7 @@ fn account_fingerprint_uses_domain_prefix_and_redacts_sensitive_fields() {
         removed_from_account: false,
     };
 
-    let state = NativeHostState::from_runtime(4242, &session, true);
+    let state = native_host_state_from_runtime(4242, &session, true);
     let state_json = serde_json::to_string(&state).unwrap();
     let msg_json = serde_json::to_string(&state.to_status_message()).unwrap();
 
@@ -172,7 +172,7 @@ fn account_fingerprint_uses_domain_prefix_and_redacts_sensitive_fields() {
     );
 
     // Free plan or disabled cloud sync sets cloudSyncEnabled=false while keeping cloudSignedIn=true.
-    assert!(!NativeHostState::from_runtime(4242, &session, false).cloud_sync_enabled);
+    assert!(!native_host_state_from_runtime(4242, &session, false).cloud_sync_enabled);
     let free_session = CloudSessionSnapshot {
         entitlement: CloudEntitlement {
             plan: CloudPlan::None,
@@ -181,7 +181,7 @@ fn account_fingerprint_uses_domain_prefix_and_redacts_sensitive_fields() {
         },
         ..session
     };
-    let free_state = NativeHostState::from_runtime(4242, &free_session, true);
+    let free_state = native_host_state_from_runtime(4242, &free_session, true);
     assert!(free_state.cloud_signed_in);
     assert!(!free_state.cloud_sync_enabled);
     assert_eq!(
@@ -195,7 +195,7 @@ fn account_fingerprint_uses_domain_prefix_and_redacts_sensitive_fields() {
         entitlement: CloudEntitlement::default(),
         removed_from_account: false,
     };
-    let out_state = NativeHostState::from_runtime(4242, &signed_out, true);
+    let out_state = native_host_state_from_runtime(4242, &signed_out, true);
     assert!(!out_state.cloud_signed_in);
     assert!(!out_state.cloud_sync_enabled);
     assert_eq!(out_state.account_fingerprint, None);

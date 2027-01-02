@@ -42,7 +42,6 @@ impl PasteSyncService {
         let Some(paste) = paste else {
             return Ok(());
         };
-
         let sync_config = self.live_paste_sync_config();
         let initial_plan = if let Some(manager) = self.sync_manager.as_ref() {
             self.plan_local_targets(manager, &paste, &sync_config, &job.target_selection, None)
@@ -86,6 +85,12 @@ impl PasteSyncService {
         if pending.is_empty() {
             return Ok(());
         }
+        tracing::debug!(
+            paste_id,
+            paste_type = paste.paste_type,
+            target_count = pending.len(),
+            "Starting local paste sync fan-out"
+        );
         // Every candidate of this round counts as seen, including ones reached in an earlier
         // attempt, so a receiver never relays back to them (Kotlin `SyncPasteTaskExecutor`).
         let Some(seen) = initial_plan.outgoing_seen else {
@@ -119,13 +124,21 @@ impl PasteSyncService {
                             ?error,
                             "Local paste sync rejected (non-retriable)"
                         );
+                    } else if attempt + 1 >= MAX_SYNC_ATTEMPTS {
+                        tracing::warn!(
+                            paste_id,
+                            peer = %peer_id,
+                            attempts = MAX_SYNC_ATTEMPTS,
+                            ?error,
+                            "Local paste sync failed after max retries"
+                        );
                     } else {
                         tracing::debug!(
                             paste_id,
                             peer = %peer_id,
                             attempt = attempt + 1,
                             ?error,
-                            "Local paste sync failed"
+                            "Local paste sync failed; will retry"
                         );
                     }
                     if is_local_origin
@@ -259,6 +272,15 @@ impl PasteSyncService {
     }
 
     pub async fn send_local(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
+        self.send_local_with_policy(paste_id, peer, true).await
+    }
+
+    pub async fn send_local_with_policy(
+        &self,
+        paste_id: i64,
+        peer: &str,
+        override_auto_sync_filters: bool,
+    ) -> ClientApiResult<()> {
         let dao = self.dao.clone();
         let peers = self.peers.clone();
         let peer_id = peer.to_owned();
@@ -271,23 +293,33 @@ impl PasteSyncService {
         .await
         .map_err(storage_error)?
         .map_err(storage_error)?;
-        // Explicit manual sync overrides auto-sync content-type and file-size filters (`#5472`);
-        // per-device `allow_send` and `CONNECTED` state remain enforced by `SyncTargetPlanner`,
-        // falling back to CrossPaste Cloud when the peer is cloud-only, offline on LAN, or LAN
-        // delivery fails with a non-policy error.
+        // Explicit human manual sends override auto-sync content-type and file-size filters
+        // (`#5472`), while unauthenticated MCP callers pass `override_auto_sync_filters = false`
+        // to enforce live sync policy across both LAN and cloud paths (`#5505`). Per-device
+        // `allow_send` and `CONNECTED` state remain enforced by `SyncTargetPlanner`, falling back
+        // to CrossPaste Cloud when the peer is cloud-only, offline on LAN, or LAN delivery fails
+        // with a non-policy error.
         let selection = TargetSelection::explicit_or_none([peer.to_owned()]);
+        let sync_policy = (!override_auto_sync_filters).then(|| self.live_paste_sync_config());
         let mut disallowed = HashSet::new();
         if info.as_ref().is_some_and(|peer_info| !peer_info.allow_send) {
             disallowed.insert(peer.to_owned());
         }
-        match SyncTargetPlanner::plan_manual_send(
+        match SyncTargetPlanner::plan_manual_send_with_policy(
             &self.local_id,
             paste.as_ref(),
             info.as_ref(),
             &selection,
             ManualSendKind::NonFile,
+            sync_policy.as_ref(),
         ) {
             Ok(planned) => {
+                tracing::info!(
+                    paste_id,
+                    peer,
+                    paste_type = planned.paste.paste_type,
+                    "Sending paste to peer"
+                );
                 match self
                     .send(planned.paste, planned.peer, &planned.outgoing_seen)
                     .await
@@ -303,7 +335,7 @@ impl PasteSyncService {
                                     planned.paste,
                                     &selection,
                                     &failed,
-                                    true,
+                                    override_auto_sync_filters,
                                     &disallowed,
                                 )
                                 .await
@@ -330,12 +362,17 @@ impl PasteSyncService {
                     && paste.app_instance_id == self.local_id
                     && !paste.is_file_type()
                 {
+                    if let Some(policy) = sync_policy.as_ref()
+                        && !policy.allows_paste(paste)
+                    {
+                        return Err(fail(Code::SYNC_NOT_ALLOW_SEND_BY_APP));
+                    }
                     match cloud_bridge
                         .on_local_sync_planned(
                             paste,
                             &selection,
                             &HashSet::new(),
-                            true,
+                            override_auto_sync_filters,
                             &disallowed,
                         )
                         .await
@@ -360,6 +397,21 @@ impl PasteSyncService {
         seen: &[String],
     ) -> ClientApiResult<()> {
         let id = &peer.app_instance_id;
+        let outbound: std::borrow::Cow<'_, PasteData> = if !paste.is_file_type()
+            && paste.paste_collection.paste_items.iter().any(|item| {
+                matches!(
+                    item,
+                    crosspaste_core::paste::PasteItem::Files(_)
+                        | crosspaste_core::paste::PasteItem::Images(_)
+                )
+            }) {
+            let mut sanitized = paste.clone();
+            crate::sync::paste_receive::strip_unsyncable_file_companions(&mut sanitized);
+            std::borrow::Cow::Owned(sanitized)
+        } else {
+            std::borrow::Cow::Borrowed(paste)
+        };
+        let paste = outbound.as_ref();
         match select_delivery_route(
             paste.remote,
             paste.is_file_type(),
@@ -603,6 +655,7 @@ fn cloud_payload_too_large_error(paste: &PasteData) -> ClientApiError {
 fn is_policy_rejection_for_cloud_fallback(error: &ClientApiError) -> bool {
     error.error_code().is_some_and(|code| {
         code == Code::SYNC_NOT_ALLOW_SEND_BY_USER.code()
+            || code == Code::SYNC_NOT_ALLOW_SEND_BY_APP.code()
             || code == Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER.code()
             || code == Code::SYNC_PASTE_REJECTED_BY_PEER.code()
     })

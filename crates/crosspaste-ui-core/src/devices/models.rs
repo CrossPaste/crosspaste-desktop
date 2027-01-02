@@ -84,7 +84,6 @@ pub enum DeviceChannelBadgeKind {
     /// Both paired on LAN and registered under the same cloud account (`Dual Channel`).
     DualChannel,
 }
-
 /// Live connection state of the CrossPaste Cloud real-time link (reserved for Phase 2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum CloudLinkState {
@@ -159,7 +158,6 @@ pub trait CloudDeviceSource: Send + Sync {
     fn subscribe(&self) -> Option<watch::Receiver<CloudDevicesState>> {
         None
     }
-
     fn set_allow_receive(&self, _app_instance_id: &str, _allow_receive: bool) {}
 
     fn refresh_devices(&self) {}
@@ -376,7 +374,6 @@ impl DeviceUiModel {
     pub fn channel_badge(&self) -> DeviceChannelBadgeKind {
         super::helpers::resolve_device_channel_badge(self.channel, self.cloud_online)
     }
-
     pub fn lan_connect_state(&self) -> Option<DeviceConnectState> {
         self.lan.as_ref().map(|lan| lan.connect_state)
     }

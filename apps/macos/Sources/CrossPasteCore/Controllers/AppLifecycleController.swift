@@ -59,15 +59,25 @@ public final class AppLifecycleController: @unchecked Sendable {
             } catch let error as CrossPasteError {
                 switch error {
                 case let .AlreadyRunning(runningPid):
+                    ShellLogger.info(
+                        "AppLifecycleController",
+                        "Another CrossPaste instance is already running (pid=\(runningPid ?? "unknown"))"
+                    )
                     Task { @MainActor in
                         completion(.alreadyRunning(runningPid: runningPid))
                     }
                 default:
+                    let message = Self.describe(error)
+                    ShellLogger.error("AppLifecycleController", "AppHost start failed: \(message)")
                     Task { @MainActor in
-                        completion(.failed(message: Self.describe(error)))
+                        completion(.failed(message: message))
                     }
                 }
             } catch {
+                ShellLogger.error(
+                    "AppLifecycleController",
+                    "Unexpected AppHost start error: \(error.localizedDescription)"
+                )
                 Task { @MainActor in
                     completion(.failed(message: error.localizedDescription))
                 }
@@ -104,7 +114,10 @@ public final class AppLifecycleController: @unchecked Sendable {
             hostToStop.shutdown()
             semaphore.signal()
         }
-        _ = semaphore.wait(timeout: .now() + .seconds(10))
+        let waitResult = semaphore.wait(timeout: .now() + .seconds(10))
+        if waitResult == .timedOut {
+            ShellLogger.warn("AppLifecycleController", "Timed out waiting 10s for AppHost shutdown")
+        }
     }
 
     public static func describe(_ error: CrossPasteError) -> String {

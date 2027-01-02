@@ -13,6 +13,25 @@ pub fn now_epoch_millis() -> i64 {
 /// `<appInstanceId>/<yyyy-MM-dd>/<id>/<fileName>` layout.
 const FALLBACK_YMD: &str = "1970-01-01";
 
+/// Local calendar date (`yyyy-MM-dd`) for the current system time.
+pub fn local_today_ymd() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// Local wall-clock timestamp with millisecond precision (`yyyy-MM-dd HH:mm:ss.SSS`),
+/// matching Kotlin Logback `%date` formatting.
+pub fn local_timestamp_millis() -> String {
+    Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+}
+
+/// Signed calendar-day delta (`newer_ymd - older_ymd`) between two `yyyy-MM-dd` strings.
+/// Returns `None` if either string is not a valid calendar date.
+pub fn ymd_days_between(older_ymd: &str, newer_ymd: &str) -> Option<i64> {
+    let older = NaiveDate::parse_from_str(older_ymd, "%Y-%m-%d").ok()?;
+    let newer = NaiveDate::parse_from_str(newer_ymd, "%Y-%m-%d").ok()?;
+    Some(newer.signed_duration_since(older).num_days())
+}
+
 /// Kotlin `DateUtils.getYMD(epochMillisecondsToLocalDateTime(epoch_millis))`: the date in the
 /// system time zone as `yyyy-MM-dd`.
 pub fn local_ymd(epoch_millis: i64) -> String {

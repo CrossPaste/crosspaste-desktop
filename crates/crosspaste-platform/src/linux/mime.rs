@@ -243,7 +243,7 @@ pub fn build_contents_from_reader_with_options<F>(
     mut read: F,
 ) -> Option<PasteboardSnapshot>
 where
-    F: FnMut(&str) -> MimeReadResult,
+    F: FnMut(&str, usize) -> MimeReadResult,
 {
     // Map normalized MIME -> exact offered spelling (first occurrence wins).
     let mut offered: HashMap<String, &str> = HashMap::new();
@@ -272,7 +272,7 @@ where
         let Some(exact_mime) = first_offered(&[candidate]) else {
             continue;
         };
-        match read(exact_mime) {
+        match read(exact_mime, options.max_read_bytes) {
             MimeReadResult::Data(bytes) => {
                 let parsed = parse_file_uris(&String::from_utf8_lossy(&bytes));
                 if !parsed.is_empty() {
@@ -300,7 +300,7 @@ where
                 let Some(&exact_mime) = offered.get(&normalize_mime(candidate)) else {
                     continue;
                 };
-                match read(exact_mime) {
+                match read(exact_mime, options.max_read_bytes) {
                     MimeReadResult::Data(bytes) if !bytes.is_empty() && can_decode(&bytes) => {
                         representations.push(Representation::Image(bytes));
                         image_found = true;
@@ -321,7 +321,7 @@ where
 
     // 3. HTML
     if let Some((exact_target, charset)) = choose_html_target(mime_types) {
-        match read(&exact_target) {
+        match read(&exact_target, options.max_read_bytes) {
             MimeReadResult::Data(bytes) => {
                 let html = html_decoder::decode(&bytes, charset.as_deref());
                 if !html.is_empty() {
@@ -335,7 +335,7 @@ where
 
     // 4. RTF
     if let Some(exact_mime) = first_offered(RTF_CANDIDATES) {
-        match read(exact_mime) {
+        match read(exact_mime, options.max_read_bytes) {
             MimeReadResult::Data(bytes) => {
                 let rtf = decode_nul_trimmed_utf8(&bytes);
                 if !rtf.is_empty() {
@@ -362,7 +362,7 @@ where
         let Some(&exact_mime) = offered.get(&normalize_mime(candidate)) else {
             continue;
         };
-        match read(exact_mime) {
+        match read(exact_mime, options.max_read_bytes) {
             MimeReadResult::Data(bytes) => {
                 let text = if is_latin1 {
                     decode_latin1(&bytes)
@@ -405,11 +405,15 @@ where
             if !collector.can_accept_more(canonical_id) {
                 continue;
             }
+            let max_bytes = collector.remaining_bytes().min(options.max_read_bytes);
+            if max_bytes == 0 {
+                break;
+            }
             let Some(&exact_mime) = offered.get(&normalize_mime(mime_name)) else {
                 continue;
             };
-            if let MimeReadResult::Data(bytes) = read(exact_mime)
-                && bytes.len() <= collector.remaining_bytes()
+            if let MimeReadResult::Data(bytes) = read(exact_mime, max_bytes)
+                && bytes.len() <= max_bytes
             {
                 collector.push(canonical_id.to_owned(), bytes);
             }
@@ -621,7 +625,7 @@ mod tests {
         let contents = build_contents_from_reader_with_options(
             &mimes,
             PasteboardReadOptions::default(),
-            |mime| match mime {
+            |mime, _| match mime {
                 "text/uri-list" => MimeReadResult::Data(b"file:///tmp/photo.png\r\n".to_vec()),
                 "image/png" => {
                     image_read = true;
@@ -674,7 +678,7 @@ mod tests {
                 include_image: false,
                 ..PasteboardReadOptions::default()
             },
-            |mime| match mime {
+            |mime, _| match mime {
                 "image/png" => {
                     image_read = true;
                     MimeReadResult::Data(vec![1, 2, 3])
@@ -704,7 +708,7 @@ mod tests {
         let snapshot = build_contents_from_reader_with_options(
             &mimes,
             PasteboardReadOptions::default(),
-            |mime| match mime {
+            |mime, _| match mime {
                 "Art::GVML ClipFormat" => MimeReadResult::Data(gvml.clone()),
                 "text/html" => MimeReadResult::Data(b"<p>shape</p>".to_vec()),
                 _ => MimeReadResult::Unavailable,
@@ -758,7 +762,7 @@ mod tests {
         let oversized = build_contents_from_reader_with_options(
             &text_aliases,
             PasteboardReadOptions::default(),
-            |mime| {
+            |mime, _| {
                 probed.push(mime.to_owned());
                 MimeReadResult::Oversized
             },
@@ -773,7 +777,7 @@ mod tests {
         let unavailable = build_contents_from_reader_with_options(
             &text_aliases,
             PasteboardReadOptions::default(),
-            |_| MimeReadResult::Unavailable,
+            |_, _| MimeReadResult::Unavailable,
         );
         assert_eq!(unavailable, None);
 
@@ -786,7 +790,7 @@ mod tests {
         let mixed_transient = build_contents_from_reader_with_options(
             &mixed,
             PasteboardReadOptions::default(),
-            |mime| match mime {
+            |mime, _| match mime {
                 "text/html" => MimeReadResult::Oversized,
                 "text/plain;charset=utf-8" => MimeReadResult::Unavailable,
                 _ => MimeReadResult::Unavailable,
@@ -798,7 +802,7 @@ mod tests {
         let mixed_snapshot = build_contents_from_reader_with_options(
             &mixed,
             PasteboardReadOptions::default(),
-            |mime| match mime {
+            |mime, _| match mime {
                 "text/html" => MimeReadResult::Oversized,
                 "text/plain;charset=utf-8" => MimeReadResult::Data(b"ok".to_vec()),
                 _ => MimeReadResult::Unavailable,
@@ -822,7 +826,7 @@ mod tests {
         let latin1_fallback = build_contents_from_reader_with_options(
             &utf8_and_latin1,
             PasteboardReadOptions::default(),
-            |mime| {
+            |mime, _| {
                 text_probed.push(mime.to_owned());
                 match mime {
                     "text/plain;charset=utf-8" => MimeReadResult::Oversized,
@@ -844,7 +848,7 @@ mod tests {
         let file_fallback = build_contents_from_reader_with_options(
             &file_mimes,
             PasteboardReadOptions::default(),
-            |mime| match mime {
+            |mime, _| match mime {
                 URI_LIST_MIME => MimeReadResult::Oversized,
                 GNOME_COPIED_FILES_MIME => {
                     MimeReadResult::Data(b"copy\nfile:///tmp/a.txt".to_vec())
@@ -856,6 +860,84 @@ mod tests {
         assert_eq!(
             file_fallback.contents.representations,
             vec![Representation::Files(vec!["/tmp/a.txt".into()])]
+        );
+    }
+
+    #[test]
+    fn native_formats_push_down_remaining_budget_and_stop_reading_when_exhausted() {
+        use crate::native_formats::{
+            MAX_NATIVE_FORMATS_TOTAL_BYTES, OFFICE_ART_TEXT, OFFICE_GVML, OFFICE_PPT_SLIDES,
+        };
+
+        let mimes = vec![
+            "text/html".to_owned(),
+            "Art::GVML ClipFormat".to_owned(),
+            "PowerPoint 14.0 Slides Package".to_owned(),
+            "Art::Text ClipFormat".to_owned(),
+        ];
+        let mut calls: Vec<(String, usize)> = Vec::new();
+        let three_mib = 3 * 1024 * 1024;
+        let one_mib = MAX_NATIVE_FORMATS_TOTAL_BYTES - three_mib;
+
+        let snapshot = build_contents_from_reader_with_options(
+            &mimes,
+            PasteboardReadOptions::default(),
+            |mime, limit| {
+                calls.push((mime.to_owned(), limit));
+                match mime {
+                    "text/html" => MimeReadResult::Data(b"<p>slide</p>".to_vec()),
+                    "Art::GVML ClipFormat" => MimeReadResult::Data(vec![0xAA; three_mib]),
+                    "PowerPoint 14.0 Slides Package" => MimeReadResult::Data(vec![0xBB; one_mib]),
+                    "Art::Text ClipFormat" => {
+                        panic!("must not read additional native flavors once budget is exhausted")
+                    }
+                    _ => MimeReadResult::Unavailable,
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "text/html".to_owned(),
+                    PasteboardReadOptions::default().max_read_bytes,
+                ),
+                (
+                    "Art::GVML ClipFormat".to_owned(),
+                    MAX_NATIVE_FORMATS_TOTAL_BYTES,
+                ),
+                ("PowerPoint 14.0 Slides Package".to_owned(), one_mib),
+            ]
+        );
+        let flavors = snapshot.contents.native_flavors();
+        assert_eq!(flavors.len(), 2);
+        assert_eq!(flavors[0].format_id, OFFICE_GVML);
+        assert_eq!(flavors[1].format_id, OFFICE_PPT_SLIDES);
+        assert!(!flavors.iter().any(|f| f.format_id == OFFICE_ART_TEXT));
+
+        // When `options.max_read_bytes` is smaller than 4 MiB, native reads are capped by it too.
+        let mut capped_calls: Vec<(String, usize)> = Vec::new();
+        let tight = PasteboardReadOptions {
+            max_read_bytes: 512,
+            ..PasteboardReadOptions::default()
+        };
+        let _ = build_contents_from_reader_with_options(&mimes, tight, |mime, limit| {
+            capped_calls.push((mime.to_owned(), limit));
+            match mime {
+                "text/html" => MimeReadResult::Data(b"<p>x</p>".to_vec()),
+                _ => MimeReadResult::Oversized,
+            }
+        });
+        assert_eq!(
+            capped_calls,
+            vec![
+                ("text/html".to_owned(), 512),
+                ("Art::GVML ClipFormat".to_owned(), 512),
+                ("PowerPoint 14.0 Slides Package".to_owned(), 512),
+                ("Art::Text ClipFormat".to_owned(), 512),
+            ]
         );
     }
 }

@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.UI;
+using Colors = Microsoft.UI.Colors;
 
 namespace CrossPaste.Windows;
 

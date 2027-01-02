@@ -42,6 +42,7 @@ pub fn add_password(service: &str, account: &str, password: &str) -> io::Result<
 }
 
 fn keychain_error(action: &str, service: &str, e: Error) -> io::Error {
+    tracing::warn!(action, service, error = %e, "macOS keychain operation failed");
     io::Error::other(format!("failed to {action} keychain item {service}: {e}"))
 }
 

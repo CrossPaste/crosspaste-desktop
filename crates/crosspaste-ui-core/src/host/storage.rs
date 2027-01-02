@@ -35,7 +35,9 @@ impl AppHost {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let host = guard.as_ref().ok_or(UiError::HostStopped)?;
         let app = host.app().ok_or(UiError::HostStopped)?;
-        Ok(app.clear_untagged_pastes()?)
+        let cleared = app.clear_untagged_pastes()?;
+        tracing::info!(cleared_count = cleared, "Cleared untagged pastes");
+        Ok(cleared)
     }
 
     /// Validates a user-selected folder for received large files against the current managed
@@ -103,6 +105,7 @@ impl AppHost {
         if let Some(error_key) = self.check_storage_migration_path(target_path.clone())? {
             return Err(UiError::InvalidInput(error_key));
         }
+        tracing::info!(target = %target_path, "Starting storage migration and host shutdown");
         self.stop_presentation_services();
         let Some(mut host) = self
             .service_host

@@ -15,9 +15,10 @@ pub use protocol::{
     MAX_INBOUND_FRAME_BYTES, MAX_OUTBOUND_FRAME_BYTES, NativeHostState, NativeHostStatusMessage,
     NativeMessagingManifest, STATE_FILE_NAME, build_manifest, build_manifest_json,
     compute_account_fingerprint, encode_native_message, evaluate_extension_conflict,
-    extension_status_report_path, normalize_extension_id, parse_chrome_origin_extension_id,
-    read_extension_status_report, read_native_host_state, read_native_message,
-    resolve_allowed_extension_ids, write_native_message, write_restricted_json_atomic,
+    extension_status_report_path, native_host_state_from_runtime, normalize_extension_id,
+    parse_chrome_origin_extension_id, read_extension_status_report, read_native_host_state,
+    read_native_message, resolve_allowed_extension_ids, write_native_message,
+    write_restricted_json_atomic,
 };
 pub use service::{
     LINUX_MANIFEST_REL_DIRS, MACOS_MANIFEST_REL_DIRS, NativeMessagingHostService,

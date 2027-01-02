@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use crosspaste_core::platform::Platform;
 
+use super::executor::{CommandExecutableKind, classify_command_executable};
 use super::manifest::{PluginManifest, PluginOutput};
 
 pub const RUNTIME_PROCESS: &str = "process";
@@ -96,14 +97,32 @@ pub fn check_plugin_compatibility(
     {
         return Some(PluginProblem::UnsupportedArch(arch));
     }
-    if platform.command.is_empty()
-        || platform
-            .command
-            .first()
-            .is_some_and(|arg0| arg0.trim().is_empty())
-    {
+    let Some(arg0) = platform.command.first() else {
         return Some(PluginProblem::InvalidManifest(format!(
             "platforms.{platform_key}.command is empty"
+        )));
+    };
+    match classify_command_executable(arg0) {
+        Ok(CommandExecutableKind::AbsoluteUnix) if platform_key == "windows" => {
+            return Some(PluginProblem::InvalidManifest(format!(
+                "platforms.{platform_key}.command has invalid executable: POSIX absolute path on Windows"
+            )));
+        }
+        Ok(CommandExecutableKind::AbsoluteWindows) if platform_key != "windows" => {
+            return Some(PluginProblem::InvalidManifest(format!(
+                "platforms.{platform_key}.command has invalid executable: Windows drive path on {platform_key}"
+            )));
+        }
+        Ok(_) => {}
+        Err(reason) => {
+            return Some(PluginProblem::InvalidManifest(format!(
+                "platforms.{platform_key}.command: {reason}"
+            )));
+        }
+    }
+    if platform.command[1..].iter().any(|arg| arg.contains('\0')) {
+        return Some(PluginProblem::InvalidManifest(format!(
+            "platforms.{platform_key}.command contains NUL byte"
         )));
     }
     if let Some(min_app_version) = &manifest.min_app_version {
@@ -520,6 +539,51 @@ mod tests {
                     "macos".to_owned(),
                     PluginPlatform {
                         command: vec!["   ".to_owned()],
+                        ..Default::default()
+                    },
+                )]);
+            }),
+            make(|m| {
+                m.platforms = HashMap::from([(
+                    "macos".to_owned(),
+                    PluginPlatform {
+                        command: vec!["../escape/evil.sh".to_owned()],
+                        ..Default::default()
+                    },
+                )]);
+            }),
+            make(|m| {
+                m.platforms = HashMap::from([(
+                    "macos".to_owned(),
+                    PluginPlatform {
+                        command: vec!["bin/../../evil.sh".to_owned()],
+                        ..Default::default()
+                    },
+                )]);
+            }),
+            make(|m| {
+                m.platforms = HashMap::from([(
+                    "macos".to_owned(),
+                    PluginPlatform {
+                        command: vec![r"\\attacker\share\evil.exe".to_owned()],
+                        ..Default::default()
+                    },
+                )]);
+            }),
+            make(|m| {
+                m.platforms = HashMap::from([(
+                    "macos".to_owned(),
+                    PluginPlatform {
+                        command: vec![r"C:\Windows\System32\cmd.exe".to_owned()],
+                        ..Default::default()
+                    },
+                )]);
+            }),
+            make(|m| {
+                m.platforms = HashMap::from([(
+                    "macos".to_owned(),
+                    PluginPlatform {
+                        command: vec![".".to_owned()],
                         ..Default::default()
                     },
                 )]);

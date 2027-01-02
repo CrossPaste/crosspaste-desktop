@@ -20,7 +20,6 @@ use crate::mcp_bridge::AppMcpBridge;
 use crate::paste::AppPluginPasteSink;
 use crate::pid_file::DesktopPidFileService;
 use crate::platform_utils::platform;
-use crate::sync::cloud::CloudSyncOutboundBridge;
 
 use super::LaunchMode;
 use super::paste::PasteSubsystem;
@@ -46,7 +45,6 @@ impl ControlSubsystem {
         storage: &StorageContext,
         paste: &PasteSubsystem,
         sync: &SyncSubsystem,
-        cloud_bridge: Arc<dyn CloudSyncOutboundBridge>,
         image_writer: Arc<dyn ImageWriter>,
     ) -> Self {
         let plugin_environment =
@@ -74,14 +72,18 @@ impl ControlSubsystem {
             plugin_repository.plugins_directory(),
         ));
 
-        let mcp_bridge = Arc::new(AppMcpBridge::new(
-            sync.paste_sender(storage),
-            storage.paste_dao.clone(),
-            storage.config_manager.clone(),
-            paste.open_graph_scheduler.clone(),
-            paste.clean_scheduler.drain_notifier(),
-            Some(cloud_bridge.clone()),
-        ));
+        let mut mcp_protected_paths = vec![bootstrap.user_dir.clone(), bootstrap.data_dir.clone()];
+        if let Ok(default_user_dir) = crate::paths::installed_default_user_dir() {
+            mcp_protected_paths.push(default_user_dir);
+        }
+        let mcp_bridge = Arc::new(
+            AppMcpBridge::new(
+                paste.paste_service.clone(),
+                sync.paste_sender(storage),
+                storage.config_manager.clone(),
+            )
+            .with_protected_paths(mcp_protected_paths),
+        );
         let mcp_server = Arc::new(DesktopMcpServer::new(
             i32::from(bootstrap.config.mcp.port),
             McpServerDeps {
@@ -109,17 +111,11 @@ impl ControlSubsystem {
             config_manager: storage.config_manager.clone(),
             supports_paste_copy: Arc::new(AtomicBool::new(false)),
             apply_launch_at_login: Arc::new(AtomicBool::new(false)),
-            pasteboard_service: paste.pasteboard_service.clone(),
-            paste_dao: storage.paste_dao.clone(),
-            paste_release_service: paste.paste_release_service.clone(),
-            paste_tag_dao: storage.paste_tag_dao.clone(),
-            open_graph_scheduler: paste.open_graph_scheduler.clone(),
+            paste_service: paste.paste_service.clone(),
             sync_manager: sync.sync_manager.clone(),
             sync_runtime_info_dao: storage.sync_runtime_info_dao.clone(),
-            user_data_path_provider: storage.user_data_path_provider.clone(),
             image_writer,
             image_transcode_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            cloud_bridge: Some(cloud_bridge),
         };
         // Always publish `cli-endpoint.json` inside `bootstrap.user_dir` (alongside `app.lock` and
         // `appConfig.json`), decoupling endpoint discovery from custom/migrated `storagePath` and

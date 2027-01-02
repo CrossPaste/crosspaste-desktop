@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crosspaste_app::cli::api::{CliPairRequestDto, CliPairTokenDto, CliTokenArm, pair_credential};
+use crosspaste_cli_protocol::api::{
+    CliPairRequestDto, CliPairTokenDto, CliTokenArm, pair_credential,
+};
 
 use crate::format::sanitize_terminal_text;
 use crate::transport::CliClientError;

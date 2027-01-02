@@ -8,16 +8,12 @@ use std::path::{Path, PathBuf};
 
 use crate::config::AppConfig;
 
-/// Environment variable overriding the user data directory (matches Kotlin
-/// `NativePlatformPathProvider.USER_DATA_DIR_ENV`).
-pub const USER_DATA_DIR_ENV: &str = "CROSSPASTE_USER_DATA_DIR";
-
-/// Returns the non-blank value of [`USER_DATA_DIR_ENV`], if set.
-pub fn user_data_dir_override() -> Option<PathBuf> {
-    std::env::var_os(USER_DATA_DIR_ENV)
-        .map(PathBuf::from)
-        .filter(|path| !path.to_string_lossy().trim().is_empty())
-}
+#[cfg(test)]
+use crosspaste_cli_protocol::paths::non_empty_home;
+pub use crosspaste_cli_protocol::paths::{
+    USER_DATA_DIR_ENV, home_dir, installed_default_user_dir, platform_user_dir,
+    user_data_dir_override,
+};
 
 /// The user directory: config, identity, logs, keys.
 ///
@@ -32,29 +28,6 @@ pub fn user_dir() -> io::Result<PathBuf> {
         return Ok(dev_data_dir());
     }
     Ok(platform_user_dir(&home_dir()?))
-}
-
-/// The installed application's default user-data directory on the current platform, ignoring
-/// debug-build `.dev-data` redirection and [`USER_DATA_DIR_ENV`].
-///
-/// Used by development builds to advertise their `cli-endpoint.dev.json` pointer so a
-/// PATH-installed `crosspaste` CLI can discover a running dev instance (matches Kotlin
-/// `installedAppDefaultUserDataDir`).
-pub fn installed_default_user_dir() -> io::Result<PathBuf> {
-    Ok(platform_user_dir(&home_dir()?))
-}
-
-/// Like Kotlin's `user.home`: `HOME` / `USERPROFILE`, else the account's profile
-/// directory (passwd entry on Unix, `GetUserProfileDirectory` on Windows).
-pub fn home_dir() -> io::Result<PathBuf> {
-    non_empty_home(std::env::home_dir())
-}
-
-/// Guard: current std already skips an empty `HOME` and uses the passwd entry, but an
-/// empty value must never make every path relative to the working directory.
-fn non_empty_home(home: Option<PathBuf>) -> io::Result<PathBuf> {
-    home.filter(|home| !home.as_os_str().is_empty())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory not found"))
 }
 
 /// Kotlin Desktop's Downloads default, including its Linux XDG override.
@@ -132,16 +105,6 @@ fn dev_data_dir() -> PathBuf {
         .join(".dev-data")
 }
 
-fn platform_user_dir(home: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/CrossPaste")
-    } else if cfg!(windows) {
-        home.join(".crosspaste")
-    } else {
-        home.join(".local/share/.crosspaste")
-    }
-}
-
 /// Root of stored paste data (`data`, `images`, `files`, ...).
 ///
 /// Debug builds ignore a custom `storagePath`: running `cargo run` against a directory that has
@@ -174,6 +137,25 @@ fn configured_storage_root(user_dir: &Path, config: &AppConfig) -> PathBuf {
 /// Directory holding `crosspaste.db` (Kotlin `AppFileType.DATA`).
 pub fn data_dir(storage_root: &Path) -> PathBuf {
     storage_root.join("data")
+}
+
+/// Directory holding `crosspaste.log`, rotated daily archives, and `startup-failure.log`
+/// (Kotlin `AppFileType.LOG`).
+pub fn logs_dir(user_dir: &Path) -> PathBuf {
+    user_dir.join("logs")
+}
+
+/// Default log file path (`<user_dir>/logs/crosspaste.log`).
+pub fn default_log_file_path() -> io::Result<PathBuf> {
+    Ok(logs_dir(&user_dir()?).join(crate::logging::LOG_FILE_NAME))
+}
+
+/// Fallback log directory used when `user_dir()` itself cannot be resolved during a fatal
+/// pre-bootstrap startup failure (mirrors Kotlin `CrossPaste.startupFailureLogDir`).
+pub fn fallback_logs_dir() -> PathBuf {
+    home_dir()
+        .map(|home| home.join(".crosspaste").join("logs"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("crosspaste-logs"))
 }
 
 #[cfg(test)]

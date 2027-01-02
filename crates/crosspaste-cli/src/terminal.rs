@@ -472,18 +472,23 @@ mod platform {
     use std::cell::UnsafeCell;
     use std::io;
     use std::mem::MaybeUninit;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::{Duration, Instant};
 
     use super::{RESTORE_SEQUENCE, TerminalSize};
 
+    const TERMIOS_UNINIT: u8 = 0;
+    const TERMIOS_WRITING: u8 = 1;
+    const TERMIOS_READY: u8 = 2;
+
     struct SyncTermios(UnsafeCell<MaybeUninit<libc::termios>>);
-    // SAFETY: Written once before `TERMIOS_SAVED.store(true, Release)` on the main CLI thread
-    // and only read after `TERMIOS_SAVED.load(Ordering::Acquire)` in the signal handler.
+    // SAFETY: Written at most once by the single thread that transitions `TERMIOS_STATE` from
+    // `TERMIOS_UNINIT` to `TERMIOS_WRITING`, published with a `Release` store of `TERMIOS_READY`,
+    // and only read after observing `TERMIOS_READY` with `Acquire` ordering.
     unsafe impl Sync for SyncTermios {}
 
     static SAVED_TERMIOS: SyncTermios = SyncTermios(UnsafeCell::new(MaybeUninit::uninit()));
-    static TERMIOS_SAVED: AtomicBool = AtomicBool::new(false);
+    static TERMIOS_STATE: AtomicU8 = AtomicU8::new(TERMIOS_UNINIT);
 
     pub fn os_terminal_size() -> Option<TerminalSize> {
         let mut ws = libc::winsize {
@@ -505,7 +510,7 @@ mod platform {
 
     extern "C" fn terminal_signal_handler(sig: libc::c_int) {
         // Async-signal-safe calls only: atomic load, tcsetattr, write, signal, raise.
-        if TERMIOS_SAVED.load(Ordering::Acquire) {
+        if TERMIOS_STATE.load(Ordering::Acquire) == TERMIOS_READY {
             unsafe {
                 let ptr = (*SAVED_TERMIOS.0.get()).as_ptr();
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, ptr);
@@ -525,12 +530,22 @@ mod platform {
     pub fn install_terminal_guard() {
         let mut termios = MaybeUninit::<libc::termios>::zeroed();
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, termios.as_mut_ptr()) } == 0
-            && !TERMIOS_SAVED.load(Ordering::Acquire)
+            && TERMIOS_STATE
+                .compare_exchange(
+                    TERMIOS_UNINIT,
+                    TERMIOS_WRITING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
         {
+            // SAFETY: The `compare_exchange` above guarantees exclusive write access while
+            // `TERMIOS_STATE == TERMIOS_WRITING`, and readers only access `SAVED_TERMIOS` after
+            // observing `TERMIOS_READY`.
             unsafe {
                 (*SAVED_TERMIOS.0.get()).write(termios.assume_init());
             }
-            TERMIOS_SAVED.store(true, Ordering::Release);
+            TERMIOS_STATE.store(TERMIOS_READY, Ordering::Release);
         }
         let handler = terminal_signal_handler as *const () as libc::sighandler_t;
         unsafe {

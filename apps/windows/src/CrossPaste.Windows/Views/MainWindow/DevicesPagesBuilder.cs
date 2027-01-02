@@ -747,7 +747,6 @@ internal static class DevicesPagesBuilder
             Child = stack,
         };
     }
-
     private static MenuFlyout BuildPairedDeviceMenuFlyout(SettingsPageContext ctx, DeviceUiModel device)
     {
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(ctx.SettingsStore.Snapshot.Font);

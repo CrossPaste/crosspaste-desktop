@@ -440,24 +440,46 @@ impl PluginsService {
                 }
             }
             PluginExecutionOutcome::Failed { plugin_name, kind } => {
-                let detail = match kind {
-                    PluginFailureKind::TimedOut => {
-                        self.localization.translate("plugin_timed_out", &[])
-                    }
-                    PluginFailureKind::OutputTooLarge => {
-                        self.localization.translate("plugin_output_too_large", &[])
-                    }
-                    PluginFailureKind::NoOutput => {
-                        self.localization.translate("plugin_no_output", &[])
-                    }
-                    PluginFailureKind::CopyFailed => {
-                        self.localization.translate("copy_failed", &[])
-                    }
-                    PluginFailureKind::Message(detail) => detail,
+                let failure_kind = match &kind {
+                    PluginFailureKind::TimedOut => "timed_out",
+                    PluginFailureKind::OutputTooLarge => "output_too_large",
+                    PluginFailureKind::NoOutput => "no_output",
+                    PluginFailureKind::CopyFailed => "copy_failed",
+                    PluginFailureKind::InvalidUrl(_) => "invalid_url",
+                    PluginFailureKind::Message(_) => "process_error",
                 };
-                let title = self
-                    .localization
-                    .translate("plugin_run_failed", &[TextArg::new("name", plugin_name)]);
+                tracing::warn!(
+                    plugin = %plugin_name,
+                    failure = failure_kind,
+                    "Plugin execution failed"
+                );
+                let run_failed_title = |name| {
+                    self.localization
+                        .translate("plugin_run_failed", &[TextArg::new("name", name)])
+                };
+                let (title, detail) = match kind {
+                    PluginFailureKind::InvalidUrl(raw) => (
+                        self.localization.translate("failed_to_open_link", &[]),
+                        if raw.is_empty() { plugin_name } else { raw },
+                    ),
+                    PluginFailureKind::TimedOut => (
+                        run_failed_title(plugin_name),
+                        self.localization.translate("plugin_timed_out", &[]),
+                    ),
+                    PluginFailureKind::OutputTooLarge => (
+                        run_failed_title(plugin_name),
+                        self.localization.translate("plugin_output_too_large", &[]),
+                    ),
+                    PluginFailureKind::NoOutput => (
+                        run_failed_title(plugin_name),
+                        self.localization.translate("plugin_no_output", &[]),
+                    ),
+                    PluginFailureKind::CopyFailed => (
+                        run_failed_title(plugin_name),
+                        self.localization.translate("copy_failed", &[]),
+                    ),
+                    PluginFailureKind::Message(detail) => (run_failed_title(plugin_name), detail),
+                };
                 self.notifications.send(
                     title,
                     Some(detail),
@@ -623,21 +645,10 @@ fn paste_type_to_kind(paste_type: PasteType) -> PasteKind {
     }
 }
 
-/// Validates and normalizes a URL returned by an `openUrl` plugin so only HTTP(S) links are
-/// handed to the OS browser launcher.
+/// Validates a URL returned by an `openUrl` plugin so only strictly well-formed `http://` and
+/// `https://` links are handed to the OS browser launcher.
 pub fn normalize_open_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        Some(trimmed.to_owned())
-    } else if !trimmed.contains("://") && !trimmed.contains(':') && trimmed.contains('.') {
-        Some(format!("https://{trimmed}"))
-    } else {
-        None
-    }
+    crosspaste_app::plugin::validate_open_url(raw)
 }
 
 /// Formats the plugin identity metadata line shown in the enable-consent dialog, matching
@@ -779,10 +790,13 @@ mod tests {
             normalize_open_url("http://example.com").as_deref(),
             Some("http://example.com")
         );
-        assert_eq!(
-            normalize_open_url("crosspaste.com").as_deref(),
-            Some("https://crosspaste.com")
-        );
+        assert_eq!(normalize_open_url("crosspaste.com"), None);
+        assert_eq!(normalize_open_url("../notes.txt"), None);
+        assert_eq!(normalize_open_url("https:///etc/passwd"), None);
+        assert_eq!(normalize_open_url("http://../etc/passwd"), None);
+        assert_eq!(normalize_open_url("https://example.com/a b"), None);
+        assert_eq!(normalize_open_url("https://example.com/\nfoo"), None);
+        assert_eq!(normalize_open_url("https://example.com\\..\\x"), None);
         assert_eq!(normalize_open_url("file:///etc/passwd"), None);
         assert_eq!(normalize_open_url("javascript:alert(1)"), None);
         assert_eq!(normalize_open_url(""), None);

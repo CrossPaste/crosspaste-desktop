@@ -4,8 +4,6 @@
 //! Pure upgrade gating, exited-session pruning, and fallback firing preconditions live in
 //! [`super::state_machine`].
 
-use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +11,7 @@ use crosspaste_storage::sync::SyncRuntimeInfo;
 
 use crate::net::HostAndPort;
 
+use super::state::{PeerEphemeralState, PendingWsFallback, abort_handle, abort_handles};
 use super::state_machine::{WsUpgradeDecision, decide_ws_upgrade, should_fire_ws_fallback};
 use super::{SyncResolver, port};
 
@@ -20,70 +19,38 @@ use super::{SyncResolver, port};
 /// dialing outbound over its own path (Kotlin `SyncResolver.WS_FALLBACK_GRACE_MS`, `#5388`).
 pub(crate) const WS_FALLBACK_GRACE: Duration = Duration::from_secs(5);
 
-pub(super) struct PendingWsFallback {
-    token: u64,
-    address: HostAndPort,
-    abort_handle: tokio::task::AbortHandle,
-}
-
-pub(super) type PendingWsFallbackMap = Arc<Mutex<HashMap<String, PendingWsFallback>>>;
-
-pub(super) fn cancel_ws_fallback_in(pending: &PendingWsFallbackMap, peer: &str) {
-    let abort = crate::concurrency::lock(pending)
-        .remove(peer)
-        .map(|entry| entry.abort_handle);
-    if let Some(abort) = abort {
-        abort.abort();
-    }
-}
-
-pub(super) fn cancel_all_ws_fallbacks_in(pending: &PendingWsFallbackMap) {
-    let aborts: Vec<_> = {
-        let mut map = crate::concurrency::lock(pending);
-        map.drain().map(|(_, entry)| entry.abort_handle).collect()
-    };
-    for abort in aborts {
-        abort.abort();
-    }
-}
-
 struct FallbackEntryGuard {
-    pending: PendingWsFallbackMap,
+    peer_state: Arc<Mutex<PeerEphemeralState>>,
     peer: String,
     token: u64,
 }
 
 impl Drop for FallbackEntryGuard {
     fn drop(&mut self) {
-        let mut map = crate::concurrency::lock(&self.pending);
-        if map
-            .get(&self.peer)
-            .is_some_and(|entry| entry.token == self.token)
-        {
-            map.remove(&self.peer);
-        }
+        crate::concurrency::lock(&self.peer_state)
+            .remove_ws_fallback_if_token(&self.peer, self.token);
     }
 }
 
 impl SyncResolver {
     #[cfg(test)]
     pub(crate) fn pending_ws_fallback_address(&self, peer: &str) -> Option<HostAndPort> {
-        crate::concurrency::lock(&self.pending_ws_fallbacks)
-            .get(peer)
-            .map(|entry| entry.address.clone())
+        crate::concurrency::lock(&self.peer_state).pending_ws_fallback_address(peer)
     }
 
     pub(crate) fn cancel_all_ws_fallbacks(&self) {
-        cancel_all_ws_fallbacks_in(&self.pending_ws_fallbacks);
+        let aborted = crate::concurrency::lock(&self.peer_state).take_all_ws_fallbacks();
+        abort_handles(aborted);
     }
 
     pub(super) fn is_exited_ws_session(&self, peer: &str) -> bool {
         let current = self.ws_sessions().current_session_id(peer);
-        crate::concurrency::lock(&self.exited_ws_sessions).is_exited_and_prune(peer, current)
+        crate::concurrency::lock(&self.peer_state).is_exited_ws_session_and_prune(peer, current)
     }
 
     pub(super) fn cancel_ws_fallback(&self, peer: &str) {
-        cancel_ws_fallback_in(&self.pending_ws_fallbacks, peer);
+        let aborted = crate::concurrency::lock(&self.peer_state).take_ws_fallback(peer);
+        abort_handle(aborted);
     }
 
     pub(super) fn attempt_websocket_upgrade(&self, info: &SyncRuntimeInfo, host: &str) {
@@ -119,15 +86,12 @@ impl SyncResolver {
             return;
         }
         let previous_abort = {
-            let mut map = crate::concurrency::lock(&self.pending_ws_fallbacks);
-            if let Some(existing) = map.get(peer)
-                && existing.address == address
-                && !existing.abort_handle.is_finished()
-            {
+            let mut state = crate::concurrency::lock(&self.peer_state);
+            if state.has_active_ws_fallback_for(peer, &address) {
                 return;
             }
-            let token = self.ws_fallback_seq.fetch_add(1, Ordering::Relaxed);
-            let pending = self.pending_ws_fallbacks.clone();
+            let token = state.allocate_ws_fallback_token();
+            let peer_state = self.peer_state.clone();
             let ws_connector = self.ws_connector.clone();
             let dao = self.sync_runtime_info_dao.clone();
             let grace = self.ws_fallback_grace;
@@ -135,15 +99,14 @@ impl SyncResolver {
             let dial_address = address.clone();
             let handle = tokio::spawn(async move {
                 let _guard = FallbackEntryGuard {
-                    pending: pending.clone(),
+                    peer_state: peer_state.clone(),
                     peer: peer_owned.clone(),
                     token,
                 };
                 tokio::time::sleep(grace).await;
                 let is_still_latest = || {
-                    crate::concurrency::lock(&pending)
-                        .get(&peer_owned)
-                        .is_some_and(|entry| entry.token == token)
+                    crate::concurrency::lock(&peer_state)
+                        .is_ws_fallback_token_current(&peer_owned, token)
                 };
                 if !is_still_latest()
                     || !ws_connector.sessions().is_accepting_sessions()
@@ -190,7 +153,7 @@ impl SyncResolver {
                 );
                 ws_connector.connect_now(&peer_owned, dial_address);
             });
-            map.insert(
+            state.replace_ws_fallback(
                 peer.to_owned(),
                 PendingWsFallback {
                     token,
@@ -198,10 +161,7 @@ impl SyncResolver {
                     abort_handle: handle.abort_handle(),
                 },
             )
-            .map(|old| old.abort_handle)
         };
-        if let Some(previous) = previous_abort {
-            previous.abort();
-        }
+        abort_handle(previous_abort);
     }
 }

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use crosspaste_app::cli::api::CliPasteSummaryDto;
+use crosspaste_cli_protocol::api::CliPasteSummaryDto;
 
 use super::fuzzy::{FuzzyMatch, fuzzy_match};
 use crate::commands::SortOrder;

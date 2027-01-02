@@ -217,7 +217,7 @@ impl PasteSyncService {
         })
     }
 
-    fn live_paste_sync_config(&self) -> PasteSyncConfig {
+    pub(crate) fn live_paste_sync_config(&self) -> PasteSyncConfig {
         self.config_manager.as_ref().map_or_else(
             || self.config.clone(),
             |m| m.current().sync.paste_sync_policy(),
@@ -267,6 +267,14 @@ impl PasteSyncService {
             RemoteOrigin::from_peer_and_sync_manager(&source, self.sync_manager.as_deref());
         self.sync_queue
             .send_relay_origin_unchecked(local_paste_id, origin, seen);
+    }
+
+    pub fn live_max_non_file_bytes(&self) -> i64 {
+        self.config_manager
+            .as_ref()
+            .map_or(self.max_non_file_bytes, |m| {
+                non_file_limit_bytes(m.current().sync.max_non_file_paste_size_mib)
+            })
     }
 
     pub async fn receive_live<'a>(

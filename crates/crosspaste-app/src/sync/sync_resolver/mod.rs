@@ -11,17 +11,18 @@ mod candidate;
 mod discovery;
 mod handshake;
 mod heartbeat;
+mod manual_target;
+mod state;
 mod state_machine;
 mod websocket;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crosspaste_crypto::SpkiSha256;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, SyncRuntimeInfo, sync_state};
 
 use crate::device::{is_same_app_instance_id, is_self_runtime_info};
@@ -38,13 +39,14 @@ use crate::striped_mutex::StripedMutex;
 use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_event::SyncEvent;
 
-use self::candidate::{
-    CandidateEndpoint, DiscoveredPinMismatchCache, DiscoveryAttemptTracker, HeartbeatAdvertiseState,
-};
+use self::candidate::CandidateEndpoint;
 use self::handshake::POST_PAIRING_COMMIT_GRACE_MILLIS;
-use self::state_machine::{ExitedWsSessionTracker, MarkExitDecision};
+pub(crate) use self::manual_target::{AuthenticatedManualTarget, ManualPairedProbeResult};
+use self::state::{
+    PeerDiscoveryCache, PeerEphemeralState, abort_handle, abort_handles, abort_peer_handles,
+};
+use self::state_machine::MarkExitDecision;
 pub(crate) use self::websocket::WS_FALLBACK_GRACE;
-use self::websocket::{PendingWsFallbackMap, cancel_all_ws_fallbacks_in, cancel_ws_fallback_in};
 
 type Result<T> = std::result::Result<T, crosspaste_storage::Error>;
 
@@ -67,30 +69,13 @@ pub struct SyncResolver {
     telnet_helper: Arc<TelnetHelper>,
     ws_connector: WsClientConnector,
     device_mutex: StripedMutex,
-    discovery_in_flight: Mutex<HashSet<String>>,
-    /// Sans-I/O cache of last delivered heartbeat advertisements, deferred port-0 flushes, and
-    /// observed outbound routable IPv4 socket addresses.
-    heartbeat_advertise: Mutex<HeartbeatAdvertiseState>,
-    /// Lazy monotonic clock origin + Sans-I/O discovery probe throttle.
-    discovery_attempts: Mutex<(Option<tokio::time::Instant>, DiscoveryAttemptTracker)>,
-    /// Lazy monotonic clock origin + bounded TTL cache of source-validated mDNS endpoints that
-    /// hit TLS SPKI pin mismatch during discovery (never persisted to SQLite before verification).
-    discovered_pin_mismatches: Mutex<(Option<tokio::time::Instant>, DiscoveredPinMismatchCache)>,
-    /// Provisional mDNS-discovered endpoint currently backing an `UNVERIFIED` Protocol v4 peer
-    /// awaiting re-verification, kept in memory so SQLite `port` and `host_info_list` stay intact
-    /// until re-pairing or rotation authenticates.
-    provisional_unverified_targets: Mutex<HashMap<String, CandidateEndpoint>>,
-    /// Tracks the local WS session ID that already announced `NOTIFY_EXIT` (`MarkExit`), so an
-    /// immediate `CONNECTED -> DISCONNECTED` resolve cannot resurrect a departing peer over its
-    /// own dying WebSocket before the socket finishes closing. Cleared once a new WS session
-    /// opens, outbound connection succeeds, or the device is removed.
-    exited_ws_sessions: Arc<Mutex<ExitedWsSessionTracker>>,
-    /// Peers observed advertising Protocol v4 (`max_transport_version >= 4` or responding over
-    /// TLS), used to trigger seamless 2-Step TLS certificate bootstrap for already-paired peers.
-    v4_capable_peers: Mutex<HashSet<String>>,
+    /// Cohesive per-peer ephemeral transport, heartbeat advertisement, protocol capability,
+    /// provisional recovery, and WebSocket session/fallback state.
+    peer_state: Arc<Mutex<PeerEphemeralState>>,
+    /// Cohesive discovery probe deduplication, attempt throttling, and provisional mDNS SPKI
+    /// pin-mismatch cache.
+    discovery_cache: Mutex<PeerDiscoveryCache>,
     ws_fallback_grace: Duration,
-    ws_fallback_seq: AtomicU64,
-    pending_ws_fallbacks: PendingWsFallbackMap,
     mdns: Option<Arc<MdnsDiscovery>>,
     pairing_v3: Option<Arc<PairingProtocolV3Service>>,
 }
@@ -171,7 +156,7 @@ impl SyncResolver {
         is_self_runtime_info(self.local_app_instance_id(), &self.local_device_id(), info)
     }
 
-    fn is_self_endpoint(&self, host: &str, port: u16) -> bool {
+    pub(crate) fn is_self_endpoint(&self, host: &str, port: u16) -> bool {
         let local_port = self.sync_info_factory.current_port();
         if local_port == 0 || port != local_port {
             return false;
@@ -192,9 +177,11 @@ impl SyncResolver {
     }
 
     /// Revokes any persisted pairing key and cached cipher for `app_instance_id` without
-    /// sending a removal notice to the peer.
+    /// sending a removal notice to the peer, clearing all resolver caches for that peer.
     pub fn revoke_peer_key(&self, app_instance_id: &str) -> Result<()> {
-        self.secure_store.delete_crypt_public_key(app_instance_id)
+        self.secure_store.delete_crypt_public_key(app_instance_id)?;
+        self.clear_peer(app_instance_id);
+        Ok(())
     }
 
     /// Acquires the per-peer mutex that serializes resolve passes and endpoint writes
@@ -215,31 +202,26 @@ impl SyncResolver {
         telnet_helper: Arc<TelnetHelper>,
         ws_connector: WsClientConnector,
     ) -> Self {
-        let pending_ws_fallbacks: PendingWsFallbackMap = Arc::default();
-        let exited_ws_sessions: Arc<Mutex<ExitedWsSessionTracker>> = Arc::default();
-        let pause_pending = Arc::downgrade(&pending_ws_fallbacks);
+        let peer_state: Arc<Mutex<PeerEphemeralState>> = Arc::default();
+        let pause_state = Arc::downgrade(&peer_state);
         ws_connector.sessions().add_on_paused_listener(move || {
-            let Some(pending) = pause_pending.upgrade() else {
+            let Some(state) = pause_state.upgrade() else {
                 return false;
             };
-            cancel_all_ws_fallbacks_in(&pending);
+            let aborted = crate::concurrency::lock(&state).take_all_ws_fallbacks();
+            abort_handles(aborted);
             true
         });
-        let opened_pending = Arc::downgrade(&pending_ws_fallbacks);
-        let opened_exited = Arc::downgrade(&exited_ws_sessions);
+        let opened_state = Arc::downgrade(&peer_state);
         ws_connector
             .sessions()
             .add_on_session_opened_listener(move |peer| {
-                let mut alive = false;
-                if let Some(pending) = opened_pending.upgrade() {
-                    cancel_ws_fallback_in(&pending, peer);
-                    alive = true;
-                }
-                if let Some(exited) = opened_exited.upgrade() {
-                    crate::concurrency::lock(&exited).remove(peer);
-                    alive = true;
-                }
-                alive
+                let Some(state) = opened_state.upgrade() else {
+                    return false;
+                };
+                let aborted = crate::concurrency::lock(&state).on_ws_session_opened(peer);
+                abort_handle(aborted);
+                true
             });
         Self {
             network_interface_service,
@@ -251,16 +233,9 @@ impl SyncResolver {
             telnet_helper,
             ws_connector,
             device_mutex: StripedMutex::default(),
-            discovery_in_flight: Mutex::default(),
-            heartbeat_advertise: Mutex::default(),
-            discovery_attempts: Mutex::default(),
-            discovered_pin_mismatches: Mutex::default(),
-            provisional_unverified_targets: Mutex::default(),
-            exited_ws_sessions,
-            v4_capable_peers: Mutex::default(),
+            peer_state,
+            discovery_cache: Mutex::default(),
             ws_fallback_grace: WS_FALLBACK_GRACE,
-            ws_fallback_seq: AtomicU64::new(1),
-            pending_ws_fallbacks,
             mdns: None,
             pairing_v3: None,
         }
@@ -272,14 +247,41 @@ impl SyncResolver {
         self
     }
 
+    /// Purges all per-peer ephemeral and discovery caches for `app_instance_id` (device removal
+    /// or key revocation). Active in-flight discovery probe slots remain RAII-owned by their tasks.
+    pub(crate) fn clear_peer(&self, app_instance_id: &str) {
+        let aborted = crate::concurrency::lock(&self.peer_state).clear_peer(app_instance_id);
+        abort_handle(aborted);
+        crate::concurrency::lock(&self.discovery_cache).clear_peer(app_instance_id);
+    }
+
+    /// Clears network-path-scoped ephemeral and discovery caches when the host OS reports a
+    /// network change (Wi-Fi switch, VPN reconnect, interface change), returning the peer IDs
+    /// whose pending reverse-channel WebSocket fallback timers were cancelled so callers can
+    /// immediately re-verify affected `CONNECTED` peers without waiting for the next poll cycle.
+    pub(crate) fn clear_for_network_change(&self) -> Vec<String> {
+        let cancelled = crate::concurrency::lock(&self.peer_state).clear_for_network_change();
+        let cancelled_peers = abort_peer_handles(cancelled);
+        crate::concurrency::lock(&self.discovery_cache).clear_for_network_change();
+        cancelled_peers
+    }
+
+    /// Clears stale pre-sleep ephemeral and discovery caches when the host machine wakes from
+    /// sleep.
+    pub(crate) fn clear_for_system_wake(&self) {
+        let aborted = crate::concurrency::lock(&self.peer_state).clear_for_system_wake();
+        abort_handles(aborted);
+        crate::concurrency::lock(&self.discovery_cache).clear_for_system_wake();
+    }
+
     /// Marks `app_instance_id` as supporting Protocol v4 transport. Returns `true` if this is the
     /// first time v4 capability was observed for the peer.
     pub fn note_peer_v4_capable(&self, app_instance_id: &str) -> bool {
-        crate::concurrency::lock(&self.v4_capable_peers).insert(app_instance_id.to_owned())
+        crate::concurrency::lock(&self.peer_state).note_v4_capable(app_instance_id)
     }
 
     fn is_peer_v4_capable(&self, app_instance_id: &str) -> bool {
-        crate::concurrency::lock(&self.v4_capable_peers).contains(app_instance_id)
+        crate::concurrency::lock(&self.peer_state).is_v4_capable(app_instance_id)
     }
 
     fn note_telnet_v4_capability(&self, peer: &str, result: &TelnetResult) {
@@ -309,23 +311,71 @@ impl SyncResolver {
             .map(|ep| ep.host_and_port())
     }
 
-    fn provisional_unverified_target(&self, app_instance_id: &str) -> Option<CandidateEndpoint> {
-        crate::concurrency::lock(&self.provisional_unverified_targets)
-            .get(app_instance_id)
-            .cloned()
-    }
-
-    fn set_provisional_unverified_target(
+    pub(super) fn provisional_unverified_target(
         &self,
         app_instance_id: &str,
-        endpoint: CandidateEndpoint,
-    ) {
-        crate::concurrency::lock(&self.provisional_unverified_targets)
-            .insert(app_instance_id.to_owned(), endpoint);
+    ) -> Option<CandidateEndpoint> {
+        crate::concurrency::lock(&self.peer_state).provisional_unverified_target(app_instance_id)
     }
 
-    fn clear_provisional_unverified_target(&self, app_instance_id: &str) {
-        crate::concurrency::lock(&self.provisional_unverified_targets).remove(app_instance_id);
+    pub(super) fn unverified_observed_spki(
+        &self,
+        app_instance_id: &str,
+    ) -> Option<(HostAndPort, SpkiSha256)> {
+        crate::concurrency::lock(&self.peer_state).unverified_observed_spki(app_instance_id)
+    }
+
+    pub(super) fn set_unverified_observed_spki(
+        &self,
+        app_instance_id: &str,
+        endpoint: HostAndPort,
+        spki: SpkiSha256,
+    ) {
+        crate::concurrency::lock(&self.peer_state).set_unverified_observed_spki(
+            app_instance_id,
+            endpoint,
+            spki,
+        );
+    }
+
+    pub(super) fn clear_unverified_observed_spki(&self, app_instance_id: &str) {
+        crate::concurrency::lock(&self.peer_state).clear_unverified_observed_spki(app_instance_id);
+    }
+
+    pub(super) fn record_unverified_pin_mismatch(
+        &self,
+        app_instance_id: &str,
+        endpoint: HostAndPort,
+        spki: SpkiSha256,
+        provisional_target: Option<CandidateEndpoint>,
+    ) {
+        crate::concurrency::lock(&self.peer_state).record_unverified_pin_mismatch(
+            app_instance_id,
+            endpoint,
+            spki,
+            provisional_target,
+        );
+    }
+
+    /// Clears both provisional `UNVERIFIED` target and observed-SPKI retry state for
+    /// `app_instance_id` while leaving discovered mDNS pin-mismatch candidates intact for
+    /// follow-up discovery probes.
+    pub(super) fn clear_unverified_recovery(&self, app_instance_id: &str) {
+        crate::concurrency::lock(&self.peer_state).clear_unverified_recovery(app_instance_id);
+    }
+
+    /// Clears all provisional recovery caches (mDNS pin-mismatch cache, provisional `UNVERIFIED`
+    /// target, and observed-SPKI retry cache) after `app_instance_id` authenticates.
+    pub(super) fn clear_peer_recovery_state(&self, app_instance_id: &str) {
+        crate::concurrency::lock(&self.peer_state).clear_unverified_recovery(app_instance_id);
+        crate::concurrency::lock(&self.discovery_cache).clear_pin_mismatches(app_instance_id);
+    }
+
+    fn record_peer_exit_state(&self, app_instance_id: &str, exited_ws_session: Option<u64>) {
+        let aborted = crate::concurrency::lock(&self.peer_state)
+            .on_peer_exit(app_instance_id, exited_ws_session);
+        abort_handle(aborted);
+        crate::concurrency::lock(&self.discovery_cache).clear_pin_mismatches(app_instance_id);
     }
 
     /// Handles `event` under the device's lock, so events for that device run serially. The
@@ -360,6 +410,9 @@ impl SyncResolver {
             .await
             .map_err(|e| blocking_join_error("sync runtime info lookup failed", e))??
         else {
+            if matches!(event, SyncEvent::RemoveDevice { .. }) {
+                self.clear_peer(event.app_instance_id());
+            }
             return Ok(());
         };
         if self.is_self_runtime(&info) && !matches!(event, SyncEvent::RemoveDevice { .. }) {
@@ -390,7 +443,7 @@ impl SyncResolver {
                 // hosts stay empty).
                 self.forget_last_advertised(&info.app_instance_id);
                 self.refresh_sync_info(&info.app_instance_id, &info.host_info_list);
-                let final_state = self.resolve(&info, callback).await?;
+                let final_state = self.resolve_with_mode(&info, callback, true).await?;
                 if final_state == sync_state::DISCONNECTED {
                     callback.mark_reconnect_failure();
                 }
@@ -403,16 +456,34 @@ impl SyncResolver {
                 self.refresh_sync_info(app_instance_id, host_info_list);
             }
             SyncEvent::UpdateAllowSend { allow_send, .. } => {
-                self.sync_device_manager
-                    .update_allow_send(&info, *allow_send)?;
+                let mgr = self.sync_device_manager.clone();
+                let info_for_update = info.clone();
+                let allow_send = *allow_send;
+                tokio::task::spawn_blocking(move || {
+                    mgr.update_allow_send(&info_for_update, allow_send)
+                })
+                .await
+                .map_err(|e| blocking_join_error("update_allow_send worker failed", e))??;
             }
             SyncEvent::UpdateAllowReceive { allow_receive, .. } => {
-                self.sync_device_manager
-                    .update_allow_receive(&info, *allow_receive)?;
+                let mgr = self.sync_device_manager.clone();
+                let info_for_update = info.clone();
+                let allow_receive = *allow_receive;
+                tokio::task::spawn_blocking(move || {
+                    mgr.update_allow_receive(&info_for_update, allow_receive)
+                })
+                .await
+                .map_err(|e| blocking_join_error("update_allow_receive worker failed", e))??;
             }
             SyncEvent::UpdateNoteName { note_name, .. } => {
-                self.sync_device_manager
-                    .update_note_name(&info, note_name.clone())?;
+                let mgr = self.sync_device_manager.clone();
+                let info_for_update = info.clone();
+                let note_name = note_name.clone();
+                tokio::task::spawn_blocking(move || {
+                    mgr.update_note_name(&info_for_update, note_name)
+                })
+                .await
+                .map_err(|e| blocking_join_error("update_note_name worker failed", e))??;
             }
             // `completion` is dropped with the event, after this returns.
             SyncEvent::NotifyExit { .. } => {
@@ -436,13 +507,7 @@ impl SyncResolver {
                     } => {
                         // No heartbeat will come to clear this entry, so a graceful exit leaves
                         // nothing behind and a reconnect advertises again.
-                        self.cancel_ws_fallback(&info.app_instance_id);
-                        if let Some(exited_id) = record_exited_session {
-                            crate::concurrency::lock(&self.exited_ws_sessions)
-                                .record(info.app_instance_id.clone(), exited_id);
-                        }
-                        self.forget_advertised(&info.app_instance_id);
-                        self.clear_provisional_unverified_target(&info.app_instance_id);
+                        self.record_peer_exit_state(&info.app_instance_id, record_exited_session);
                         let mgr = self.sync_device_manager.clone();
                         let info_for_exit = info.clone();
                         tokio::task::spawn_blocking(move || mgr.mark_exit(&info_for_exit))
@@ -452,12 +517,7 @@ impl SyncResolver {
                 }
             }
             SyncEvent::RemoveDevice { .. } => {
-                self.cancel_ws_fallback(&info.app_instance_id);
-                crate::concurrency::lock(&self.exited_ws_sessions).remove(&info.app_instance_id);
-                crate::concurrency::lock(&self.v4_capable_peers).remove(&info.app_instance_id);
-                self.clear_discovered_pin_mismatches(&info.app_instance_id);
-                self.clear_provisional_unverified_target(&info.app_instance_id);
-                self.forget_advertised(&info.app_instance_id);
+                self.clear_peer(&info.app_instance_id);
                 self.sync_device_manager.remove_device(&info).await?;
             }
         }

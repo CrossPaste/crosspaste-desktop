@@ -37,6 +37,10 @@ impl AppHost {
         Ok(self.inner.current_settings()?.into())
     }
 
+    pub fn refresh_launch_at_login(&self) -> Result<SettingsSnapshot, CrossPasteError> {
+        Ok(self.inner.refresh_launch_at_login()?.into())
+    }
+
     pub fn update_settings(
         &self,
         patch: SettingsPatch,

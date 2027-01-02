@@ -9,7 +9,7 @@
 //! - Unpadded canonical Base64URL (`[A-Za-z0-9_-]`) for binary fields (`qid`, `s`, `k`, `t`).
 //! - Strict RFC 3986 percent-encoding (`%20`, never `+`-as-space).
 //! - Host list accepts only routable IPv4 / non-link-local IPv6 literals (rejects hostnames,
-//!   loopback, unspecified, multicast, and `fe80::/10`).
+//!   loopback, unspecified, multicast, `fe80::/10`, and IPv4-mapped / IPv4-compatible IPv6).
 //! - Future versions (`v > 1`) fail with [`QrUriDecodeError::UnsupportedVersion`] before checking
 //!   v1-specific parameters so scanners can show an explicit upgrade prompt.
 //! - [`QrPairingUriV1`]'s `Debug` implementation and [`redact_qr_uri`] always redact `s`.
@@ -509,7 +509,12 @@ fn parse_routable_ip(text: &str) -> Option<IpAddr> {
 fn is_non_routable_ipv6(v6: Ipv6Addr) -> bool {
     let seg0 = v6.segments()[0];
     let is_unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
-    v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_unicast_link_local
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_unicast_link_local
+        || v6.to_ipv4_mapped().is_some()
+        || v6.to_ipv4().is_some()
 }
 
 fn parse_canonical_positive_u32(s: &str) -> Option<u32> {
@@ -751,6 +756,11 @@ mod tests {
             "0.0.0.0",
             "169.254.1.2",
             "224.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+            "::ffff:192.168.1.42",
+            "::127.0.0.1",
             "not-an-ip",
             "fd7a:115c:a1e0::1",
             "100.80.1.2",
@@ -763,6 +773,56 @@ mod tests {
         assert_eq!(
             selected,
             vec!["192.168.1.42", "10.0.0.5", "100.80.1.2", "8.8.8.8"]
+        );
+    }
+
+    #[test]
+    fn rejects_ipv4_mapped_and_ipv4_compatible_ipv6_hosts_in_encode_and_decode() {
+        let rejected_hosts = [
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+            "::ffff:192.168.1.42",
+            "::ffff:7f00:1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::7f00:1",
+        ];
+
+        for host in rejected_hosts {
+            let uri = QrPairingUriV1 {
+                version: QR_URI_VERSION_V1,
+                app_instance_id: "acc-inst-001".into(),
+                port: 13129,
+                hosts: vec![host.into()],
+                qr_token_id: [1; 8],
+                qr_secret: encode_qr_secret(&[2; 16]),
+                sign_key_fingerprint: [3; 32],
+                tls_spki_sha256: None,
+                device_name: None,
+                platform: None,
+            };
+            assert_eq!(
+                encode(&uri),
+                Err(QrUriEncodeError::InvalidField("h")),
+                "encode should reject host {host}"
+            );
+
+            let raw = format!(
+                "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h={host}&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk"
+            );
+            assert_eq!(
+                decode(&raw),
+                Err(QrUriDecodeError::InvalidParameter("h")),
+                "decode should reject host {host}"
+            );
+        }
+
+        // Percent-encoded IPv4-mapped loopback must also be rejected.
+        let encoded_mapped = "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h=%3A%3Affff%3A127.0.0.1&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk";
+        assert_eq!(
+            decode(encoded_mapped),
+            Err(QrUriDecodeError::InvalidParameter("h"))
         );
     }
 

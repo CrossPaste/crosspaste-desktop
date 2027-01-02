@@ -327,6 +327,7 @@ public sealed class PasteActionController
                 onBeforeSendKeystroke?.Invoke();
                 if (!_keystrokeDispatcher.SendPasteShortcut(effectiveSpec))
                 {
+                    ShellLogger.Warn("PasteActionController", $"SendPasteShortcut failed for paste {firstId}; falling back to manual paste");
                     Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(firstId));
                     return;
                 }
@@ -395,10 +396,13 @@ public sealed class PasteActionController
             }
             catch (CrossPasteException error)
             {
-                Complete(token, cts, onComplete, new PasteDispatchResult.Failed(FfiErrorFormatter.Describe(error)));
+                var detail = FfiErrorFormatter.Describe(error);
+                ShellLogger.Warn("PasteActionController", $"Sequential paste failed: {detail}");
+                Complete(token, cts, onComplete, new PasteDispatchResult.Failed(detail));
             }
             catch (Exception ex)
             {
+                ShellLogger.Warn("PasteActionController", $"Sequential paste threw exception: {ex.Message}");
                 Complete(token, cts, onComplete, new PasteDispatchResult.Failed(ex.Message));
             }
         });

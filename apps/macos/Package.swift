@@ -33,6 +33,7 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("Security"),
+                .linkedFramework("ServiceManagement"),
                 .linkedFramework("SystemConfiguration"),
             ]
         ),
@@ -64,7 +65,10 @@ let package = Package(
             dependencies: ["CrossPasteCore"],
             path: "Sources/CrossPasteApp",
             linkerSettings: [
-                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
+                .unsafeFlags([
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
+                    "-Xlinker", "-dead_strip",
+                ]),
             ]
         ),
         .testTarget(

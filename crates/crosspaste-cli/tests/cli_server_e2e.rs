@@ -111,6 +111,7 @@ fn start_isolated_host_with_id(
             register_native_messaging_host: false,
             pasteboard,
             allow_storage_migration: false,
+            init_logging: false,
         },
     )
     .expect("ServiceHost should start with CliServer")
@@ -1797,4 +1798,715 @@ fn cli_binary_native_messaging_host_streams_state_consumes_extension_status_and_
         .unwrap();
     assert!(stopped.status.success());
     assert!(stopped.stdout.is_empty());
+}
+
+#[cfg(unix)]
+mod unix_pair_pty_tests {
+    use std::ffi::CStr;
+    use std::io::{Read, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use crosspaste_app::cli::CliEndpoint;
+    use crosspaste_app::cli::api::{
+        CLI_API_VERSION, CLI_ENDPOINT_FILE_NAME, CliMessageDto, CliPairCancelRequest,
+        CliPairSessionDto, CliPairSubmitResultDto, CliStatusDto,
+    };
+
+    struct PtyPair {
+        master: std::fs::File,
+        slave: OwnedFd,
+    }
+
+    static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+
+    fn open_pty_pair() -> PtyPair {
+        use std::os::fd::AsRawFd;
+        let _guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let master_fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master_fd >= 0, "posix_openpt failed");
+            let master = std::fs::File::from_raw_fd(master_fd);
+            assert_eq!(libc::grantpt(master.as_raw_fd()), 0, "grantpt failed");
+            assert_eq!(libc::unlockpt(master.as_raw_fd()), 0, "unlockpt failed");
+            let slave_name = libc::ptsname(master.as_raw_fd());
+            assert!(!slave_name.is_null(), "ptsname failed");
+            let slave_fd = libc::open(
+                CStr::from_ptr(slave_name).as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY,
+            );
+            assert!(slave_fd >= 0, "open(slave) failed");
+            let slave = OwnedFd::from_raw_fd(slave_fd);
+
+            for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                assert!(flags >= 0);
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC), 0);
+            }
+            let mflags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+            assert!(mflags >= 0);
+            assert_eq!(
+                libc::fcntl(master.as_raw_fd(), libc::F_SETFL, mflags | libc::O_NONBLOCK),
+                0
+            );
+
+            // Ensure baseline TTY starts with ECHO and ISIG enabled.
+            let mut tio = std::mem::MaybeUninit::<libc::termios>::zeroed();
+            assert_eq!(libc::tcgetattr(slave.as_raw_fd(), tio.as_mut_ptr()), 0);
+            let mut tio = tio.assume_init();
+            tio.c_lflag |= libc::ECHO | libc::ICANON | libc::ISIG;
+            assert_eq!(libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &tio), 0);
+
+            PtyPair { master, slave }
+        }
+    }
+
+    fn set_tty_echo(pty: &PtyPair, enabled: bool) {
+        use std::os::fd::AsRawFd;
+        let mut tio = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        assert_eq!(
+            unsafe { libc::tcgetattr(pty.slave.as_raw_fd(), tio.as_mut_ptr()) },
+            0,
+            "tcgetattr on PTY slave failed"
+        );
+        let mut tio = unsafe { tio.assume_init() };
+        if enabled {
+            tio.c_lflag |= libc::ECHO;
+        } else {
+            tio.c_lflag &= !libc::ECHO;
+        }
+        assert_eq!(
+            unsafe { libc::tcsetattr(pty.slave.as_raw_fd(), libc::TCSANOW, &tio) },
+            0,
+            "tcsetattr on PTY slave failed"
+        );
+    }
+
+    fn tty_echo_enabled(pty: &PtyPair) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut tio = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        // On Linux, `tcgetattr(slave)` stays valid while the parent holds the slave FD open.
+        // On macOS/BSD, exiting the session leader revokes the slave vnode (`EIO`), while
+        // `tcgetattr(master)` still reads the PTY line discipline's final termios flags.
+        let rc = unsafe { libc::tcgetattr(pty.slave.as_raw_fd(), tio.as_mut_ptr()) };
+        if rc != 0 {
+            let master_rc = unsafe { libc::tcgetattr(pty.master.as_raw_fd(), tio.as_mut_ptr()) };
+            assert_eq!(
+                master_rc,
+                0,
+                "tcgetattr failed on both PTY slave and master: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let tio = unsafe { tio.assume_init() };
+        (tio.c_lflag & libc::ECHO) != 0
+    }
+
+    fn drain_master(master: &mut std::fs::File, out: &mut String) {
+        let mut buf = [0u8; 512];
+        loop {
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn spawn_pair_on_pty(dir: &std::path::Path, pty: &PtyPair) -> std::process::Child {
+        let bin = env!("CARGO_BIN_EXE_crosspaste");
+        let stdin_fd = pty.slave.try_clone().unwrap();
+        let stdout_fd = pty.slave.try_clone().unwrap();
+        let stderr_fd = pty.slave.try_clone().unwrap();
+
+        let mut cmd = Command::new(bin);
+        cmd.env("CROSSPASTE_USER_DATA_DIR", dir)
+            .env("NO_COLOR", "1")
+            .args(["pair", "--target", "peer-1"])
+            .stdin(Stdio::from(stdin_fd))
+            .stdout(Stdio::from(stdout_fd))
+            .stderr(Stdio::from(stderr_fd));
+        // SAFETY: `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe and establish the PTY
+        // slave on fd 0 as the child's controlling terminal so `0x03` delivers real `SIGINT`.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0 as libc::c_int) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().expect("spawn crosspaste pair on PTY")
+    }
+
+    fn start_mock_pair_daemon(
+        rt: &tokio::runtime::Runtime,
+        dir: &std::path::Path,
+        session_id: &'static str,
+    ) -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let cancelled = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancelled_for_route = cancelled.clone();
+        let (port, task) = rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let app = axum::Router::new()
+                .route(
+                    "/cli/status",
+                    axum::routing::get(|| async {
+                        axum::Json(CliStatusDto {
+                            app_version: "3.0.0".into(),
+                            app_instance_id: "pty-test-daemon".into(),
+                            api_version: CLI_API_VERSION,
+                            port: 13129,
+                            pasteboard_listening: false,
+                            device_count: 0,
+                            paste_count: 0,
+                        })
+                    }),
+                )
+                .route(
+                    "/cli/pair/initiate",
+                    axum::routing::post(move || async move {
+                        axum::Json(CliPairSessionDto {
+                            session_id: session_id.to_owned(),
+                            app_instance_id: "peer-1".into(),
+                            device_name: "Peer Device".into(),
+                            credential_type: "V3_PIN".into(),
+                            peer_fingerprint: Some("ABCD-1234".into()),
+                            pin_expires_at: None,
+                        })
+                    }),
+                )
+                .route(
+                    "/cli/pair/cancel",
+                    axum::routing::post(
+                        move |axum::Json(req): axum::Json<CliPairCancelRequest>| {
+                            let cancelled = cancelled_for_route.clone();
+                            async move {
+                                cancelled.lock().unwrap().push(req.session_id);
+                                axum::Json(CliMessageDto {
+                                    message: "Cancelled.".into(),
+                                })
+                            }
+                        },
+                    ),
+                );
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (port, task)
+        });
+        let endpoint = CliEndpoint {
+            pid: i64::from(std::process::id()),
+            socket_path: format!("tcp://127.0.0.1:{port}"),
+            api_version: CLI_API_VERSION,
+            app_instance_id: "pty-test-daemon".into(),
+            auth_token: None,
+        };
+        std::fs::write(
+            dir.join(CLI_ENDPOINT_FILE_NAME),
+            serde_json::to_string(&endpoint).unwrap(),
+        )
+        .unwrap();
+        (cancelled, task)
+    }
+
+    fn wait_for_hidden_pin_prompt(pty: &mut PtyPair, output: &mut String) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            drain_master(&mut pty.master, output);
+            if output.contains("Enter the PIN (input hidden, q to cancel):")
+                && !tty_echo_enabled(pty)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "timed out waiting for hidden PIN prompt with ECHO disabled; echo={}, output={output:?}",
+            tty_echo_enabled(pty)
+        );
+    }
+
+    fn wait_for_child_exit(
+        child: &mut std::process::Child,
+        pty: &mut PtyPair,
+        output: &mut String,
+    ) -> std::process::ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            drain_master(&mut pty.master, output);
+            if let Some(status) = child.try_wait().unwrap() {
+                drain_master(&mut pty.master, output);
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("timed out waiting for crosspaste pair to exit; output={output:?}");
+    }
+
+    #[test]
+    fn unix_pair_ctrl_c_restores_tty_echo_cancels_session_and_exits_130() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (cancelled, server_task) = start_mock_pair_daemon(&rt, dir.path(), "sess-pty-sigint");
+
+        let mut pty = open_pty_pair();
+        assert!(tty_echo_enabled(&pty));
+
+        let mut child = spawn_pair_on_pty(dir.path(), &pty);
+        let mut output = String::new();
+        wait_for_hidden_pin_prompt(&mut pty, &mut output);
+
+        // Send Ctrl+C (ETX) through the PTY master to deliver real kernel SIGINT.
+        pty.master.write_all(&[0x03]).unwrap();
+        let status = wait_for_child_exit(&mut child, &mut pty, &mut output);
+
+        assert_eq!(
+            status.code(),
+            Some(130),
+            "expected exit code 130 on Ctrl+C, got {status:?}; output={output:?}"
+        );
+        assert!(
+            tty_echo_enabled(&pty),
+            "TTY ECHO must be restored after Ctrl+C during hidden PIN input"
+        );
+        assert!(
+            output.contains("Pairing cancelled."),
+            "expected cancellation notice in output: {output:?}"
+        );
+        assert_eq!(
+            cancelled.lock().unwrap().as_slice(),
+            &["sess-pty-sigint".to_owned()],
+            "CLI must cancel the remote pairing session on Ctrl+C"
+        );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn unix_pair_sigterm_restores_tty_echo_and_reraises_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_cancelled, server_task) = start_mock_pair_daemon(&rt, dir.path(), "sess-pty-sigterm");
+
+        let mut pty = open_pty_pair();
+        assert!(tty_echo_enabled(&pty));
+
+        let mut child = spawn_pair_on_pty(dir.path(), &pty);
+        let mut output = String::new();
+        wait_for_hidden_pin_prompt(&mut pty, &mut output);
+
+        let pid = child.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let status = wait_for_child_exit(&mut child, &mut pty, &mut output);
+
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "expected SIGTERM termination status, got {status:?}; output={output:?}"
+        );
+        assert!(
+            tty_echo_enabled(&pty),
+            "TTY ECHO must be restored after SIGTERM during hidden PIN input"
+        );
+
+        server_task.abort();
+    }
+
+    fn wait_for_prompt_count(pty: &mut PtyPair, output: &mut String, expected_count: usize) {
+        let needle = "Enter the PIN (input hidden, q to cancel):";
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            drain_master(&mut pty.master, output);
+            if output.matches(needle).count() >= expected_count && !tty_echo_enabled(pty) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "timed out waiting for {expected_count} hidden PIN prompt(s) with ECHO disabled; echo={}, output={output:?}",
+            tty_echo_enabled(pty)
+        );
+    }
+
+    fn start_retry_pair_daemon(
+        rt: &tokio::runtime::Runtime,
+        dir: &std::path::Path,
+        session_id: &'static str,
+        submit_entered: Arc<tokio::sync::Notify>,
+        submit_release: Arc<tokio::sync::Notify>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (port, task) = rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let app = axum::Router::new()
+                .route(
+                    "/cli/status",
+                    axum::routing::get(|| async {
+                        axum::Json(CliStatusDto {
+                            app_version: "3.0.0".into(),
+                            app_instance_id: "pty-retry-daemon".into(),
+                            api_version: CLI_API_VERSION,
+                            port: 13129,
+                            pasteboard_listening: false,
+                            device_count: 0,
+                            paste_count: 0,
+                        })
+                    }),
+                )
+                .route(
+                    "/cli/pair/initiate",
+                    axum::routing::post(move || async move {
+                        axum::Json(CliPairSessionDto {
+                            session_id: session_id.to_owned(),
+                            app_instance_id: "peer-1".into(),
+                            device_name: "Peer Device".into(),
+                            credential_type: "V3_PIN".into(),
+                            peer_fingerprint: Some("ABCD-1234".into()),
+                            pin_expires_at: None,
+                        })
+                    }),
+                )
+                .route(
+                    "/cli/pair/submit",
+                    axum::routing::post(move || {
+                        let submit_entered = submit_entered.clone();
+                        let submit_release = submit_release.clone();
+                        async move {
+                            submit_entered.notify_one();
+                            submit_release.notified().await;
+                            axum::Json(CliPairSubmitResultDto {
+                                paired: false,
+                                retryable: true,
+                                message: "Incorrect PIN. Try again.".into(),
+                            })
+                        }
+                    }),
+                );
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (port, task)
+        });
+        let endpoint = CliEndpoint {
+            pid: i64::from(std::process::id()),
+            socket_path: format!("tcp://127.0.0.1:{port}"),
+            api_version: CLI_API_VERSION,
+            app_instance_id: "pty-retry-daemon".into(),
+            auth_token: None,
+        };
+        std::fs::write(
+            dir.join(CLI_ENDPOINT_FILE_NAME),
+            serde_json::to_string(&endpoint).unwrap(),
+        )
+        .unwrap();
+        task
+    }
+
+    #[test]
+    fn unix_pair_sigterm_during_retry_restores_current_prompt_echo_state() {
+        for (initial_echo, retry_echo, session_id) in [
+            (false, true, "sess-pty-retry-off-to-on"),
+            (true, false, "sess-pty-retry-on-to-off"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let submit_entered = Arc::new(tokio::sync::Notify::new());
+            let submit_release = Arc::new(tokio::sync::Notify::new());
+            let server_task = start_retry_pair_daemon(
+                &rt,
+                dir.path(),
+                session_id,
+                submit_entered.clone(),
+                submit_release.clone(),
+            );
+
+            let mut pty = open_pty_pair();
+            set_tty_echo(&pty, initial_echo);
+            assert_eq!(tty_echo_enabled(&pty), initial_echo);
+
+            let mut child = spawn_pair_on_pty(dir.path(), &pty);
+            let mut output = String::new();
+            wait_for_prompt_count(&mut pty, &mut output, 1);
+
+            // Submit a 6-digit PIN and pause inside `/cli/pair/submit` so we can deterministically
+            // flip the TTY ECHO bit before the retry prompt starts.
+            pty.master.write_all(b"111111\n").unwrap();
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), submit_entered.notified())
+                    .await
+                    .expect("expected first PIN attempt to reach /cli/pair/submit");
+            });
+
+            set_tty_echo(&pty, retry_echo);
+            assert_eq!(tty_echo_enabled(&pty), retry_echo);
+            submit_release.notify_one();
+
+            // Wait for the retry prompt (and for the CLI to have entered `read_line_no_echo_tty`
+            // with ECHO cleared). When `retry_echo` is false, wait briefly after the prompt text
+            // appears so `sigaction` installation completes before sending `SIGTERM`.
+            wait_for_prompt_count(&mut pty, &mut output, 2);
+            if !retry_echo {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            let pid = child.id() as libc::pid_t;
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            let status = wait_for_child_exit(&mut child, &mut pty, &mut output);
+
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGTERM),
+                "case ({initial_echo} -> {retry_echo}): expected SIGTERM, got {status:?}; output={output:?}"
+            );
+            assert_eq!(
+                tty_echo_enabled(&pty),
+                retry_echo,
+                "case ({initial_echo} -> {retry_echo}): SIGTERM during retry must restore the second prompt's ECHO state"
+            );
+
+            server_task.abort();
+        }
+    }
+}
+
+#[test]
+fn cli_history_reports_tagged_by_paste_id_and_edit_uses_unified_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
+    let endpoint = read_endpoint_file(&dir.path().join(CLI_ENDPOINT_FILE_NAME)).unwrap();
+    let client = CliClient::new(endpoint);
+
+    let app = host.app().unwrap();
+    let dao = app.paste_dao().clone();
+    let paste_service = app.paste_service().clone();
+
+    let insert = |item: PasteItem, create_time: i64| -> (i64, String) {
+        let hash = item.hash().to_owned();
+        let id = dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "cli-e2e-instance".into(),
+                    paste_type: item.paste_type().code,
+                    paste_appear_item: Some(item.clone()),
+                    paste_collection: PasteCollection::default(),
+                    hash: hash.clone(),
+                    size: item.size(),
+                    create_time,
+                    paste_state: paste_state::LOADED,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        (id, hash)
+    };
+
+    // Paste #1 is untagged; paste #2 gets tag #1 (paste_id != tag_id guards against key confusion).
+    let (untagged_id, _) = insert(
+        PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "first untagged".into(),
+            None,
+        )),
+        1_000,
+    );
+    let (tagged_id, _) = insert(
+        PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "second tagged".into(),
+            None,
+        )),
+        2_000,
+    );
+    let tag = paste_service.create_tag_with_default_color("Pin").unwrap();
+    paste_service.toggle_paste_tag(tagged_id, tag.id).unwrap();
+
+    let (color_id, color_hash) = insert(
+        PasteItem::Color(create::color(Vec::new(), 0xFFFF_0000_u32 as i32, None)),
+        3_000,
+    );
+    let (html_id, html_hash) = insert(
+        PasteItem::Html(create::html(
+            vec!["text/html".into()],
+            "<p>before</p>".into(),
+            None,
+        )),
+        4_000,
+    );
+    let (rtf_id, rtf_hash) = insert(
+        PasteItem::Rtf(create::rtf(
+            vec!["text/rtf".into()],
+            r"{\rtf1 before}".into(),
+            None,
+        )),
+        5_000,
+    );
+    let mut url_extra = serde_json::Map::new();
+    url_extra.insert("title".into(), serde_json::json!("Old Title"));
+    let (url_id, url_hash) = insert(
+        PasteItem::Url(create::url(
+            vec!["application/x-java-url".into()],
+            "https://old.example.com",
+            Some(url_extra),
+        )),
+        6_000,
+    );
+
+    host.block_on(async {
+        let history: CliPasteListDto = client
+            .get_json("/cli/history?limit=10", None)
+            .await
+            .unwrap();
+        let untagged_row = history
+            .items
+            .iter()
+            .find(|row| row.id == untagged_id)
+            .expect("untagged row in history");
+        let tagged_row = history
+            .items
+            .iter()
+            .find(|row| row.id == tagged_id)
+            .expect("tagged row in history");
+        assert!(
+            !untagged_row.tagged,
+            "untagged paste #1 must not be marked tagged"
+        );
+        assert!(tagged_row.tagged, "tagged paste #2 must be marked tagged");
+
+        // CLI tag creation preserves non-blank whitespace verbatim so history tag filter round-trips.
+        let spaced_body = serde_json::to_string(&CliTagCreateRequest {
+            name: " Spaced ".into(),
+        })
+        .unwrap();
+        let spaced_tag: CliTagDto = client
+            .post_json("/cli/tags", &spaced_body, None)
+            .await
+            .unwrap();
+        assert_eq!(spaced_tag.name, " Spaced ");
+        paste_service
+            .toggle_paste_tag(tagged_id, spaced_tag.id)
+            .unwrap();
+        let spaced_history: CliPasteListDto = client
+            .get_json("/cli/history?tag=%20Spaced%20", None)
+            .await
+            .unwrap();
+        assert_eq!(spaced_history.items.len(), 1);
+        assert_eq!(spaced_history.items[0].id, tagged_id);
+
+        // Color edit accepts CSS rgb() via shared color_parser::to_color and rejects invalid color.
+        let color_ok = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "rgb(0, 128, 255)".into(),
+            expected_hash: color_hash,
+        })
+        .unwrap();
+        let _: CliMessageDto = client
+            .put_json(&format!("/cli/paste/{color_id}"), &color_ok, None)
+            .await
+            .unwrap();
+        let color_detail: CliPasteDetailDto = client
+            .get_json(&format!("/cli/paste/{color_id}?includeRaw=true"), None)
+            .await
+            .unwrap();
+        assert_eq!(color_detail.raw_content.as_deref(), Some("#0080FFFF"));
+
+        let color_bad = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "#GGGGGG".into(),
+            expected_hash: color_detail.hash,
+        })
+        .unwrap();
+        let err = client
+            .put_json::<CliMessageDto>(&format!("/cli/paste/{color_id}"), &color_bad, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliClientError::Http { status: 400, .. }));
+
+        // HTML without extractable text and non-RTF content are rejected with 400.
+        let html_bad = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "<div><span>   </span></div>".into(),
+            expected_hash: html_hash.clone(),
+        })
+        .unwrap();
+        let err = client
+            .put_json::<CliMessageDto>(&format!("/cli/paste/{html_id}"), &html_bad, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliClientError::Http { status: 400, .. }));
+
+        let rtf_bad = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "plain text not rtf".into(),
+            expected_hash: rtf_hash,
+        })
+        .unwrap();
+        let err = client
+            .put_json::<CliMessageDto>(&format!("/cli/paste/{rtf_id}"), &rtf_bad, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliClientError::Http { status: 400, .. }));
+
+        // URL edit rejects unsafe schemes and clears stale OpenGraph title on change.
+        let url_bad = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "javascript:alert(1)".into(),
+            expected_hash: url_hash.clone(),
+        })
+        .unwrap();
+        let err = client
+            .put_json::<CliMessageDto>(&format!("/cli/paste/{url_id}"), &url_bad, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliClientError::Http { status: 400, .. }));
+
+        let url_ok = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "https://new.example.com/updated".into(),
+            expected_hash: url_hash,
+        })
+        .unwrap();
+        let _: CliMessageDto = client
+            .put_json(&format!("/cli/paste/{url_id}"), &url_ok, None)
+            .await
+            .unwrap();
+    });
+
+    let updated_url = dao.get_loaded_paste_data(url_id).unwrap().unwrap();
+    match updated_url.paste_appear_item.as_ref().unwrap() {
+        PasteItem::Url(u) => {
+            assert_eq!(u.url, "https://new.example.com/updated");
+            assert!(
+                u.title().is_none(),
+                "stale page title must be cleared on URL change"
+            );
+        }
+        other => panic!("expected URL item, got {other:?}"),
+    }
+
+    host.shutdown();
 }

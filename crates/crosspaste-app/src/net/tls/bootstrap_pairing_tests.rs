@@ -3547,11 +3547,11 @@ async fn discovery_hint_pin_mismatch_recovers_port_changed_peer_without_unauthen
 
     let recorded = peer_a
         .sync_resolver
-        .refresh_discovered_peer(DiscoveryHint {
-            peer: PEER_B_ID.to_owned(),
-            port: rotated_port,
-            addresses: vec![LOOPBACK.parse().unwrap()],
-        })
+        .refresh_discovered_peer(DiscoveryHint::mdns(
+            PEER_B_ID.to_owned(),
+            rotated_port,
+            vec![LOOPBACK.parse().unwrap()],
+        ))
         .await;
     assert!(
         recorded,
@@ -3616,11 +3616,11 @@ async fn discovery_hint_pin_mismatch_recovers_port_changed_peer_without_unauthen
 
     let recorded_reinstall = peer_a
         .sync_resolver
-        .refresh_discovered_peer(DiscoveryHint {
-            peer: PEER_B_ID.to_owned(),
-            port: reinstalled_port,
-            addresses: vec![LOOPBACK.parse().unwrap()],
-        })
+        .refresh_discovered_peer(DiscoveryHint::mdns(
+            PEER_B_ID.to_owned(),
+            reinstalled_port,
+            vec![LOOPBACK.parse().unwrap()],
+        ))
         .await;
     assert!(recorded_reinstall);
     assert_eq!(
@@ -4038,11 +4038,11 @@ async fn pin_rotation_on_discovery_port_retains_candidate_across_transient_first
     assert!(
         peer_a
             .sync_resolver
-            .refresh_discovered_peer(DiscoveryHint {
-                peer: PEER_B_ID.to_owned(),
-                port: rotated_port,
-                addresses: vec![LOOPBACK.parse().unwrap()],
-            })
+            .refresh_discovered_peer(DiscoveryHint::mdns(
+                PEER_B_ID.to_owned(),
+                rotated_port,
+                vec![LOOPBACK.parse().unwrap()],
+            ))
             .await
     );
 
@@ -4140,11 +4140,11 @@ async fn cli_initiate_by_address_prefers_explicit_target_over_provisional_unveri
     assert!(
         peer_a
             .sync_resolver
-            .refresh_discovered_peer(DiscoveryHint {
-                peer: PEER_B_ID.to_owned(),
-                port: peer_b_provisional.port,
-                addresses: vec![LOOPBACK.parse().unwrap()],
-            })
+            .refresh_discovered_peer(DiscoveryHint::mdns(
+                PEER_B_ID.to_owned(),
+                peer_b_provisional.port,
+                vec![LOOPBACK.parse().unwrap()],
+            ))
             .await
     );
     assert!(peer_a.sync_manager.refresh_one(PEER_B_ID).await);
@@ -4262,4 +4262,1181 @@ async fn cli_initiate_by_address_prefers_explicit_target_over_provisional_unveri
     peer_a.stop().await;
     peer_b_provisional.stop().await;
     peer_b_explicit.stop().await;
+}
+
+/// Regression test for P1-2 (part 1): an unauthenticated inbound `GET /sync/telnet` header
+/// pointing at an attacker-controlled TLS endpoint returning `DECRYPT_FAIL` must NEVER move an
+/// offline Protocol v4 peer into `UNVERIFIED` or hijack `provisional_unverified_targets`, while a
+/// legitimate rotated peer carrying the real ECDH key can still recover via ECDH rotation.
+#[tokio::test]
+async fn unauthenticated_telnet_header_cannot_hijack_offline_v4_peer_but_allows_ecdh_rotation() {
+    use crosspaste_core::net::sync_info_header;
+
+    use crate::sync::sync_event::DiscoveryHint;
+
+    const PEER_A_ID: &str = "p4-telnet-z-client";
+    const PEER_B_ID: &str = "p4-telnet-a-server";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let keys_b = Arc::new(SecureKeyPair::generate());
+    let tls_b_old = Arc::new(TlsIdentity::generate());
+    let peer_b_old =
+        Step6Peer::start_with_identity(PEER_B_ID, true, keys_b.clone(), tls_b_old.clone(), None)
+            .await;
+    let stale_port = peer_b_old.port;
+
+    peer_a
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_B_ID,
+            &keys_b.crypt_public_key_bytes(),
+            tls_b_old.spki_sha256(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&peer_b_old.sync_info_for_peer(), None)
+        .unwrap();
+    peer_b_old.stop().await;
+
+    // Attacker claims PEER_B_ID with fresh keys/cert (returns DECRYPT_FAIL on bootstrap).
+    let attacker_b = Step6Peer::start(PEER_B_ID, true).await;
+    assert_ne!(attacker_b.port, stale_port);
+
+    peer_a.sync_manager.start();
+    wait_until(|| peer_a.sync_manager.get_sync_handler(PEER_B_ID).is_some()).await;
+
+    // 1. Send a forged unauthenticated HTTP `GET /sync/telnet` carrying attacker_b's SyncInfo,
+    //    and wait for the background discovery probe to finish executing before asserting state.
+    let encoded_attacker = sync_info_header::encode(&attacker_b.sync_info_for_peer()).unwrap();
+    let plain_http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = plain_http
+        .get(peer_a.endpoint().url("sync/telnet"))
+        .header(HEADER_APP_INSTANCE_ID, PEER_B_ID)
+        .header(sync_info_header::HEADER, encoded_attacker)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    // Wait until the discovery loop has picked up and finished probing `attacker_b`.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_until(|| !peer_a.sync_resolver.is_discovery_in_flight(PEER_B_ID)).await;
+
+    // Direct TelnetHeader hint (on a distinct attacker port) must also return false (never
+    // cached as a provisional pin mismatch).
+    let attacker_b_2 = Step6Peer::start(PEER_B_ID, true).await;
+    assert!(
+        !peer_a
+            .sync_resolver
+            .refresh_discovered_peer(DiscoveryHint::telnet_header(
+                PEER_B_ID.to_owned(),
+                attacker_b_2.port,
+                vec![LOOPBACK.parse().unwrap()],
+            ))
+            .await
+    );
+    attacker_b_2.stop().await;
+
+    // ForceResolve must remain DISCONNECTED, with zero provisional target hijack and intact DB/pin.
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, true).await,
+        sync_state::DISCONNECTED
+    );
+    let row_after_attack = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_after_attack.connect_state, sync_state::DISCONNECTED);
+    assert_eq!(row_after_attack.port, i32::from(stale_port));
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .provisional_unverified_endpoint(PEER_B_ID),
+        None
+    );
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_B_ID),
+        Some(*tls_b_old.spki_sha256())
+    );
+
+    // 2. Contrast: legitimate peer_b with the real shared ECDH key and a rotated TLS cert on a new
+    //    port sending `GET /sync/telnet` still self-heals via ECDH-authenticated `Rotated`.
+    let tls_b_rotated = Arc::new(TlsIdentity::generate());
+    let peer_b_rotated = Step6Peer::start_with_identity(
+        PEER_B_ID,
+        true,
+        keys_b.clone(),
+        tls_b_rotated.clone(),
+        None,
+    )
+    .await;
+    let rotated_port = peer_b_rotated.port;
+    assert_ne!(rotated_port, stale_port);
+    assert_ne!(rotated_port, attacker_b.port);
+    peer_b_rotated
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_a.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+
+    let encoded_rotated = sync_info_header::encode(&peer_b_rotated.sync_info_for_peer()).unwrap();
+    let resp = plain_http
+        .get(peer_a.endpoint().url("sync/telnet"))
+        .header(HEADER_APP_INSTANCE_ID, PEER_B_ID)
+        .header(sync_info_header::HEADER, encoded_rotated)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    wait_until(|| {
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .is_some_and(|row| {
+                row.connect_state == sync_state::CONNECTED && row.port == i32::from(rotated_port)
+            })
+            && pinned_spki(&peer_a.secure_store, PEER_B_ID) == Some(*tls_b_rotated.spki_sha256())
+    })
+    .await;
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .provisional_unverified_endpoint(PEER_B_ID),
+        None
+    );
+
+    peer_a.sync_manager.stop();
+    peer_a.stop().await;
+    attacker_b.stop().await;
+    peer_b_rotated.stop().await;
+}
+
+/// Regression test for P2-2: a single-address `UNVERIFIED` ratcheted Protocol v4 peer must
+/// self-heal via ECDH certificate rotation on `current_target` once old keys are restored:
+/// 1. When keys are restored under the SAME certificate, Refresh (`ForceResolve`) rotates the pin.
+/// 2. When a transient MITM leaves and the real rotated peer returns with a DIFFERENT certificate
+///    on the same address, even a background poll (`Resolve`) auto-heals to `CONNECTED`.
+#[tokio::test]
+async fn single_address_unverified_v4_peer_auto_heals_via_ecdh_rotation_on_refresh_and_poll() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    const PEER_A_ID: &str = "p4-heal-z-client";
+    const PEER_B_ID: &str = "p4-heal-a-server";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let keys_b = Arc::new(SecureKeyPair::generate());
+    let tls_b_orig = Arc::new(TlsIdentity::generate());
+    let peer_b_orig = Step6Peer::start_with_options(
+        PEER_B_ID,
+        true,
+        true,
+        keys_b.clone(),
+        tls_b_orig.clone(),
+        None,
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+    )
+    .await
+    .unwrap();
+    let fixed_port = peer_b_orig.port;
+    let fixed_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), fixed_port);
+
+    peer_a
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_B_ID,
+            &keys_b.crypt_public_key_bytes(),
+            tls_b_orig.spki_sha256(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    let mut single_addr_info = peer_b_orig.sync_info_for_peer();
+    single_addr_info.endpoint_info.port = i32::from(fixed_port);
+    single_addr_info.endpoint_info.host_info_list = vec![HostInfo {
+        network_prefix_length: 8,
+        host_address: LOOPBACK.to_owned(),
+        last_seen: 100,
+    }];
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&single_addr_info, None)
+        .unwrap();
+    peer_b_orig.stop().await;
+
+    // Subcase 1: Wiped peer on the exact same address/port with `tls_b_wiped` puts A into UNVERIFIED.
+    let tls_b_wiped = Arc::new(TlsIdentity::generate());
+    let peer_b_wiped = Step6Peer::start_with_options(
+        PEER_B_ID,
+        true,
+        true,
+        Arc::new(SecureKeyPair::generate()),
+        tls_b_wiped.clone(),
+        None,
+        Some(fixed_addr),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, true).await,
+        sync_state::UNVERIFIED
+    );
+    // Background poll with unchanged wiped peer stays UNVERIFIED.
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, false).await,
+        sync_state::UNVERIFIED
+    );
+    peer_b_wiped.stop().await;
+
+    // Peer B restores its old `keys_b` backup while keeping the SAME TLS certificate `tls_b_wiped`.
+    let peer_b_restored_same_cert = Step6Peer::start_with_options(
+        PEER_B_ID,
+        true,
+        true,
+        keys_b.clone(),
+        tls_b_wiped.clone(),
+        None,
+        Some(fixed_addr),
+    )
+    .await
+    .unwrap();
+    peer_b_restored_same_cert
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_a.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+
+    // Refresh (`ForceResolve`) retries ECDH rotation on `current_target` and heals to CONNECTED!
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, true).await,
+        sync_state::CONNECTED
+    );
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_B_ID),
+        Some(*tls_b_wiped.spki_sha256())
+    );
+    wait_until(|| {
+        peer_a.ws_sessions.is_connected(PEER_B_ID)
+            && peer_a.ws_sessions.is_session_tls(PEER_B_ID) == Some(true)
+    })
+    .await;
+    peer_b_restored_same_cert.stop().await;
+    wait_until(|| !peer_a.ws_sessions.is_connected(PEER_B_ID)).await;
+
+    // Subcase 2: Transient MITM injects DECRYPT_FAIL on the same address/port -> UNVERIFIED, then
+    // disappears and the authentic peer with a DIFFERENT rotated cert `tls_b_new` takes its place.
+    // A regular background poll (`Resolve`, force_resolve = false) detects the SPKI change and
+    // auto-heals to CONNECTED without needing manual Refresh!
+    let mut disconnected = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    disconnected.connect_state = sync_state::DISCONNECTED;
+    peer_a
+        .sync_runtime_dao
+        .update_connect_info(&disconnected)
+        .unwrap();
+
+    let tls_mitm = Arc::new(TlsIdentity::generate());
+    let mitm_server = Step6Peer::start_with_options(
+        PEER_B_ID,
+        true,
+        true,
+        Arc::new(SecureKeyPair::generate()),
+        tls_mitm.clone(),
+        None,
+        Some(fixed_addr),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, true).await,
+        sync_state::UNVERIFIED
+    );
+    mitm_server.stop().await;
+
+    let tls_b_new = Arc::new(TlsIdentity::generate());
+    let peer_b_rotated = Step6Peer::start_with_options(
+        PEER_B_ID,
+        true,
+        true,
+        keys_b.clone(),
+        tls_b_new.clone(),
+        None,
+        Some(fixed_addr),
+    )
+    .await
+    .unwrap();
+    peer_b_rotated
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_a.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, false).await,
+        sync_state::CONNECTED
+    );
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_B_ID),
+        Some(*tls_b_new.spki_sha256())
+    );
+    wait_until(|| {
+        peer_a.ws_sessions.is_connected(PEER_B_ID)
+            && peer_a.ws_sessions.is_session_tls(PEER_B_ID) == Some(true)
+    })
+    .await;
+
+    peer_a.stop().await;
+    peer_b_rotated.stop().await;
+}
+
+/// Regression test for P1-1: unauthenticated manual add spoofing a paired `appInstanceId` must
+/// never overwrite a Protocol v4 peer's persisted endpoint/metadata or disrupt its live session,
+/// and must never revoke a legacy v3 peer's `CryptPublicKey` on `DECRYPT_FAIL`.
+#[tokio::test]
+async fn unauthenticated_manual_add_spoofing_paired_id_preserves_v4_endpoint_and_v3_key() {
+    use crate::sync::sync_manager::{ManualPairedOutcome, ManualPairedTargetMode};
+
+    const PEER_A_ID: &str = "p4-spoof-z-client";
+    const PEER_V4_ID: &str = "p4-spoof-v4-peer";
+    const PEER_V3_ID: &str = "p4-spoof-v3-peer";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let real_v4 = Step6Peer::start(PEER_V4_ID, true).await;
+    let spoof_v4 = Step6Peer::start(PEER_V4_ID, true).await;
+    let real_v3 = Step6Peer::start(PEER_V3_ID, false).await;
+    let spoof_v3 = Step6Peer::start(PEER_V3_ID, false).await;
+
+    // 1. Pair & connect A <-> real_v4 (Protocol v4 mTLS).
+    peer_a
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_V4_ID,
+            &real_v4
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &real_v4.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    real_v4
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_a.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&real_v4.sync_info_for_peer(), None)
+        .unwrap();
+
+    // 2. Pair A <-> real_v3 (legacy plaintext v3, min_transport_version = 3).
+    peer_a
+        .secure_store
+        .save_crypt_public_key(
+            PEER_V3_ID,
+            &real_v3
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+    real_v3
+        .secure_store
+        .save_crypt_public_key(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&real_v3.sync_info_for_peer(), None)
+        .unwrap();
+
+    peer_a.sync_manager.start();
+    wait_until(|| {
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_V4_ID)
+            .unwrap()
+            .is_some_and(|row| row.connect_state == sync_state::CONNECTED)
+            && peer_a
+                .sync_runtime_dao
+                .get_sync_runtime_info(PEER_V3_ID)
+                .unwrap()
+                .is_some_and(|row| row.connect_state == sync_state::CONNECTED)
+            && peer_a.ws_sessions.is_connected(PEER_V4_ID)
+    })
+    .await;
+
+    let v4_before = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_V4_ID)
+        .unwrap()
+        .unwrap();
+    let v3_before = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_V3_ID)
+        .unwrap()
+        .unwrap();
+
+    // 3. Spoofed manual add against CONNECTED v4 peer must fail auth without touching DB or WS.
+    let mut forged_v4_info = spoof_v4.sync_info_for_peer();
+    forged_v4_info.endpoint_info.device_name = "PoisonedV4".into();
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .reconcile_paired_manual_endpoint(
+                &forged_v4_info,
+                &spoof_v4.endpoint(),
+                ManualPairedTargetMode::AddOrReconnect,
+            )
+            .await,
+        ManualPairedOutcome::AuthenticationFailed
+    );
+    let v4_after = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_V4_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(v4_after.port, v4_before.port);
+    assert_eq!(v4_after.device_name, v4_before.device_name);
+    assert_eq!(v4_after.connect_state, sync_state::CONNECTED);
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_V4_ID),
+        Some(real_v4.spki())
+    );
+    assert!(peer_a.ws_sessions.is_connected(PEER_V4_ID));
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .provisional_unverified_endpoint(PEER_V4_ID),
+        None
+    );
+
+    // 4. Spoofed manual add against DISCONNECTED v3 peer returning DECRYPT_FAIL must NEVER delete
+    //    `CryptPublicKey` or overwrite persisted endpoint/metadata — under BOTH AddOrReconnect
+    //    and ExplicitRepair!
+    real_v3.stop().await;
+    peer_a.sync_manager.refresh(&[PEER_V3_ID.to_owned()]).await;
+    wait_until(|| {
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_V3_ID)
+            .unwrap()
+            .is_some_and(|row| row.connect_state == sync_state::DISCONNECTED)
+    })
+    .await;
+
+    let mut forged_v3_info = spoof_v3.sync_info_for_peer();
+    forged_v3_info.endpoint_info.device_name = "PoisonedV3".into();
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .reconcile_paired_manual_endpoint(
+                &forged_v3_info,
+                &spoof_v3.endpoint(),
+                ManualPairedTargetMode::AddOrReconnect,
+            )
+            .await,
+        ManualPairedOutcome::AuthenticationFailed
+    );
+    assert!(
+        peer_a
+            .secure_store
+            .exist_crypt_public_key(PEER_V3_ID)
+            .unwrap(),
+        "AddOrReconnect against spoofed v3 peer must never revoke CryptPublicKey"
+    );
+    let v3_after_add = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_V3_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(v3_after_add.port, v3_before.port);
+    assert_eq!(v3_after_add.device_name, v3_before.device_name);
+    assert_eq!(v3_after_add.connect_state, sync_state::DISCONNECTED);
+
+    // Even under ExplicitRepair, staging provisional target and polling UNVERIFIED must still
+    // preserve SQLite port/deviceName AND CryptPublicKey without revoking the key on DECRYPT_FAIL.
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .reconcile_paired_manual_endpoint(
+                &forged_v3_info,
+                &spoof_v3.endpoint(),
+                ManualPairedTargetMode::ExplicitRepair,
+            )
+            .await,
+        ManualPairedOutcome::ProvisionalRepairReady
+    );
+    assert_eq!(
+        peer_a.resolve_peer(PEER_V3_ID, false).await,
+        sync_state::UNVERIFIED
+    );
+    assert!(
+        peer_a
+            .secure_store
+            .exist_crypt_public_key(PEER_V3_ID)
+            .unwrap(),
+        "ExplicitRepair provisional v3 poll must never revoke CryptPublicKey"
+    );
+    let v3_after_repair = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_V3_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(v3_after_repair.port, v3_before.port);
+    assert_eq!(v3_after_repair.device_name, v3_before.device_name);
+
+    peer_a.sync_manager.stop();
+    peer_a.stop().await;
+    real_v4.stop().await;
+    spoof_v4.stop().await;
+    spoof_v3.stop().await;
+}
+
+/// Regression test for Codex P1 #2: when `SecureStore` holds a paired key without a
+/// `SyncRuntimeInfo` row (e.g. pairing completed without nearby discovery or a
+/// `crosspaste-sync-info` header), an authenticated manual add must recreate the runtime row and
+/// connect, while an unauthenticated spoof must still be rejected without inserting any row.
+#[tokio::test]
+async fn manual_add_recovers_missing_runtime_row_for_authenticated_paired_key_and_rejects_spoof() {
+    use crate::sync::sync_manager::{ManualPairedOutcome, ManualPairedTargetMode};
+
+    const PEER_A_ID: &str = "p4-orphan-z-client";
+    const PEER_B_ID: &str = "p4-orphan-a-server";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let real_b = Step6Peer::start(PEER_B_ID, true).await;
+    let spoof_b = Step6Peer::start(PEER_B_ID, true).await;
+
+    // Seed pairing keys + pins WITHOUT inserting a SyncRuntimeInfo row on peer_a.
+    peer_a
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_B_ID,
+            &real_b
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &real_b.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    real_b
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_a.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    assert!(
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .is_none()
+    );
+
+    // 1. Spoofed server must fail authentication and NEVER insert a row.
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .reconcile_paired_manual_endpoint(
+                &spoof_b.sync_info_for_peer(),
+                &spoof_b.endpoint(),
+                ManualPairedTargetMode::AddOrReconnect,
+            )
+            .await,
+        ManualPairedOutcome::AuthenticationFailed
+    );
+    assert!(
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Authentic real_b proves key possession over pinned mTLS and recreates the row as CONNECTED.
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .reconcile_paired_manual_endpoint(
+                &real_b.sync_info_for_peer(),
+                &real_b.endpoint(),
+                ManualPairedTargetMode::AddOrReconnect,
+            )
+            .await,
+        ManualPairedOutcome::AuthenticatedConnected
+    );
+    let recovered = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .expect("authenticated manual add must recreate missing SyncRuntimeInfo row");
+    assert_eq!(recovered.connect_state, sync_state::CONNECTED);
+    assert_eq!(recovered.port, i32::from(real_b.port));
+    assert_eq!(recovered.connect_host_address.as_deref(), Some(LOOPBACK));
+
+    // 3. Legacy v3 orphaned key with tampered unauthenticated initial SyncInfo (e.g. forged
+    //    `platform = ChromeExtension` and `device_name`): endpoint proof succeeds, so the row is
+    //    recreated with ONLY the verified endpoint + neutral placeholder metadata — NEVER the
+    //    tampered unauthenticated fields.
+    const PEER_V3_ORPHAN_ID: &str = "v3-orphan-a-server";
+    let real_v3 = Step6Peer::start(PEER_V3_ORPHAN_ID, false).await;
+    peer_a
+        .secure_store
+        .save_crypt_public_key(
+            PEER_V3_ORPHAN_ID,
+            &real_v3
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+    real_v3
+        .secure_store
+        .save_crypt_public_key(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+    let mut tampered_v3_sync_info = real_v3.sync_info_for_peer();
+    tampered_v3_sync_info.app_info.app_version = "9.9.9-evil".into();
+    tampered_v3_sync_info.app_info.user_name = "evil-user".into();
+    tampered_v3_sync_info.endpoint_info.device_id = "forged-device-id".into();
+    tampered_v3_sync_info.endpoint_info.device_name = "TamperedName".into();
+    tampered_v3_sync_info.endpoint_info.platform = Platform {
+        name: Platform::CHROME_EXTENSION.to_owned(),
+        arch: "wasm".into(),
+        bit_mode: 32,
+        version: "0".into(),
+    };
+
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .reconcile_paired_manual_endpoint(
+                &tampered_v3_sync_info,
+                &real_v3.endpoint(),
+                ManualPairedTargetMode::AddOrReconnect,
+            )
+            .await,
+        ManualPairedOutcome::AuthenticatedConnected
+    );
+    let recovered_v3 = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_V3_ORPHAN_ID)
+        .unwrap()
+        .expect("verified v3 manual add must recreate missing SyncRuntimeInfo row");
+    assert_eq!(recovered_v3.connect_state, sync_state::CONNECTED);
+    assert_eq!(recovered_v3.port, i32::from(real_v3.port));
+    assert_eq!(recovered_v3.connect_host_address.as_deref(), Some(LOOPBACK));
+    assert_eq!(recovered_v3.platform.name, Platform::UNKNOWN_OS);
+    assert!(!recovered_v3.platform.is_extension());
+    assert_eq!(recovered_v3.device_name, PEER_V3_ORPHAN_ID);
+    assert_eq!(recovered_v3.device_id, "Unknown");
+    assert!(recovered_v3.app_version.is_empty());
+    assert!(recovered_v3.user_name.is_empty());
+
+    peer_a.stop().await;
+    real_b.stop().await;
+    spoof_b.stop().await;
+    real_v3.stop().await;
+}
+
+/// Regression test for Codex P1 #3: when Peer B unilaterally removes Peer A (deleting Peer A's
+/// pairing key/pin while keeping Peer B's own TLS certificate), Peer A's pinned `/sync/telnet`
+/// probe still succeeds. Explicit `pair --address` must detect `DECRYPT_FAIL` via pinned
+/// bootstrap challenge, stage a provisional target without mutating SQLite/keys, remain
+/// `UNVERIFIED` across polling, and complete Pairing v3 cleanly.
+#[tokio::test]
+async fn unilateral_unpair_keeping_same_tls_cert_recovers_via_explicit_pair_by_address() {
+    use crate::cli::pairing::{CliPairingService, InitiateOutcome, SubmitOutcome};
+    use crate::config::{ConfigManager, JsonConfigStore};
+
+    const PEER_A_ID: &str = "p4-unilat-z-client";
+    const PEER_B_ID: &str = "p4-unilat-a-server";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let peer_b = Step6Peer::start(PEER_B_ID, true).await;
+
+    // Pair & connect A <-> B initially (v4 mTLS), then B removes A while keeping B's TLS cert.
+    peer_a
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_B_ID,
+            &peer_b
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_b.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&peer_b.sync_info_for_peer(), None)
+        .unwrap();
+    // Peer B intentionally has NO pairing key/pin for Peer A (simulating unilateral `remove_device`
+    // while Peer A was offline and Peer B retained its own `TlsIdentity`).
+    peer_a.sync_manager.start();
+    wait_until(|| {
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .is_some_and(|row| row.connect_state == sync_state::DISCONNECTED)
+    })
+    .await;
+
+    let config_manager = Arc::new(ConfigManager::new(
+        Arc::new(JsonConfigStore::for_user_dir(peer_a._temp_dir.path())),
+        AppConfig::default(),
+    ));
+    let cli_pairing = CliPairingService::new(
+        peer_a.id.clone(),
+        config_manager,
+        None,
+        peer_a.pairing_service.clone(),
+        peer_a.sync_client_api.clone(),
+        peer_a.sync_manager.clone(),
+    );
+
+    let session_dto = match cli_pairing
+        .initiate_by_address(&format!("{LOOPBACK}:{}", peer_b.port))
+        .await
+    {
+        InitiateOutcome::Started(dto) => dto,
+        InitiateOutcome::InvalidRequest(msg)
+        | InitiateOutcome::DeviceNotFound(msg)
+        | InitiateOutcome::AlreadyPaired(msg)
+        | InitiateOutcome::UnsupportedPeer(msg)
+        | InitiateOutcome::NotDiscoverable(msg)
+        | InitiateOutcome::Unavailable(msg) => {
+            panic!("expected explicit pair --address Started after unilateral unpair, got: {msg}");
+        }
+    };
+
+    // Polling while awaiting PIN entry must keep UNVERIFIED and preserve the provisional target.
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, false).await,
+        sync_state::UNVERIFIED
+    );
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .provisional_unverified_endpoint(PEER_B_ID),
+        Some(HostAndPort::new(LOOPBACK, peer_b.port))
+    );
+
+    let (pin, _) = peer_b
+        .displayed_pin_for(PEER_A_ID)
+        .expect("Peer B must display 6-digit PIN");
+    match cli_pairing.submit(&session_dto.session_id, &pin).await {
+        SubmitOutcome::Completed(res) => {
+            assert!(res.paired, "expected re-pair success: {}", res.message);
+        }
+        SubmitOutcome::SessionNotFound => panic!("unexpected SessionNotFound"),
+        SubmitOutcome::InvalidCode => panic!("unexpected InvalidCode"),
+    }
+
+    wait_until(|| {
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .is_some_and(|row| {
+                row.connect_state == sync_state::CONNECTED && row.port == i32::from(peer_b.port)
+            })
+            && peer_a.ws_sessions.is_connected(PEER_B_ID)
+            && peer_a.ws_sessions.is_session_tls(PEER_B_ID) == Some(true)
+    })
+    .await;
+
+    peer_a.sync_manager.stop();
+    peer_a.stop().await;
+    peer_b.stop().await;
+}
+
+/// Regression test for Codex P1 #1: a legacy Kotlin-like v3 peer that supports authenticated
+/// `/ws/sync` and `/sync/heartbeat` (but has NO `/sync/heartbeat/proof/{nonce}` HTTP endpoint)
+/// must still recover from `UNVERIFIED` -> `CONNECTED` + `ws://` after re-pairing updates its
+/// key on a provisional target.
+#[tokio::test]
+async fn legacy_v3_provisional_target_without_http_proof_route_recovers_via_ws_proof() {
+    use crate::net::ws::ws_routing;
+    use crate::sync::sync_manager::{ManualPairedOutcome, ManualPairedTargetMode};
+
+    const PEER_A_ID: &str = "v3-kotlin-z-client";
+    const PEER_B_ID: &str = "v3-kotlin-a-server";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let old_keys_b = Arc::new(SecureKeyPair::generate());
+    let new_keys_b = Arc::new(SecureKeyPair::generate());
+
+    // Seed legacy v3 pairing on peer_a pointing at a dead old port (min_transport_version = 3).
+    peer_a
+        .secure_store
+        .save_crypt_public_key(PEER_B_ID, &old_keys_b.crypt_public_key_bytes())
+        .unwrap();
+    let dead_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut old_info = peer_a.sync_info_for_peer();
+    old_info.app_info.app_instance_id = PEER_B_ID.to_owned();
+    old_info.app_info.max_transport_version = None;
+    old_info.endpoint_info.device_id = format!("dev-{PEER_B_ID}");
+    old_info.endpoint_info.port = i32::from(dead_port);
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&old_info, None)
+        .unwrap();
+
+    // Build a Kotlin-like v3 server: plaintext HTTP `/sync/telnet`, `/sync/heartbeat`,
+    // `/sync/heartbeat/syncInfo`, and `/ws/sync` — intentionally WITHOUT `/sync/heartbeat/proof/*`.
+    let db_b = Arc::new(Database::open_in_memory().unwrap());
+    let store_b = Arc::new(SecureStore::with_tls_identity(
+        new_keys_b.clone(),
+        Arc::new(TlsIdentity::generate()),
+        Arc::new(SqlSecureDao::new(db_b)),
+    ));
+    let mut app_b = create_app_info(PEER_B_ID.to_owned());
+    app_b.max_transport_version = None;
+    let ws_b = WsClientConnector::new(app_b.clone(), store_b.clone(), Arc::default());
+    let kotlin_routes = Router::new()
+        .route(
+            "/sync/telnet",
+            get(|| async {
+                let mut resp = crate::net::response::success_json(crate::net::sync_api::VERSION);
+                resp.headers_mut().insert(
+                    HEADER_APP_INSTANCE_ID,
+                    axum::http::HeaderValue::from_static(PEER_B_ID),
+                );
+                resp
+            }),
+        )
+        .route(
+            "/sync/heartbeat",
+            get(|| async { crate::net::response::success_json(crate::net::sync_api::VERSION) }),
+        )
+        .route(
+            "/sync/heartbeat/syncInfo",
+            post(|| async { crate::net::response::success_json(crate::net::sync_api::VERSION) }),
+        )
+        .merge(ws_routing(ws_b.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            store_b.clone(),
+            crate::net::plugin::server_encryption::server_encryption,
+        ));
+    let (port_tx_b, _port_rx_b) = watch::channel(0u16);
+    let server_b = PasteServer::new(0, kotlin_routes, port_tx_b);
+    let new_port = server_b.start().await.unwrap();
+
+    let mut new_info = old_info.clone();
+    new_info.endpoint_info.port = i32::from(new_port);
+    let new_target = HostAndPort::new(LOOPBACK, new_port);
+
+    // 1. ExplicitRepair stages new_target provisionally (B doesn't know A yet, old keys mismatch).
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .reconcile_paired_manual_endpoint(
+                &new_info,
+                &new_target,
+                ManualPairedTargetMode::ExplicitRepair,
+            )
+            .await,
+        ManualPairedOutcome::ProvisionalRepairReady
+    );
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .provisional_unverified_endpoint(PEER_B_ID),
+        Some(new_target.clone())
+    );
+
+    // 2. Simulate Pairing v3 completing on both sides (saving new shared v3 keys, no TLS pin).
+    peer_a
+        .secure_store
+        .save_crypt_public_key(PEER_B_ID, &new_keys_b.crypt_public_key_bytes())
+        .unwrap();
+    store_b
+        .save_crypt_public_key(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+
+    // 3. `resolve_unverified` must prove the provisional target via `/ws/sync` (even with 404 on
+    //    `/sync/heartbeat/proof/{nonce}`), persist `new_port`, and transition to CONNECTED + ws://!
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, false).await,
+        sync_state::CONNECTED
+    );
+    let row = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.connect_state, sync_state::CONNECTED);
+    assert_eq!(row.port, i32::from(new_port));
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .provisional_unverified_endpoint(PEER_B_ID),
+        None
+    );
+    wait_until(|| peer_a.ws_sessions.is_connected(PEER_B_ID)).await;
+
+    ws_b.sessions().stop().await;
+    server_b.stop().await;
+    peer_a.stop().await;
+}
+
+/// Regression test for Codex P1 #4: a delayed `TelnetHeader` cert-rotation probe must use its
+/// pre-probe `SyncRuntimeInfo` snapshot as the DAO CAS baseline so it cannot overwrite a newer
+/// endpoint written concurrently while the probe was in flight.
+#[tokio::test]
+async fn delayed_telnet_rotation_probe_does_not_overwrite_newer_endpoint() {
+    use tokio::sync::Notify;
+
+    use crate::sync::sync_event::DiscoveryHint;
+
+    const PEER_A_ID: &str = "p4-cas-z-client";
+    const PEER_B_ID: &str = "p4-cas-a-server";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let keys_b = Arc::new(SecureKeyPair::generate());
+    let tls_b_old = Arc::new(TlsIdentity::generate());
+    let tls_b_rotated = Arc::new(TlsIdentity::generate());
+    let peer_b_old =
+        Step6Peer::start_with_identity(PEER_B_ID, true, keys_b.clone(), tls_b_old.clone(), None)
+            .await;
+    let stale_port = peer_b_old.port;
+
+    peer_a
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_B_ID,
+            &keys_b.crypt_public_key_bytes(),
+            tls_b_old.spki_sha256(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&peer_b_old.sync_info_for_peer(), None)
+        .unwrap();
+    peer_b_old.stop().await;
+
+    // Build a rotated Peer B whose `/sync/tls/bootstrap/confirm` pauses until we concurrently
+    // write a newer endpoint into peer_a's SQLite table.
+    let probe_entered = Arc::new(Notify::new());
+    let release_probe = Arc::new(Notify::new());
+    let mut peer_b_rotated = Step6Peer::start_with_identity(
+        PEER_B_ID,
+        true,
+        keys_b.clone(),
+        tls_b_rotated.clone(),
+        None,
+    )
+    .await;
+    peer_b_rotated
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_a.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    // Wrap peer_b_rotated's server with a gate on `/sync/tls/bootstrap/confirm`.
+    peer_b_rotated.server.take().unwrap().stop().await;
+    let gated_router = {
+        let sync_routing = Arc::new(SyncRouting {
+            app_info: peer_b_rotated.app_info.clone(),
+            network_interface_service: Arc::new(NetworkInterfaceService::with_enumerate(
+                DiscoverySelection {
+                    enable_discovery: true,
+                    network_interfaces: Vec::new(),
+                },
+                Box::new(|| {
+                    vec![NetworkInterfaceInfo {
+                        name: "lo-cas".into(),
+                        network_prefix_length: 8,
+                        host_address: LOOPBACK.into(),
+                        is_likely_virtual: false,
+                        kind: Default::default(),
+                    }]
+                }),
+            )),
+            secure_store: peer_b_rotated.secure_store.clone(),
+            sync_info_factory: Arc::new(SyncInfoFactory::new(
+                peer_b_rotated.app_info.clone(),
+                EndpointInfoFactory::new(
+                    watch::channel(0u16).1,
+                    crate::platform_utils::platform().clone(),
+                ),
+            )),
+            sync_manager: peer_b_rotated.sync_manager.clone(),
+            control_challenge_store: Default::default(),
+            enable_remote_show_pairing_code: true,
+            config_manager: None,
+            acceptance_window: peer_b_rotated.pairing_service.acceptance_window().clone(),
+            show_pairing_code_tx: None,
+            qr_token_service: None,
+            qr_rate_limiter: None,
+            version_coordinator: None,
+            pairing_v3_service: Some(peer_b_rotated.pairing_service.clone()),
+            nearby_devices: None,
+        });
+        let db_tmp = peer_b_rotated.sync_runtime_dao.database().clone();
+        let paths_tmp = Arc::new(UserDataPathProvider::new(
+            peer_b_rotated._temp_dir.path().to_path_buf(),
+        ));
+        let paste_dao_tmp = Arc::new(SqlPasteDao::new(
+            peer_b_rotated.app_info.clone(),
+            db_tmp,
+            paths_tmp.clone(),
+        ));
+        let pull = Arc::new(PullRouting::new(
+            PEER_B_ID.to_owned(),
+            paste_dao_tmp.clone(),
+            peer_b_rotated.sync_manager.clone(),
+            PasteSyncConfig::default(),
+        ));
+        let paste = Arc::new(PasteRouting::new(
+            PEER_B_ID.to_owned(),
+            peer_b_rotated.sync_manager.clone(),
+            paste_dao_tmp.clone(),
+            8,
+            Arc::new(PushSessionManager::new(
+                paste_dao_tmp,
+                paths_tmp,
+                peer_b_rotated.secure_store.secure_key_pair().clone(),
+                &AppConfig::default(),
+            )),
+        ));
+        server_module(
+            peer_b_rotated.pairing_service.clone(),
+            peer_b_rotated.secure_store.clone(),
+            sync_routing,
+            pull,
+            paste,
+            peer_b_rotated.ws_connector.clone(),
+        )
+        .layer(axum::middleware::from_fn({
+            let entered = probe_entered.clone();
+            let release = release_probe.clone();
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    if req.uri().path() == TLS_BOOTSTRAP_CONFIRM_PATH {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    next.run(req).await
+                }
+            }
+        }))
+    };
+    let (port_tx, _port_rx) = watch::channel(0u16);
+    let gated_server = PasteServer::new(0, gated_router, port_tx)
+        .with_tls(peer_b_rotated.secure_store.clone())
+        .unwrap();
+    let rotated_port = gated_server.start().await.unwrap();
+    assert_ne!(rotated_port, stale_port);
+
+    let newer_port = 32123i32;
+    let refreshing = peer_a
+        .sync_resolver
+        .refresh_discovered_peer(DiscoveryHint::telnet_header(
+            PEER_B_ID.to_owned(),
+            rotated_port,
+            vec![LOOPBACK.parse().unwrap()],
+        ));
+    let concurrent_update = async {
+        probe_entered.notified().await;
+        let mut row = peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .unwrap();
+        row.port = newer_port;
+        row.connect_state = sync_state::CONNECTED;
+        row.connect_host_address = Some(LOOPBACK.to_owned());
+        peer_a.sync_runtime_dao.update_connect_info(&row).unwrap();
+        release_probe.notify_one();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(refreshing, concurrent_update);
+    })
+    .await
+    .unwrap();
+
+    // The newer endpoint written while the telnet rotation probe was in flight MUST be preserved!
+    let final_row = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_row.port, newer_port);
+    assert_eq!(final_row.connect_state, sync_state::CONNECTED);
+
+    gated_server.stop().await;
+    peer_a.stop().await;
 }

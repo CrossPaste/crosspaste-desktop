@@ -3,11 +3,11 @@
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Write};
 
-use crosspaste_app::cli::api::{
+use crosspaste_cli_protocol::api::{
     CliCopyRequest, CliCopyResponse, CliMessageDto, CliPasteDetailDto, CliPasteListDto,
     CliPasteSummaryDto, CliPasteUpdateRequest, CliTagDto,
 };
-use crosspaste_app::cli::image_transcoder::MAX_BOX_PX;
+use crosspaste_cli_protocol::image::MAX_BOX_PX;
 
 use crate::format::{
     EDITABLE_PASTE_TYPES, collapse_preview_whitespace, create_private_edit_temp_dir,

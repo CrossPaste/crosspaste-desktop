@@ -39,11 +39,11 @@ async fn discovery_refreshes_a_changed_endpoint_and_reconnects_at_the_same_addre
             crate::net::ws::ws_routing(connector.clone()),
         )
         .await;
-    let hint = DiscoveryHint {
-        peer: peer.id().into(),
-        port: listening.port,
-        addresses: vec![LOOPBACK.parse().unwrap()],
-    };
+    let hint = DiscoveryHint::mdns(
+        peer.id().into(),
+        listening.port,
+        vec![LOOPBACK.parse().unwrap()],
+    );
 
     for (old_address, old_port, state) in [
         (REFUSING, 1, sync_state::CONNECTED),
@@ -91,11 +91,11 @@ async fn discovery_authenticates_and_refreshes_an_http_only_endpoint() {
     let changes = local.dao.subscribe();
     let before = *changes.borrow();
     resolver
-        .refresh_discovered_peer(DiscoveryHint {
-            peer: peer.id().into(),
-            port: listening.port,
-            addresses: vec![LOOPBACK.parse().unwrap()],
-        })
+        .refresh_discovered_peer(DiscoveryHint::mdns(
+            peer.id().into(),
+            listening.port,
+            vec![LOOPBACK.parse().unwrap()],
+        ))
         .await;
     let stored = local.stored(peer.id());
     assert_eq!(stored.connect_state, sync_state::CONNECTED);
@@ -156,11 +156,11 @@ async fn discovery_rejects_unsigned_wrong_key_replayed_and_redirected_http_proof
     let resolver = local.resolver();
     for listener in [&unsigned, &wrong_key, &replay, &redirect] {
         resolver
-            .refresh_discovered_peer(DiscoveryHint {
-                peer: peer.id().into(),
-                port: listener.port,
-                addresses: vec![LOOPBACK.parse().unwrap()],
-            })
+            .refresh_discovered_peer(DiscoveryHint::mdns(
+                peer.id().into(),
+                listener.port,
+                vec![LOOPBACK.parse().unwrap()],
+            ))
             .await;
         assert_eq!(local.stored(peer.id()), original);
     }
@@ -204,11 +204,11 @@ async fn failed_discovery_proof_preserves_connection_and_throttles_duplicates() 
         }));
     let listening = serve(routes).await;
     let resolver = local.resolver();
-    let hint = DiscoveryHint {
-        peer: peer.id().into(),
-        port: listening.port,
-        addresses: vec![LOOPBACK.parse().unwrap()],
-    };
+    let hint = DiscoveryHint::mdns(
+        peer.id().into(),
+        listening.port,
+        vec![LOOPBACK.parse().unwrap()],
+    );
     let before = local.stored(peer.id());
     let key = local.secure_store.get_message_processor(peer.id()).unwrap();
     for _ in 0..2 {
@@ -263,11 +263,11 @@ async fn discovery_probes_do_not_block_resolve_or_overwrite_a_newer_endpoint() {
     let old_port = closed_port().await;
     let original = local.know(&peer, old_port, Vec::new(), sync_state::DISCONNECTED, None);
     let resolver = local.resolver();
-    let refreshing = resolver.refresh_discovered_peer(DiscoveryHint {
-        peer: peer.id().into(),
-        port: candidate.port,
-        addresses: vec![LOOPBACK.parse().unwrap()],
-    });
+    let refreshing = resolver.refresh_discovered_peer(DiscoveryHint::mdns(
+        peer.id().into(),
+        candidate.port,
+        vec![LOOPBACK.parse().unwrap()],
+    ));
     let concurrent = async {
         probing.notified().await;
         tokio::time::timeout(
@@ -325,11 +325,11 @@ async fn discovery_keeps_a_reachable_http_endpoint() {
     );
     let resolver = local.resolver();
     resolver
-        .refresh_discovered_peer(DiscoveryHint {
-            peer: peer.id().into(),
-            port: candidate.port,
-            addresses: vec![LOOPBACK.parse().unwrap()],
-        })
+        .refresh_discovered_peer(DiscoveryHint::mdns(
+            peer.id().into(),
+            candidate.port,
+            vec![LOOPBACK.parse().unwrap()],
+        ))
         .await;
     assert_eq!(local.stored(peer.id()), original);
     assert!(!resolver.ws_sessions().is_connected(peer.id()));
@@ -1897,4 +1897,113 @@ async fn verify_connection_skips_interface_enumeration_for_healthy_tls_and_plain
     assert_eq!(enumerate_calls.load(Ordering::Relaxed), 1);
     assert!(!resolver.ws_sessions().is_connected(peer.id()));
     drop(ratcheted_plain_session);
+}
+
+#[tokio::test]
+async fn lifecycle_cleanup_entrypoints_converge_all_resolver_caches() {
+    use crosspaste_crypto::SpkiSha256;
+
+    let local = Device::new("z-local");
+    let peer = Device::new("a-peer");
+    local.pair(&peer);
+
+    let local_ws = WsClientConnector::new(
+        local.app_info.clone(),
+        local.secure_store.clone(),
+        Arc::default(),
+    );
+    let resolver = local
+        .resolver_with_websocket(local_ws.clone())
+        .with_ws_fallback_grace(Duration::from_secs(30));
+
+    let endpoint = HostAndPort::new("10.0.0.8", 13129);
+    let candidate = CandidateEndpoint::from_discovery(host("10.0.0.8", 0), 13129);
+    let spki: SpkiSha256 = [0x5A; 32];
+
+    // 1. Network change clears stale network/discovery caches while preserving v4 capability
+    //    and any active provisional UNVERIFIED re-pairing target.
+    local.know(
+        &peer,
+        endpoint.port,
+        vec![host(&endpoint.host, 1)],
+        sync_state::CONNECTED,
+        Some(&endpoint.host),
+    );
+    resolver.note_peer_v4_capable(peer.id());
+    resolver.record_observed_outbound_ip(peer.id(), &endpoint, Some("100.64.0.8"));
+    resolver.record_unverified_pin_mismatch(
+        peer.id(),
+        endpoint.clone(),
+        spki,
+        Some(candidate.clone()),
+    );
+    assert!(resolver.take_discovery_attempt(peer.id(), &endpoint));
+    assert!(!resolver.take_discovery_attempt(peer.id(), &endpoint));
+    assert!(resolver.record_discovered_pin_mismatches(peer.id(), vec![candidate.clone()]));
+    resolver.attempt_websocket_upgrade(&local.stored(peer.id()), &endpoint.host);
+    assert!(resolver.pending_ws_fallback_address(peer.id()).is_some());
+
+    assert_eq!(
+        resolver.clear_for_network_change(),
+        vec![peer.id().to_owned()]
+    );
+    assert_eq!(
+        resolver.observed_outbound_ip(peer.id(), &endpoint.host, endpoint.port),
+        None
+    );
+    assert_eq!(resolver.unverified_observed_spki(peer.id()), None);
+    assert_eq!(resolver.pending_ws_fallback_address(peer.id()), None);
+    assert!(resolver.discovered_pin_mismatches(peer.id()).is_empty());
+    assert!(resolver.take_discovery_attempt(peer.id(), &endpoint));
+    assert!(resolver.needs_v4_bootstrap(peer.id()));
+    assert_eq!(
+        resolver.provisional_unverified_endpoint(peer.id()),
+        Some(endpoint.clone())
+    );
+
+    // 2. System wake applies the same stale-cache reset.
+    resolver.record_observed_outbound_ip(peer.id(), &endpoint, Some("100.64.0.9"));
+    resolver.set_unverified_observed_spki(peer.id(), endpoint.clone(), spki);
+    assert!(resolver.record_discovered_pin_mismatches(peer.id(), vec![candidate.clone()]));
+    resolver.attempt_websocket_upgrade(&local.stored(peer.id()), &endpoint.host);
+    assert!(resolver.pending_ws_fallback_address(peer.id()).is_some());
+
+    resolver.clear_for_system_wake();
+    assert_eq!(
+        resolver.observed_outbound_ip(peer.id(), &endpoint.host, endpoint.port),
+        None
+    );
+    assert_eq!(resolver.unverified_observed_spki(peer.id()), None);
+    assert_eq!(resolver.pending_ws_fallback_address(peer.id()), None);
+    assert!(resolver.discovered_pin_mismatches(peer.id()).is_empty());
+    assert!(resolver.take_discovery_attempt(peer.id(), &endpoint));
+    assert!(resolver.needs_v4_bootstrap(peer.id()));
+    assert_eq!(
+        resolver.provisional_unverified_endpoint(peer.id()),
+        Some(endpoint.clone())
+    );
+
+    // 3. RemoveDevice purges every per-peer table including v4 capability, provisional target,
+    //    and discovery attempt throttle.
+    resolver.record_observed_outbound_ip(peer.id(), &endpoint, Some("100.64.0.10"));
+    resolver.set_unverified_observed_spki(peer.id(), endpoint.clone(), spki);
+    assert!(resolver.record_discovered_pin_mismatches(peer.id(), vec![candidate]));
+    resolver.attempt_websocket_upgrade(&local.stored(peer.id()), &endpoint.host);
+    resolver
+        .emit_event(SyncEvent::RemoveDevice {
+            sync_runtime_info: local.stored(peer.id()),
+        })
+        .await;
+    assert_eq!(
+        resolver.observed_outbound_ip(peer.id(), &endpoint.host, endpoint.port),
+        None
+    );
+    assert_eq!(resolver.provisional_unverified_endpoint(peer.id()), None);
+    assert_eq!(resolver.unverified_observed_spki(peer.id()), None);
+    assert_eq!(resolver.pending_ws_fallback_address(peer.id()), None);
+    assert!(resolver.discovered_pin_mismatches(peer.id()).is_empty());
+    assert!(!resolver.is_peer_v4_capable(peer.id()));
+    assert!(resolver.take_discovery_attempt(peer.id(), &endpoint));
+
+    local_ws.sessions().stop().await;
 }

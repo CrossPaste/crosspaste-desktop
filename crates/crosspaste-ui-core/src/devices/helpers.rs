@@ -587,7 +587,6 @@ pub fn device_channel_badge_i18n_key(badge: DeviceChannelBadgeKind) -> &'static 
         DeviceChannelBadgeKind::DualChannel => "device_channel_dual",
     }
 }
-
 /// Resolves a human-readable origin device display name for `app_instance_id` across the local
 /// device and unified [`DeviceUiModel`] peers (LAN, Cloud, or Dual) without querying
 /// LAN-only `SyncRuntimeInfo` directly.
