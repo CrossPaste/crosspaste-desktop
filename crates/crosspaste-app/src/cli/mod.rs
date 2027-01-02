@@ -3,7 +3,6 @@
 
 pub mod api;
 pub mod direct;
-pub mod editor;
 pub mod endpoint;
 pub mod image_transcoder;
 pub mod pairing;

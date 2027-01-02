@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use crosspaste_app::clean::DelayedDeleteCoordinator;
 use crosspaste_app::cli::api::{
     CliCopyRequest, CliCopyResponse, CliDeviceAddRequest, CliDeviceAddResultDto, CliDeviceDto,
     CliMessageDto, CliPairInitiateRequest, CliPairSessionDto, CliPairSubmitRequest,
@@ -44,6 +45,7 @@ use crosspaste_app::pairing::session_store::PairingSessionStore;
 use crosspaste_app::pairing::{MAX_ACCEPTOR_PROOF_FAILURES, system_clock};
 use crosspaste_app::paste::image_handler::DesktopImageHandler;
 use crosspaste_app::paste::paste_release_service::PasteReleaseService;
+use crosspaste_app::paste::paste_service::PasteService;
 use crosspaste_app::paste::plugin::process_plugin::process_plugins_with_hooks;
 use crosspaste_app::platform_utils::platform;
 use crosspaste_app::rendering::{OpenGraphScheduler, OpenGraphService};
@@ -430,20 +432,31 @@ impl CliTestPeer {
             Arc::new(DesktopImageHandler::new(image_writer.clone())),
             Arc::new(DesktopResourcesClient::new(config_manager.clone())),
         ));
+        let open_graph_scheduler = Arc::new(OpenGraphScheduler::new(open_graph_service));
+        let task_dao = Arc::new(crosspaste_storage::task::SqlTaskDao::new(db.clone()));
+        let delayed_delete = Arc::new(DelayedDeleteCoordinator::new(paste_dao.clone(), task_dao));
+        let paste_service = Arc::new(
+            PasteService::new(
+                app_info.app_instance_id.clone(),
+                paste_dao,
+                paste_tag_dao,
+                paths,
+                paste_release_service,
+                None,
+                delayed_delete,
+                Arc::new(tokio::sync::Notify::new()),
+            )
+            .with_open_graph_scheduler(open_graph_scheduler),
+        );
         let cli_app = cli_router(CliRouterState {
             app_info,
             cli_pairing_service,
             config_manager: config_manager.clone(),
             supports_paste_copy: Arc::new(AtomicBool::new(false)),
             apply_launch_at_login: Arc::new(AtomicBool::new(false)),
-            pasteboard_service: None,
-            paste_dao,
-            paste_release_service,
-            paste_tag_dao,
-            open_graph_scheduler: Arc::new(OpenGraphScheduler::new(open_graph_service)),
+            paste_service,
             sync_manager: sync_manager.clone(),
             sync_runtime_info_dao: sync_runtime_dao,
-            user_data_path_provider: paths,
             image_writer,
             image_transcode_semaphore: Arc::new(Semaphore::new(1)),
         });

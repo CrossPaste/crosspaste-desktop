@@ -2186,3 +2186,195 @@ mod unix_pair_pty_tests {
         }
     }
 }
+
+#[test]
+fn cli_history_reports_tagged_by_paste_id_and_edit_uses_unified_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
+    let endpoint = read_endpoint_file(&dir.path().join(CLI_ENDPOINT_FILE_NAME)).unwrap();
+    let client = CliClient::new(endpoint);
+
+    let app = host.app().unwrap();
+    let dao = app.paste_dao().clone();
+    let paste_service = app.paste_service().clone();
+
+    let insert = |item: PasteItem, create_time: i64| -> (i64, String) {
+        let hash = item.hash().to_owned();
+        let id = dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "cli-e2e-instance".into(),
+                    paste_type: item.paste_type().code,
+                    paste_appear_item: Some(item.clone()),
+                    paste_collection: PasteCollection::default(),
+                    hash: hash.clone(),
+                    size: item.size(),
+                    create_time,
+                    paste_state: paste_state::LOADED,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        (id, hash)
+    };
+
+    // Paste #1 is untagged; paste #2 gets tag #1 (paste_id != tag_id guards against key confusion).
+    let (untagged_id, _) = insert(
+        PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "first untagged".into(),
+            None,
+        )),
+        1_000,
+    );
+    let (tagged_id, _) = insert(
+        PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "second tagged".into(),
+            None,
+        )),
+        2_000,
+    );
+    let tag = paste_service.create_tag_with_default_color("Pin").unwrap();
+    paste_service.toggle_paste_tag(tagged_id, tag.id).unwrap();
+
+    let (color_id, color_hash) = insert(
+        PasteItem::Color(create::color(Vec::new(), 0xFFFF_0000_u32 as i32, None)),
+        3_000,
+    );
+    let (html_id, html_hash) = insert(
+        PasteItem::Html(create::html(
+            vec!["text/html".into()],
+            "<p>before</p>".into(),
+            None,
+        )),
+        4_000,
+    );
+    let (rtf_id, rtf_hash) = insert(
+        PasteItem::Rtf(create::rtf(
+            vec!["text/rtf".into()],
+            r"{\rtf1 before}".into(),
+            None,
+        )),
+        5_000,
+    );
+    let mut url_extra = serde_json::Map::new();
+    url_extra.insert("title".into(), serde_json::json!("Old Title"));
+    let (url_id, url_hash) = insert(
+        PasteItem::Url(create::url(
+            vec!["application/x-java-url".into()],
+            "https://old.example.com",
+            Some(url_extra),
+        )),
+        6_000,
+    );
+
+    host.block_on(async {
+        let history: CliPasteListDto = client
+            .get_json("/cli/history?limit=10", None)
+            .await
+            .unwrap();
+        let untagged_row = history
+            .items
+            .iter()
+            .find(|row| row.id == untagged_id)
+            .expect("untagged row in history");
+        let tagged_row = history
+            .items
+            .iter()
+            .find(|row| row.id == tagged_id)
+            .expect("tagged row in history");
+        assert!(
+            !untagged_row.tagged,
+            "untagged paste #1 must not be marked tagged"
+        );
+        assert!(tagged_row.tagged, "tagged paste #2 must be marked tagged");
+
+        // Color edit accepts CSS rgb() via shared color_parser::to_color and rejects invalid color.
+        let color_ok = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "rgb(0, 128, 255)".into(),
+            expected_hash: color_hash,
+        })
+        .unwrap();
+        let _: CliMessageDto = client
+            .put_json(&format!("/cli/paste/{color_id}"), &color_ok, None)
+            .await
+            .unwrap();
+        let color_detail: CliPasteDetailDto = client
+            .get_json(&format!("/cli/paste/{color_id}?includeRaw=true"), None)
+            .await
+            .unwrap();
+        assert_eq!(color_detail.raw_content.as_deref(), Some("#0080FFFF"));
+
+        let color_bad = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "#GGGGGG".into(),
+            expected_hash: color_detail.hash,
+        })
+        .unwrap();
+        let err = client
+            .put_json::<CliMessageDto>(&format!("/cli/paste/{color_id}"), &color_bad, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliClientError::Http { status: 400, .. }));
+
+        // HTML without extractable text and non-RTF content are rejected with 400.
+        let html_bad = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "<div><span>   </span></div>".into(),
+            expected_hash: html_hash.clone(),
+        })
+        .unwrap();
+        let err = client
+            .put_json::<CliMessageDto>(&format!("/cli/paste/{html_id}"), &html_bad, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliClientError::Http { status: 400, .. }));
+
+        let rtf_bad = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "plain text not rtf".into(),
+            expected_hash: rtf_hash,
+        })
+        .unwrap();
+        let err = client
+            .put_json::<CliMessageDto>(&format!("/cli/paste/{rtf_id}"), &rtf_bad, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliClientError::Http { status: 400, .. }));
+
+        // URL edit rejects unsafe schemes and clears stale OpenGraph title on change.
+        let url_bad = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "javascript:alert(1)".into(),
+            expected_hash: url_hash.clone(),
+        })
+        .unwrap();
+        let err = client
+            .put_json::<CliMessageDto>(&format!("/cli/paste/{url_id}"), &url_bad, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliClientError::Http { status: 400, .. }));
+
+        let url_ok = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "https://new.example.com/updated".into(),
+            expected_hash: url_hash,
+        })
+        .unwrap();
+        let _: CliMessageDto = client
+            .put_json(&format!("/cli/paste/{url_id}"), &url_ok, None)
+            .await
+            .unwrap();
+    });
+
+    let updated_url = dao.get_loaded_paste_data(url_id).unwrap().unwrap();
+    match updated_url.paste_appear_item.as_ref().unwrap() {
+        PasteItem::Url(u) => {
+            assert_eq!(u.url, "https://new.example.com/updated");
+            assert!(
+                u.title().is_none(),
+                "stale page title must be cleared on URL change"
+            );
+        }
+        other => panic!("expected URL item, got {other:?}"),
+    }
+
+    host.shutdown();
+}

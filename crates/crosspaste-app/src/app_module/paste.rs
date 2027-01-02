@@ -127,16 +127,19 @@ impl PasteSubsystem {
             storage.config_manager.clone(),
         )
         .with_pasteboard_service(pasteboard_service.clone());
-        let paste_service = Arc::new(PasteService::new(
-            app_info.app_instance_id.clone(),
-            storage.paste_dao.clone(),
-            storage.paste_tag_dao.clone(),
-            storage.user_data_path_provider.clone(),
-            paste_release_service.clone(),
-            pasteboard_service.clone(),
-            delayed_delete.clone(),
-            clean_scheduler.drain_notifier(),
-        ));
+        let paste_service = Arc::new(
+            PasteService::new(
+                app_info.app_instance_id.clone(),
+                storage.paste_dao.clone(),
+                storage.paste_tag_dao.clone(),
+                storage.user_data_path_provider.clone(),
+                paste_release_service.clone(),
+                pasteboard_service.clone(),
+                delayed_delete.clone(),
+                clean_scheduler.drain_notifier(),
+            )
+            .with_open_graph_scheduler(open_graph_scheduler.clone()),
+        );
 
         Self {
             paste_release_service,
