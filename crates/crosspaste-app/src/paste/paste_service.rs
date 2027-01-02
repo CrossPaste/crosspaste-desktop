@@ -4,14 +4,15 @@
 //! queries so presentation crates (`crosspaste-ui-core`) depend only on `crosspaste-app` rather
 //! than reaching across layers into SQLite storage internals.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crosspaste_core::paste::native_formats::strip_native_formats;
-use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{
-    PasteCoordinate, PasteData, PasteItem, PasteTag, create, paste_state, reader,
+    PasteCoordinate, PasteData, PasteItem, PasteTag, create, paste_state,
 };
 use crosspaste_platform::desktop_entry::{
     parse_linux_desktop_source_name, read_desktop_file_icon_png,
@@ -21,7 +22,7 @@ use crosspaste_storage::paste::files::{
 };
 use crosspaste_storage::paste::{
     PasteCursor, PasteResourceInfo, PasteSearch, RawPasteSnapshot, SourceIcon, SqlPasteDao,
-    SqlPasteTagDao, SwitchPinOutcome,
+    SqlPasteTagDao, SwitchPinOutcome, TagLinkOutcome,
 };
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
 use tokio::runtime::Handle;
@@ -29,7 +30,8 @@ use tokio::sync::{Notify, watch};
 
 use crate::clean::DelayedDeleteCoordinator;
 use crate::paste::content_editor::{
-    self, PasteEditOutcome, PasteEditTarget, strip_guide_index_from_item,
+    self, EditPrecondition, PasteContentPatch, PasteEditOutcome, PasteEditRequest, PasteEditTarget,
+    UnifiedEditOutcome,
 };
 use crate::paste::export_import::{
     PasteExportOutcome, PasteExportRequest, PasteImportOutcome, export_pastes, import_pastes,
@@ -37,6 +39,7 @@ use crate::paste::export_import::{
 use crate::paste::paste_release_service::PasteReleaseService;
 use crate::paste::pasteboard_service::PasteboardService;
 use crate::paste::plugin::type_plugin::PasteWriteScope;
+use crate::rendering::OpenGraphScheduler;
 
 /// Application-layer errors raised by [`PasteService`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +185,24 @@ pub struct PasteDataPage {
     pub next_cursor: Option<PastePageCursor>,
 }
 
+/// Structured query for a bounded, sortable history listing (used by CLI `/cli/history`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteHistoryQuery {
+    pub search_terms: Vec<String>,
+    pub paste_type_codes: Vec<i32>,
+    pub tag_id: Option<i64>,
+    pub sort_newest_first: bool,
+    pub limit: i64,
+}
+
+/// History listing page with resolved per-paste tag presence and total count.
+#[derive(Debug, Clone)]
+pub struct PasteHistoryPage {
+    pub items: Vec<PasteData>,
+    pub tagged_paste_ids: HashSet<i64>,
+    pub total: i64,
+}
+
 /// Stored paste row together with its linked tag IDs.
 #[derive(Debug, Clone)]
 pub struct PasteDetailRecord {
@@ -267,6 +288,7 @@ pub struct PasteService {
     pasteboard_service: Option<Arc<PasteboardService>>,
     delayed_delete: Arc<DelayedDeleteCoordinator>,
     clean_delete_drain_notifier: Arc<Notify>,
+    open_graph_scheduler: Option<Arc<OpenGraphScheduler>>,
 }
 
 impl PasteService {
@@ -291,7 +313,27 @@ impl PasteService {
             pasteboard_service,
             delayed_delete,
             clean_delete_drain_notifier,
+            open_graph_scheduler: None,
         }
+    }
+
+    pub fn with_open_graph_scheduler(mut self, scheduler: Arc<OpenGraphScheduler>) -> Self {
+        self.open_graph_scheduler = Some(scheduler);
+        self
+    }
+
+    pub fn enqueue_open_graph(&self, paste_id: i64) {
+        if let Some(ref scheduler) = self.open_graph_scheduler {
+            scheduler.enqueue(paste_id);
+        }
+    }
+
+    pub fn notify_delete_drain(&self) {
+        self.clean_delete_drain_notifier.notify_one();
+    }
+
+    pub fn has_pasteboard(&self) -> bool {
+        self.pasteboard_service.is_some()
     }
 
     pub fn asset_resolver(&self) -> &PasteAssetResolver {
@@ -352,6 +394,57 @@ impl PasteService {
                 .cache_source_icon_if_missing(&self.app_instance_id, &app_name, &bytes);
         }
         Some(app_name)
+    }
+
+    pub fn search_history(
+        &self,
+        query: &PasteHistoryQuery,
+    ) -> Result<PasteHistoryPage, PasteServiceError> {
+        let has_search_terms = !query.search_terms.is_empty();
+        let search = PasteSearch {
+            search_terms: query.search_terms.clone(),
+            local: None,
+            paste_type_list: query.paste_type_codes.clone(),
+            include_unknown_paste_type: false,
+            sort: query.sort_newest_first,
+            tag: query.tag_id,
+            limit: query.limit,
+        };
+        let items = self.paste_dao.search_paste_data(&search)?;
+        let ids: Vec<i64> = items.iter().map(|r| r.id).collect();
+        let tagged_paste_ids = self.paste_tag_dao.get_tagged_paste_ids(&ids)?;
+        let total = if has_search_terms {
+            items.len() as i64
+        } else {
+            self.paste_dao.get_active_count()?
+        };
+        Ok(PasteHistoryPage {
+            items,
+            tagged_paste_ids,
+            total,
+        })
+    }
+
+    pub fn recent_pastes(&self, limit: i64) -> Result<Vec<PasteData>, PasteServiceError> {
+        Ok(self.paste_dao.get_paste_data_list(limit)?)
+    }
+
+    pub fn active_paste_count(&self) -> Result<i64, PasteServiceError> {
+        Ok(self.paste_dao.get_active_count()?)
+    }
+
+    pub fn get_paste(&self, paste_id: i64) -> Result<Option<PasteData>, PasteServiceError> {
+        Ok(self.paste_dao.get_no_delete_paste_data(paste_id)?)
+    }
+
+    pub fn get_latest_loaded_paste_detail(
+        &self,
+    ) -> Result<Option<PasteDetailRecord>, PasteServiceError> {
+        let Some(paste) = self.paste_dao.get_latest_loaded_paste_data()? else {
+            return Ok(None);
+        };
+        let tag_ids = self.paste_tag_dao.get_paste_tags(paste.id)?;
+        Ok(Some(PasteDetailRecord { paste, tag_ids }))
     }
 
     pub fn get_paste_detail(&self, paste_id: i64) -> Result<PasteDetailRecord, PasteServiceError> {
@@ -426,6 +519,33 @@ impl PasteService {
         Ok(())
     }
 
+    /// Atomically soft-deletes an active (`LOADING` or `LOADED`) paste and wakes the background
+    /// delete-task drainer. Returns `Ok(false)` if the paste does not exist or is already deleted.
+    pub fn delete_paste_if_active(&self, paste_id: i64) -> Result<bool, PasteServiceError> {
+        let deleted = self.paste_dao.mark_delete_active_paste_data(paste_id)?;
+        if deleted {
+            self.clean_delete_drain_notifier.notify_one();
+        }
+        Ok(deleted)
+    }
+
+    /// Unified guarded in-place paste editor supporting content edits (`Text`, `Html`, `Rtf`,
+    /// `Url`, `Color`), title edits (`userEditName`), or both atomically with raw-JSON CAS,
+    /// stale URL rendering cache cleanup, and OpenGraph preview refresh scheduling.
+    pub fn edit_paste(
+        &self,
+        paste_id: i64,
+        request: PasteEditRequest<'_>,
+    ) -> Result<UnifiedEditOutcome, PasteServiceError> {
+        let outcome = content_editor::apply_paste_edit(&self.paste_dao, paste_id, request)?;
+        if let UnifiedEditOutcome::Updated(ref applied) = outcome
+            && applied.url_changed
+        {
+            self.enqueue_open_graph(paste_id);
+        }
+        Ok(outcome)
+    }
+
     pub fn update_paste_title(&self, paste_id: i64, title: &str) -> Result<(), PasteServiceError> {
         let trimmed = title.trim();
         if trimmed.is_empty() {
@@ -434,30 +554,24 @@ impl PasteService {
             ));
         }
         for _ in 0..3 {
-            let snapshot = self
-                .paste_dao
-                .get_no_delete_paste_snapshot(paste_id)?
-                .filter(|s| s.paste.paste_state == paste_state::LOADED)
-                .ok_or(PasteServiceError::PasteNotFound { paste_id })?;
-            let Some(mut updated_item) = snapshot.paste.paste_appear_item.clone() else {
-                return Err(PasteServiceError::PasteNotFound { paste_id });
-            };
-            updated_item.set_user_edit_name(trimmed.to_owned());
-            strip_guide_index_from_item(&mut updated_item);
-            let body_content = reader::get_search_content(&updated_item);
-            let mut search_parts: Vec<&str> = vec![trimmed];
-            if let Some(body) = body_content.as_deref() {
-                search_parts.push(body);
-            }
-            let search_content =
-                create_search_content(snapshot.paste.source.as_deref(), search_parts);
-            if self.paste_dao.update_paste_appear_item_if_unchanged_raw(
-                &snapshot,
-                &updated_item,
-                &search_content,
-                0,
+            match self.edit_paste(
+                paste_id,
+                PasteEditRequest {
+                    content: None,
+                    title: Some(trimmed),
+                    precondition: EditPrecondition::None,
+                },
             )? {
-                return Ok(());
+                UnifiedEditOutcome::Updated(_) => return Ok(()),
+                UnifiedEditOutcome::NotFound
+                | UnifiedEditOutcome::Loading(_)
+                | UnifiedEditOutcome::NotEditable { .. } => {
+                    return Err(PasteServiceError::PasteNotFound { paste_id });
+                }
+                UnifiedEditOutcome::Conflict(_) => continue,
+                UnifiedEditOutcome::InvalidContent { reason } => {
+                    return Err(PasteServiceError::InvalidInput(reason));
+                }
             }
         }
         Err(PasteServiceError::Database(format!(
@@ -475,12 +589,16 @@ impl PasteService {
         new_text: String,
         original_content_hash: &str,
     ) -> Result<PasteEditOutcome, PasteServiceError> {
-        content_editor::update_paste_text_content(
-            &self.paste_dao,
-            paste_id,
-            new_text,
-            original_content_hash,
-        )
+        Ok(self
+            .edit_paste(
+                paste_id,
+                PasteEditRequest {
+                    content: Some(PasteContentPatch::Text(Cow::Owned(new_text))),
+                    title: None,
+                    precondition: EditPrecondition::Hash(original_content_hash),
+                },
+            )?
+            .into())
     }
 
     pub fn update_paste_html_content(
@@ -490,13 +608,19 @@ impl PasteService {
         plain_text_companion: String,
         original_content_hash: &str,
     ) -> Result<PasteEditOutcome, PasteServiceError> {
-        content_editor::update_paste_html_content(
-            &self.paste_dao,
-            paste_id,
-            new_html,
-            plain_text_companion,
-            original_content_hash,
-        )
+        Ok(self
+            .edit_paste(
+                paste_id,
+                PasteEditRequest {
+                    content: Some(PasteContentPatch::Html {
+                        html: Cow::Owned(new_html),
+                        plain_text_companion: Some(Cow::Owned(plain_text_companion)),
+                    }),
+                    title: None,
+                    precondition: EditPrecondition::Hash(original_content_hash),
+                },
+            )?
+            .into())
     }
 
     pub fn update_paste_color(
@@ -505,12 +629,16 @@ impl PasteService {
         new_color_argb: i32,
         original_color_argb: i32,
     ) -> Result<PasteEditOutcome, PasteServiceError> {
-        content_editor::update_paste_color(
-            &self.paste_dao,
-            paste_id,
-            new_color_argb,
-            original_color_argb,
-        )
+        Ok(self
+            .edit_paste(
+                paste_id,
+                PasteEditRequest {
+                    content: Some(PasteContentPatch::ColorArgb(new_color_argb)),
+                    title: None,
+                    precondition: EditPrecondition::ColorArgb(original_color_argb),
+                },
+            )?
+            .into())
     }
 
     pub fn prepare_rtf_temp_file(&self, paste_id: i64) -> Result<String, PasteServiceError> {
@@ -626,6 +754,107 @@ impl PasteService {
             paste_id,
             written_to_clipboard: true,
         })
+    }
+
+    /// Async counterpart to [`Self::copy_paste`] for Tokio HTTP/IPC handlers, avoiding nested
+    /// `Handle::block_on` calls while preserving identical clipboard-write semantics.
+    pub async fn copy_paste_async(
+        &self,
+        paste_id: i64,
+        scope: PasteWriteRequestScope,
+        update_create_time: bool,
+    ) -> Result<PasteClipboardOutcome, PasteServiceError> {
+        let dao = self.paste_dao.clone();
+        let paste = tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(paste_id))
+            .await
+            .map_err(|e| PasteServiceError::Database(e.to_string()))??
+            .ok_or(PasteServiceError::PasteNotFound { paste_id })?;
+        let pasteboard = self
+            .pasteboard_service
+            .as_ref()
+            .ok_or(PasteServiceError::PasteboardUnavailable)?;
+        let write_scope = match scope {
+            PasteWriteRequestScope::Default => None,
+            PasteWriteRequestScope::PrimaryOnly => Some(PasteWriteScope::PrimaryCategory),
+        };
+
+        if !pasteboard
+            .try_write_pasteboard(&paste, true, write_scope)
+            .await
+        {
+            tracing::warn!(
+                paste_id,
+                ?scope,
+                paste_type = paste.paste_type,
+                "Failed to write paste to system clipboard"
+            );
+            return Err(PasteServiceError::ClipboardWriteFailed(format!(
+                "paste {paste_id} could not be written to the system clipboard"
+            )));
+        }
+
+        if update_create_time {
+            let dao = self.paste_dao.clone();
+            if let Err(err) = tokio::task::spawn_blocking(move || dao.update_create_time(paste_id))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()))
+            {
+                tracing::warn!(
+                    %err,
+                    paste_id,
+                    "Failed to bump paste createTime after writing system clipboard"
+                );
+            }
+        }
+
+        tracing::debug!(
+            paste_id,
+            ?scope,
+            update_create_time,
+            paste_type = paste.paste_type,
+            "Wrote paste to system clipboard"
+        );
+        Ok(PasteClipboardOutcome {
+            paste_id,
+            written_to_clipboard: true,
+        })
+    }
+
+    /// Persists a local paste item through `PasteReleaseService` and optionally writes it to the
+    /// OS clipboard. Returns `Ok(None)` when process plugins discard the item.
+    pub async fn create_local_paste_async(
+        &self,
+        paste_item: PasteItem,
+        source: &str,
+        write_to_clipboard: bool,
+    ) -> Result<Option<PasteClipboardOutcome>, PasteServiceError> {
+        let release = self.paste_release_service.clone();
+        let app_instance_id = self.app_instance_id.clone();
+        let source = source.to_owned();
+        let item_for_release = paste_item.clone();
+        let paste_id = tokio::task::spawn_blocking(move || {
+            release.create_local_paste_data(&app_instance_id, item_for_release, &source)
+        })
+        .await
+        .map_err(|e| PasteServiceError::Database(e.to_string()))??;
+        let Some(paste_id) = paste_id else {
+            return Ok(None);
+        };
+
+        let written_to_clipboard =
+            if write_to_clipboard && let Some(pasteboard) = &self.pasteboard_service {
+                pasteboard
+                    .try_write_pasteboard_item_with_id(Some(paste_id), &paste_item, true)
+                    .await
+            } else {
+                false
+            };
+
+        Ok(Some(PasteClipboardOutcome {
+            paste_id,
+            written_to_clipboard,
+        }))
     }
 
     pub fn prepare_shortcut_paste(
@@ -837,7 +1066,24 @@ impl PasteService {
                 "tag name cannot be empty".into(),
             ));
         }
-        let id = self.paste_tag_dao.create_paste_tag(trimmed, color)?;
+        self.create_tag_validated(trimmed, color)
+    }
+
+    /// Creates a tag using the next default palette color while preserving non-blank leading or
+    /// trailing whitespace verbatim (matching CLI / Kotlin `POST /cli/tags` round-trip semantics).
+    pub fn create_tag_with_default_color(&self, name: &str) -> Result<PasteTag, PasteServiceError> {
+        if name.trim().is_empty() {
+            return Err(PasteServiceError::InvalidInput(
+                "tag name cannot be empty".into(),
+            ));
+        }
+        let next_sort = self.paste_tag_dao.get_max_sort_order()? + 1;
+        let color = PasteTag::color_for(next_sort);
+        self.create_tag_validated(name, color)
+    }
+
+    fn create_tag_validated(&self, name: &str, color: i64) -> Result<PasteTag, PasteServiceError> {
+        let id = self.paste_tag_dao.create_paste_tag(name, color)?;
         let tag = self
             .paste_tag_dao
             .get_all_tags()?
@@ -845,7 +1091,7 @@ impl PasteService {
             .find(|tag| tag.id == id)
             .unwrap_or(PasteTag {
                 id,
-                name: trimmed.to_owned(),
+                name: name.to_owned(),
                 color,
                 sort_order: 0,
             });
@@ -896,5 +1142,25 @@ impl PasteService {
             SwitchPinOutcome::PasteNotFound => Err(PasteServiceError::PasteNotFound { paste_id }),
             SwitchPinOutcome::TagNotFound => Err(PasteServiceError::TagNotFound { tag_id }),
         }
+    }
+
+    pub fn bind_paste_tag(
+        &self,
+        paste_id: i64,
+        tag_id: i64,
+    ) -> Result<TagLinkOutcome, PasteServiceError> {
+        Ok(self
+            .paste_tag_dao
+            .bind_paste_tag_checked(paste_id, tag_id)?)
+    }
+
+    pub fn unbind_paste_tag(
+        &self,
+        paste_id: i64,
+        tag_id: i64,
+    ) -> Result<TagLinkOutcome, PasteServiceError> {
+        Ok(self
+            .paste_tag_dao
+            .unbind_paste_tag_checked(paste_id, tag_id)?)
     }
 }

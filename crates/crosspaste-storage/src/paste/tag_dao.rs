@@ -5,7 +5,7 @@
 //! Foreign keys are off (see [`crate::database`]), so links are removed explicitly before a
 //! tag is deleted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crosspaste_core::paste::{PasteTag, paste_state};
@@ -264,6 +264,21 @@ impl SqlPasteTagDao {
         tx.commit()
     }
 
+    /// Returns the subset of `paste_data_ids` that have at least one tag linked.
+    pub fn get_tagged_paste_ids(&self, paste_data_ids: &[i64]) -> Result<HashSet<i64>> {
+        if paste_data_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let conn = self.database.read_connection()?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT DISTINCT pasteId\nFROM PasteTagEntity\nWHERE pasteId IN {}",
+            in_list(1, paste_data_ids.len())
+        ))?;
+        statement
+            .query_map(params_from_iter(paste_data_ids), |row| row.get(0))?
+            .collect()
+    }
+
     /// How many of the given pastes each tag is linked to.
     pub fn count_tags_for_pastes(&self, paste_data_ids: &[i64]) -> Result<HashMap<i64, i32>> {
         if paste_data_ids.is_empty() {
@@ -424,6 +439,16 @@ mod tests {
             HashMap::from([(a, 1), (b, 1)])
         );
         assert!(dao.count_tags_for_pastes(&[]).unwrap().is_empty());
+        assert_eq!(
+            dao.get_tagged_paste_ids(&[p1, p2]).unwrap(),
+            HashSet::from([p1, p2])
+        );
+        let p3 = insert_text(&database, "three");
+        assert_eq!(
+            dao.get_tagged_paste_ids(&[p1, p3]).unwrap(),
+            HashSet::from([p1])
+        );
+        assert!(dao.get_tagged_paste_ids(&[]).unwrap().is_empty());
     }
 
     #[test]

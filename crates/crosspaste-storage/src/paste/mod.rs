@@ -8,8 +8,10 @@ mod paste_dao;
 mod tag_dao;
 
 pub use editor::{
-    GUIDE_INDEX_KEY, rebuild_raw_collection_for_edit, strip_content_edit_extra_info,
-    strip_guide_index, strip_guide_index_from_item,
+    EditConflictReason, EditPrecondition, GUIDE_INDEX_KEY, PasteContentPatch, PasteEditApplied,
+    PasteEditRequest, UnifiedEditOutcome, apply_paste_edit, build_paste_search_content,
+    rebuild_raw_collection_for_edit, strip_content_edit_extra_info, strip_guide_index,
+    strip_guide_index_from_item,
 };
 pub use icon::SourceIcon;
 pub use paste_dao::{
