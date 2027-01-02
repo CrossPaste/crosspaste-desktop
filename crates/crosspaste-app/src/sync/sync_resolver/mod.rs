@@ -42,7 +42,9 @@ use crate::sync::sync_event::SyncEvent;
 use self::candidate::CandidateEndpoint;
 use self::handshake::POST_PAIRING_COMMIT_GRACE_MILLIS;
 pub(crate) use self::manual_target::{AuthenticatedManualTarget, ManualPairedProbeResult};
-use self::state::{PeerDiscoveryCache, PeerEphemeralState, abort_handle, abort_handles};
+use self::state::{
+    PeerDiscoveryCache, PeerEphemeralState, abort_handle, abort_handles, abort_peer_handles,
+};
 use self::state_machine::MarkExitDecision;
 pub(crate) use self::websocket::WS_FALLBACK_GRACE;
 
@@ -254,11 +256,14 @@ impl SyncResolver {
     }
 
     /// Clears network-path-scoped ephemeral and discovery caches when the host OS reports a
-    /// network change (Wi-Fi switch, VPN reconnect, interface change).
-    pub(crate) fn clear_for_network_change(&self) {
-        let aborted = crate::concurrency::lock(&self.peer_state).clear_for_network_change();
-        abort_handles(aborted);
+    /// network change (Wi-Fi switch, VPN reconnect, interface change), returning the peer IDs
+    /// whose pending reverse-channel WebSocket fallback timers were cancelled so callers can
+    /// immediately re-verify affected `CONNECTED` peers without waiting for the next poll cycle.
+    pub(crate) fn clear_for_network_change(&self) -> Vec<String> {
+        let cancelled = crate::concurrency::lock(&self.peer_state).clear_for_network_change();
+        let cancelled_peers = abort_peer_handles(cancelled);
         crate::concurrency::lock(&self.discovery_cache).clear_for_network_change();
+        cancelled_peers
     }
 
     /// Clears stale pre-sleep ephemeral and discovery caches when the host machine wakes from

@@ -389,16 +389,27 @@ impl SyncManager {
     }
 
     /// Clears network-path-scoped resolver caches, resets polling backoff, and triggers immediate
-    /// reconnect for every disconnected paired peer when the host OS reports a network path change
-    /// (e.g. Wi-Fi switch or VPN reconnect).
+    /// reconnect for every disconnected paired peer — plus any `CONNECTED` peer without a live
+    /// WebSocket whose pending reverse-channel fallback timer was cancelled — when the host OS
+    /// reports a network path change (e.g. Wi-Fi switch or VPN reconnect).
     pub fn fast_reconnect_disconnected(&self) {
         if !self.started.load(Ordering::SeqCst) {
             return;
         }
-        self.sync_resolver.clear_for_network_change();
-        for handler in self.get_sync_handlers().values() {
+        let cancelled_fallback_peers: HashSet<String> = self
+            .sync_resolver
+            .clear_for_network_change()
+            .into_iter()
+            .collect();
+        for (peer_id, handler) in self.get_sync_handlers() {
             let state = handler.current_sync_runtime_info().connect_state;
-            if state == crosspaste_storage::sync::sync_state::DISCONNECTED {
+            let needs_ws_fallback_reschedule = state
+                == crosspaste_storage::sync::sync_state::CONNECTED
+                && cancelled_fallback_peers.contains(&peer_id)
+                && !self.sync_resolver.ws_sessions().is_connected(&peer_id);
+            if state == crosspaste_storage::sync::sync_state::DISCONNECTED
+                || needs_ws_fallback_reschedule
+            {
                 handler.fast_reconnect();
             }
         }

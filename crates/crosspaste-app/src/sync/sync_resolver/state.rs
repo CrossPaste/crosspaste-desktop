@@ -38,6 +38,17 @@ pub(super) fn abort_handles(handles: Vec<AbortHandle>) {
     }
 }
 
+/// Aborts detached `(peer, AbortHandle)` pairs outside any state mutex and returns the
+/// affected peer IDs.
+pub(super) fn abort_peer_handles(entries: Vec<(String, AbortHandle)>) -> Vec<String> {
+    let mut peers = Vec::with_capacity(entries.len());
+    for (peer, abort) in entries {
+        abort.abort();
+        peers.push(peer);
+    }
+    peers
+}
+
 /// Cohesive per-peer ephemeral transport, return-address advertisement, Protocol v4 capability,
 /// provisional recovery, and WebSocket session/fallback state for [`super::SyncResolver`].
 ///
@@ -205,6 +216,14 @@ impl PeerEphemeralState {
             .collect()
     }
 
+    #[must_use]
+    pub(super) fn take_all_ws_fallbacks_with_peers(&mut self) -> Vec<(String, AbortHandle)> {
+        self.pending_ws_fallbacks
+            .drain()
+            .map(|(peer, entry)| (peer, entry.abort_handle))
+            .collect()
+    }
+
     pub(super) fn has_active_ws_fallback_for(&self, peer: &str, address: &HostAndPort) -> bool {
         self.pending_ws_fallbacks.get(peer).is_some_and(|existing| {
             existing.address == *address && !existing.abort_handle.is_finished()
@@ -275,14 +294,15 @@ impl PeerEphemeralState {
 
     /// Clears network-path-scoped caches across all peers on OS network change: invalidates
     /// cached return-address advertisements, observed outbound IPs, unverified SPKI retry
-    /// suppression, and pending WS fallback timers while preserving deferred port-0 advertise
-    /// flags, peer Protocol v4 capabilities, exited WS markers, and active provisional
-    /// `UNVERIFIED` re-pairing targets.
+    /// suppression, and pending WS fallback timers (returning each cancelled `(peer, handle)` so
+    /// callers can immediately re-verify affected `CONNECTED` peers) while preserving deferred
+    /// port-0 advertise flags, peer Protocol v4 capabilities, exited WS markers, and active
+    /// provisional `UNVERIFIED` re-pairing targets.
     #[must_use]
-    pub(super) fn clear_for_network_change(&mut self) -> Vec<AbortHandle> {
+    pub(super) fn clear_for_network_change(&mut self) -> Vec<(String, AbortHandle)> {
         self.heartbeat_advertise.clear_network_scoped();
         self.unverified_observed_spki.clear();
-        self.take_all_ws_fallbacks()
+        self.take_all_ws_fallbacks_with_peers()
     }
 
     /// Clears stale pre-sleep caches across all peers after system wake while preserving
@@ -589,7 +609,8 @@ mod tests {
             ));
 
             if mode == "network_change" {
-                abort_handles(ephemeral.clear_for_network_change());
+                let cancelled = abort_peer_handles(ephemeral.clear_for_network_change());
+                assert_eq!(cancelled, vec!["peer".to_owned()]);
                 discovery.clear_for_network_change();
             } else {
                 abort_handles(ephemeral.clear_for_system_wake());

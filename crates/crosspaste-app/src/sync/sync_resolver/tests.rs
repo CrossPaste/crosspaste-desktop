@@ -1943,7 +1943,10 @@ async fn lifecycle_cleanup_entrypoints_converge_all_resolver_caches() {
     resolver.attempt_websocket_upgrade(&local.stored(peer.id()), &endpoint.host);
     assert!(resolver.pending_ws_fallback_address(peer.id()).is_some());
 
-    resolver.clear_for_network_change();
+    assert_eq!(
+        resolver.clear_for_network_change(),
+        vec![peer.id().to_owned()]
+    );
     assert_eq!(
         resolver.observed_outbound_ip(peer.id(), &endpoint.host, endpoint.port),
         None
